@@ -101,6 +101,17 @@ export function AudiationPrimingBar({
         {cue.singleLinePrompt}
       </div>
 
+      {cue.lastCoachTakeaway && (
+        <div
+          data-testid="audiation-last-coach-takeaway"
+          className="truncate rounded-md border border-emerald-200/80 bg-emerald-50/60 px-3 py-1 text-[11px] text-emerald-950"
+          title={cue.lastCoachTakeaway}
+        >
+          <span className="font-semibold text-emerald-900">上次听觉要点：</span>
+          <span>{cue.lastCoachTakeaway}</span>
+        </div>
+      )}
+
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="text-[11px] text-slate-500">
           免手控：A0 重练上一块 · B0/F 随时看指法 · C8 或弹响下一块首音立即开弹

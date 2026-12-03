@@ -5,6 +5,7 @@ import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
 import { afterEach, describe, expect, it } from "vitest";
 import { PracticeBackupPanel } from "../src/components/PracticeBackupPanel";
 import { MOTOR_FSRS_REDUCER_VERSION, type PiecePracticeState } from "../src/guided/motorFsrs";
+import { loadOrReducePiecePracticeState } from "../src/guided/replayInvalidation";
 import {
   createPracticeBackup,
   importPracticeBackup,
@@ -520,6 +521,92 @@ describe("Multi-device JSON union replay merge & conflict preview", () => {
     const snap = await idb.get("derivedSnapshots", "idb-p1");
     expect(snap?.lastEventId).toBe("idb-e1");
     expect((snap?.state as PiecePracticeState).bestStableSpeed).toBe(0.85);
+    await idb.close();
+  });
+
+  it("supports applyPracticeEventCoachTakeaway across inMemory & IndexedDB, backfills coachTakeaway & performanceDateKey on backup merge, and invalidates DerivedSnapshot on performanceDateKey change", async () => {
+    const mem = createInMemoryStorage();
+    const idb = createIndexedDbStorage({ indexedDB: new IDBFactory(), keyRange: IDBKeyRange });
+    const baseEvent = makeEvent({
+      eventId: "ev-takeaway",
+      pieceId: "p-tk",
+      scoreFingerprint: "fp-tk",
+      localDateKey: "2026-11-20",
+      speedMultiplier: 0.85,
+      autoGrade: 4,
+    });
+    const baseProfile: PieceProfile = {
+      pieceId: "p-tk",
+      title: "Takeaway Piece",
+      fingerprints: ["fp-tk"],
+      measureHashesByFingerprint: { "fp-tk": ["m0", "m1"] },
+    };
+
+    await mem.commit({ pieceProfiles: [baseProfile], practiceEvents: [baseEvent] });
+    await idb.commit({ pieceProfiles: [baseProfile], practiceEvents: [baseEvent] });
+
+    await mem.applyPracticeEventCoachTakeaway?.("ev-takeaway", "  m.1 听清旋律浮出  ");
+    await idb.applyPracticeEventCoachTakeaway?.("ev-takeaway", "  m.1 听清旋律浮出  ");
+
+    expect((await mem.listPracticeEvents("p-tk"))[0]?.coachTakeaway).toBe("m.1 听清旋律浮出");
+    expect((await idb.listPracticeEvents("p-tk"))[0]?.coachTakeaway).toBe("m.1 听清旋律浮出");
+
+    // Verify backup import backfills coachTakeaway on existing eventId + merges performanceDateKey & rebuilds snapshot
+    const remote = createInMemoryStorage();
+    await remote.commit({
+      pieceProfiles: [baseProfile],
+      workspacePrefs: [
+        {
+          scopeKey: "p-tk",
+          performanceDateKey: "2026-11-28",
+          updatedAtMs: 500,
+        },
+      ],
+      practiceEvents: [
+        {
+          ...baseEvent,
+          coachTakeaway: "m.1 远端教练升级要点",
+        },
+      ],
+    });
+    const local = createInMemoryStorage();
+    await local.commit({
+      pieceProfiles: [baseProfile],
+      practiceEvents: [baseEvent], // local lacks coachTakeaway
+    });
+
+    const backup = await createPracticeBackup(remote);
+    await importPracticeBackup(local, backup.metadataOnlyJson);
+
+    const mergedEvents = await local.listPracticeEvents("p-tk");
+    expect(mergedEvents[0]?.coachTakeaway).toBe("m.1 远端教练升级要点");
+    expect((await local.get("workspacePrefs", "p-tk"))?.performanceDateKey).toBe("2026-11-28");
+    const snap = await local.get("derivedSnapshots", "p-tk");
+    expect((snap?.state as PiecePracticeState).performanceDateKey).toBe("2026-11-28");
+
+    // Changing or clearing performanceDateKey invalidates DerivedSnapshot cache cleanly
+    const cachedHit = await loadOrReducePiecePracticeState(local, "p-tk", {
+      nowTimestampMs: baseEvent.timestampMs,
+      nowLocalDateKey: "2026-11-20",
+      performanceDateKey: "2026-11-28",
+    });
+    expect(cachedHit.fromCache).toBe(true);
+
+    const changedMiss = await loadOrReducePiecePracticeState(local, "p-tk", {
+      nowTimestampMs: baseEvent.timestampMs,
+      nowLocalDateKey: "2026-11-20",
+      performanceDateKey: "2026-11-24",
+    });
+    expect(changedMiss.fromCache).toBe(false);
+    expect(changedMiss.state.performanceDateKey).toBe("2026-11-24");
+
+    const clearedMiss = await loadOrReducePiecePracticeState(local, "p-tk", {
+      nowTimestampMs: baseEvent.timestampMs,
+      nowLocalDateKey: "2026-11-20",
+    });
+    expect(clearedMiss.fromCache).toBe(false);
+    expect(clearedMiss.state.performanceDateKey).toBeUndefined();
+
     await idb.close();
   });
 });

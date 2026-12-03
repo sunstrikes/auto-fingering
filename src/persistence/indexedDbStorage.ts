@@ -151,6 +151,21 @@ export function createIndexedDbStorage(options: IndexedDbStorageOptions = {}): P
       };
       await done;
     },
+    async applyPracticeEventCoachTakeaway(eventId, coachTakeaway) {
+      const trimmed = coachTakeaway.trim();
+      if (!trimmed) return;
+      const db = await database();
+      const tx = db.transaction("practiceEvents", "readwrite");
+      const done = completed(tx);
+      const store = tx.objectStore("practiceEvents");
+      const req = store.get(eventId);
+      req.onsuccess = () => {
+        const existing = req.result as PracticeStorageRecords["practiceEvents"] | undefined;
+        if (!existing || existing.coachTakeaway === trimmed) return;
+        store.put(copyStorageRecord("practiceEvents", { ...existing, coachTakeaway: trimmed }));
+      };
+      await done;
+    },
     async close() {
       if (opening) (await opening).close();
       opening = undefined;

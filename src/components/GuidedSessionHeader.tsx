@@ -10,6 +10,9 @@ export interface GuidedSessionHeaderProps {
   activeChunk: MotorChunk | null;
   queueIndex: number;
   queueLength: number;
+  isDynamicPoolLoop?: boolean;
+  poolRoundNumber?: number;
+  canEnterSummaryEarly?: boolean;
   timeBoxMinutes: number;
   remainingMinutes: number;
   effectivePracticeMode: PracticeMode;
@@ -44,6 +47,9 @@ export function GuidedSessionHeader({
   activeChunk,
   queueIndex,
   queueLength,
+  isDynamicPoolLoop = false,
+  poolRoundNumber = 1,
+  canEnterSummaryEarly = false,
   timeBoxMinutes,
   remainingMinutes,
   effectivePracticeMode,
@@ -84,7 +90,10 @@ export function GuidedSessionHeader({
               data-testid="guided-active-chunk-label"
               className="rounded-md bg-white/90 px-2 py-0.5 text-[11px] font-medium text-slate-700"
             >
-              块 {queueIndex + 1}/{Math.max(1, queueLength)} · m.{activeChunk.startMeasureIndex + 1}
+              {isDynamicPoolLoop
+                ? `第 ${queueIndex + 1} 块 · 池第 ${Math.max(1, poolRoundNumber)} 轮`
+                : `块 ${queueIndex + 1}/${Math.max(1, queueLength)}`}{" "}
+              · m.{activeChunk.startMeasureIndex + 1}
               {activeChunk.endMeasureIndex > activeChunk.startMeasureIndex
                 ? `–${activeChunk.endMeasureIndex + 1}`
                 : ""}
@@ -149,7 +158,11 @@ export function GuidedSessionHeader({
             onClick={onEndSession}
             className="min-h-[44px] min-w-[44px] whitespace-nowrap rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100"
           >
-            结束本次会话
+            {sessionPhase === "summary"
+              ? "返回自由模式"
+              : canEnterSummaryEarly
+                ? "结束并小结"
+                : "结束本次会话"}
           </button>
 
           <button

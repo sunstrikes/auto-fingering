@@ -18,6 +18,8 @@ import type { ScaffoldingPreference } from "../guided/fadingScaffolding";
 import type { MotorGrade, PiecePracticeState } from "../guided/motorFsrs";
 import {
   EARLY_MACRO_REST_DURATION_MS,
+  computeClosingReserveSec,
+  directiveToPlannedQueueItem,
   skipEarlyMacroRest,
   type MotorSchedulerState,
 } from "../guided/motorScheduler";
@@ -76,7 +78,13 @@ export interface ContinuousBoutCompletionPayload {
 export interface SuspendedGuidedSessionSnapshot {
   timeBoxMinutes: GuidedTimeBoxMinutes;
   selectedMacroSectionId: string | null;
+  sessionMode: "standard" | "quick-triage" | "cold-probe";
   chunkQueue: MotorChunk[];
+  plannedQueue: PlannedQueueItem[];
+  pendingClosingProbes: PlannedQueueItem[];
+  closingBudgetSec: number;
+  closingPhaseStarted: boolean;
+  completedBoutCount: number;
   currentQueueIndex: number;
   resumePhase: GuidedSessionPhase;
   stage0State: Stage0State | null;
@@ -92,7 +100,10 @@ export interface StartGuidedSessionPayload {
   nowMs: number;
   startInStage0?: boolean;
   coldProbeSessionMode?: boolean;
+  sessionMode?: "standard" | "quick-triage" | "cold-probe";
   plannedItems?: PlannedQueueItem[];
+  pendingClosingProbes?: PlannedQueueItem[];
+  closingBudgetSec?: number;
   schedulerState?: MotorSchedulerState | null;
   sessionId?: string;
 }
@@ -104,6 +115,9 @@ export interface CompletePlayingBoutOptions {
   schedulerState?: MotorSchedulerState | null;
   enterMacroRest?: boolean;
   insertRescueItem?: PlannedQueueItem | null;
+  appendQueueItems?: PlannedQueueItem[];
+  markClosingPhaseStarted?: boolean;
+  clearPendingClosingProbes?: boolean;
   lastProbeResult?: ColdStartProbeEvaluation | null;
   pauseForProbeFailure?: boolean;
 }
@@ -112,10 +126,16 @@ export interface GuidedSessionState {
   studioMode: StudioMode;
   sessionPhase: GuidedSessionPhase;
   sessionId: string | null;
+  sessionMode: "standard" | "quick-triage" | "cold-probe";
   timeBoxMinutes: GuidedTimeBoxMinutes;
   selectedMacroSectionId: string | null;
+  performanceDateKey: string | null;
   chunkQueue: MotorChunk[];
   plannedQueue: PlannedQueueItem[];
+  pendingClosingProbes: PlannedQueueItem[];
+  closingBudgetSec: number;
+  closingPhaseStarted: boolean;
+  completedBoutCount: number;
   currentQueueIndex: number;
   stage0State: Stage0State | null;
   schedulerState: MotorSchedulerState | null;
@@ -163,6 +183,7 @@ export interface GuidedSessionState {
   returnToFreeStudio: () => void;
   setTimeBoxMinutes: (minutes: GuidedTimeBoxMinutes) => void;
   setSelectedMacroSectionId: (sectionId: string | null) => void;
+  setPerformanceDateKey: (dateKey: string | null) => void;
   setCc64CommandEnabled: (enabled: boolean) => void;
   setMicroRestDurationSec: (sec: number) => void;
   setAudiationPreviewMode: (mode: AudiationPreviewMode) => void;
@@ -175,6 +196,16 @@ export interface GuidedSessionState {
   markChunkCompletedInSession: (chunkId: string) => void;
   incrementProbeRetry: (itemId: string) => void;
   appendClosingProbes: (probeItems: PlannedQueueItem[]) => void;
+  queueNextItems: (
+    items: PlannedQueueItem[],
+    opts?: {
+      markClosingPhaseStarted?: boolean;
+      clearPendingClosingProbes?: boolean;
+      schedulerState?: MotorSchedulerState | null;
+    },
+  ) => void;
+  enterSummaryEarly: () => void;
+  updateChunkCoachTakeaway: (chunkId: string, eventId: string, takeaway: string) => void;
   setScaffoldingPreference: (preference: ScaffoldingPreference) => void;
   setL3SilentBeatEnabled: (enabled: boolean) => void;
   setScaffoldingPeekUntilMs: (untilMs: number | null) => void;
@@ -225,10 +256,16 @@ const initialGuidedState = {
   studioMode: "free" as StudioMode,
   sessionPhase: "idle" as GuidedSessionPhase,
   sessionId: null as string | null,
+  sessionMode: "standard" as "standard" | "quick-triage" | "cold-probe",
   timeBoxMinutes: 25 as GuidedTimeBoxMinutes,
   selectedMacroSectionId: null as string | null,
+  performanceDateKey: null as string | null,
   chunkQueue: [] as MotorChunk[],
   plannedQueue: [] as PlannedQueueItem[],
+  pendingClosingProbes: [] as PlannedQueueItem[],
+  closingBudgetSec: 0,
+  closingPhaseStarted: false,
+  completedBoutCount: 0,
   currentQueueIndex: 0,
   stage0State: null as Stage0State | null,
   schedulerState: null as MotorSchedulerState | null,
@@ -317,8 +354,13 @@ export const useGuidedSessionStore = create<GuidedSessionState>((set, get) => ({
       studioMode: "free",
       sessionPhase: "idle",
       sessionId: null,
+      sessionMode: "standard",
       chunkQueue: [],
       plannedQueue: [],
+      pendingClosingProbes: [],
+      closingBudgetSec: 0,
+      closingPhaseStarted: false,
+      completedBoutCount: 0,
       currentQueueIndex: 0,
       stage0State: null,
       schedulerState: null,
@@ -344,6 +386,8 @@ export const useGuidedSessionStore = create<GuidedSessionState>((set, get) => ({
   setTimeBoxMinutes: (timeBoxMinutes) => set({ timeBoxMinutes }),
 
   setSelectedMacroSectionId: (selectedMacroSectionId) => set({ selectedMacroSectionId }),
+
+  setPerformanceDateKey: (performanceDateKey) => set({ performanceDateKey }),
 
   setCc64CommandEnabled: (cc64CommandEnabled) => set({ cc64CommandEnabled }),
 
@@ -391,9 +435,81 @@ export const useGuidedSessionStore = create<GuidedSessionState>((set, get) => ({
   appendClosingProbes: (probeItems) =>
     set((state) => {
       if (probeItems.length === 0) return state;
+      if (state.sessionMode === "standard" && !state.closingPhaseStarted) {
+        if (state.pendingClosingProbes.length > 0) return state;
+        return {
+          pendingClosingProbes: probeItems,
+        };
+      }
       return {
         chunkQueue: [...state.chunkQueue, ...probeItems.map((i) => i.chunk)],
         plannedQueue: [...state.plannedQueue, ...probeItems],
+      };
+    }),
+
+  queueNextItems: (items, opts) =>
+    set((state) => {
+      const nextChunkQueue =
+        items.length > 0 ? [...state.chunkQueue, ...items.map((i) => i.chunk)] : state.chunkQueue;
+      const nextPlannedQueue =
+        items.length > 0 ? [...state.plannedQueue, ...items] : state.plannedQueue;
+      return {
+        chunkQueue: nextChunkQueue,
+        plannedQueue: nextPlannedQueue,
+        ...(opts?.markClosingPhaseStarted ? { closingPhaseStarted: true } : {}),
+        ...(opts?.clearPendingClosingProbes ? { pendingClosingProbes: [] } : {}),
+        ...(opts?.schedulerState !== undefined ? { schedulerState: opts.schedulerState } : {}),
+      };
+    }),
+
+  enterSummaryEarly: () =>
+    set({
+      sessionPhase: "summary",
+      bottomSlotView: "feedback",
+      pausedFromPhase: null,
+      microRestStartedAtMs: null,
+      microRestReminder: null,
+      microRestState: null,
+      macroRestStartedAtMs: null,
+      audiationState: null,
+      blindPeekUntilMs: null,
+      scaffoldingPeekUntilMs: null,
+      commandNotice: "已提前进入本轮小结（再点一次返回自由模式）",
+    }),
+
+  updateChunkCoachTakeaway: (chunkId, eventId, takeaway) =>
+    set((state) => {
+      const trimmed = takeaway.trim();
+      if (!trimmed) return state;
+      let nextPiecePracticeState = state.piecePracticeState;
+      const existingUnit = nextPiecePracticeState?.chunkStates[chunkId];
+      if (nextPiecePracticeState && existingUnit && existingUnit.lastCoachTakeaway !== trimmed) {
+        nextPiecePracticeState = {
+          ...nextPiecePracticeState,
+          chunkStates: {
+            ...nextPiecePracticeState.chunkStates,
+            [chunkId]: {
+              ...existingUnit,
+              lastCoachTakeaway: trimmed,
+            },
+          },
+        };
+      }
+      const nextPersistedEvent =
+        state.lastPersistedEvent &&
+        state.lastPersistedEvent.eventId === eventId &&
+        state.lastPersistedEvent.coachTakeaway !== trimmed
+          ? { ...state.lastPersistedEvent, coachTakeaway: trimmed }
+          : state.lastPersistedEvent;
+      if (
+        nextPiecePracticeState === state.piecePracticeState &&
+        nextPersistedEvent === state.lastPersistedEvent
+      ) {
+        return state;
+      }
+      return {
+        piecePracticeState: nextPiecePracticeState,
+        lastPersistedEvent: nextPersistedEvent,
       };
     }),
 
@@ -475,7 +591,10 @@ export const useGuidedSessionStore = create<GuidedSessionState>((set, get) => ({
     nowMs,
     startInStage0 = true,
     coldProbeSessionMode = false,
+    sessionMode,
     plannedItems = [],
+    pendingClosingProbes = [],
+    closingBudgetSec = 0,
     schedulerState = null,
     sessionId,
   }) => {
@@ -498,8 +617,13 @@ export const useGuidedSessionStore = create<GuidedSessionState>((set, get) => ({
       studioMode: "guided",
       sessionPhase: shouldStage0 ? "stage0" : "playing",
       sessionId: sessionId ?? `gs-${nowMs}`,
+      sessionMode: sessionMode ?? (coldProbeSessionMode ? "cold-probe" : "standard"),
       chunkQueue: chunks,
       plannedQueue: plannedItems,
+      pendingClosingProbes,
+      closingBudgetSec,
+      closingPhaseStarted: false,
+      completedBoutCount: 0,
       currentQueueIndex: 0,
       stage0State,
       schedulerState,
@@ -588,6 +712,10 @@ export const useGuidedSessionStore = create<GuidedSessionState>((set, get) => ({
         ];
       }
     }
+    if (options?.appendQueueItems && options.appendQueueItems.length > 0) {
+      nextChunkQueue = [...nextChunkQueue, ...options.appendQueueItems.map((i) => i.chunk)];
+      nextPlannedQueue = [...nextPlannedQueue, ...options.appendQueueItems];
+    }
 
     const enterMacroRest = Boolean(options?.enterMacroRest);
     const pauseForProbeFailure = Boolean(options?.pauseForProbeFailure);
@@ -640,6 +768,9 @@ export const useGuidedSessionStore = create<GuidedSessionState>((set, get) => ({
       bottomSlotView: pauseForProbeFailure ? "feedback" : state.bottomSlotView,
       chunkQueue: nextChunkQueue,
       plannedQueue: nextPlannedQueue,
+      completedBoutCount: state.completedBoutCount + 1,
+      ...(options?.markClosingPhaseStarted ? { closingPhaseStarted: true } : {}),
+      ...(options?.clearPendingClosingProbes ? { pendingClosingProbes: [] } : {}),
       microRestStartedAtMs: enterMacroRest || pauseForProbeFailure ? null : nowMs,
       microRestDurationMs: microRestState ? microRestState.durationMs : state.microRestDurationMs,
       microRestReminder: null,
@@ -702,11 +833,55 @@ export const useGuidedSessionStore = create<GuidedSessionState>((set, get) => ({
 
   skipMacroRest: (nowMs = Date.now()) =>
     set((state) => {
-      const nextScheduler = state.schedulerState
-        ? skipEarlyMacroRest(state.schedulerState, nowMs)
-        : null;
       const nextChunk = state.chunkQueue[state.currentQueueIndex + 1] ?? null;
-      if (!nextChunk) {
+      const schedInput =
+        !nextChunk && state.schedulerState
+          ? { ...state.schedulerState, remainingPlannedItems: [] }
+          : state.schedulerState;
+      let nextScheduler = schedInput ? skipEarlyMacroRest(schedInput, nowMs) : null;
+      let nextChunkQueue = state.chunkQueue;
+      let nextPlannedQueue = state.plannedQueue;
+      let resolvedNextChunk = nextChunk;
+      let nextClosingPhaseStarted = state.closingPhaseStarted;
+      let nextPendingProbes = state.pendingClosingProbes;
+
+      if (!resolvedNextChunk && state.sessionMode === "standard" && !state.coldProbeSessionMode) {
+        const elapsedSec =
+          state.sessionStartedAtMs !== null
+            ? Math.max(0, (nowMs - state.sessionStartedAtMs) / 1000)
+            : 0;
+        const closingReserveSec = computeClosingReserveSec(
+          state.timeBoxMinutes,
+          state.closingBudgetSec,
+          state.pendingClosingProbes.length > 0,
+        );
+        const middleDeadlineSec = state.timeBoxMinutes * 60 - closingReserveSec;
+
+        if (
+          !state.closingPhaseStarted &&
+          elapsedSec < middleDeadlineSec &&
+          nextScheduler &&
+          nextScheduler.activePool.length > 0
+        ) {
+          const item = directiveToPlannedQueueItem(
+            nextScheduler.currentDirective,
+            `macro-${nextScheduler.roundNumber}-${state.chunkQueue.length}`,
+          );
+          if (item) {
+            nextChunkQueue = [...state.chunkQueue, item.chunk];
+            nextPlannedQueue = [...state.plannedQueue, item];
+            resolvedNextChunk = item.chunk;
+          }
+        } else if (!state.closingPhaseStarted && state.pendingClosingProbes.length > 0) {
+          nextChunkQueue = [...state.chunkQueue, ...state.pendingClosingProbes.map((i) => i.chunk)];
+          nextPlannedQueue = [...state.plannedQueue, ...state.pendingClosingProbes];
+          resolvedNextChunk = state.pendingClosingProbes[0].chunk;
+          nextClosingPhaseStarted = true;
+          nextPendingProbes = [];
+        }
+      }
+
+      if (!resolvedNextChunk) {
         return {
           sessionPhase: "summary",
           bottomSlotView: "feedback",
@@ -719,11 +894,15 @@ export const useGuidedSessionStore = create<GuidedSessionState>((set, get) => ({
         sessionPhase: "audiation",
         bottomSlotView: "feedback",
         macroRestStartedAtMs: null,
+        chunkQueue: nextChunkQueue,
+        plannedQueue: nextPlannedQueue,
+        closingPhaseStarted: nextClosingPhaseStarted,
+        pendingClosingProbes: nextPendingProbes,
         schedulerState: nextScheduler,
         audiationState: createAudiationPrimingState({
           enteredAtMs: nowMs,
-          chunkId: nextChunk.chunkId,
-          historicalPassCount: state.chunkPassCountsById[nextChunk.chunkId] ?? 0,
+          chunkId: resolvedNextChunk.chunkId,
+          historicalPassCount: state.chunkPassCountsById[resolvedNextChunk.chunkId] ?? 0,
           previewMode: state.audiationPreviewMode,
           imageryTimerEnabled: state.audiationImageryTimerEnabled,
         }),
@@ -878,7 +1057,13 @@ export const useGuidedSessionStore = create<GuidedSessionState>((set, get) => ({
       suspendedSnapshot: {
         timeBoxMinutes: state.timeBoxMinutes,
         selectedMacroSectionId: state.selectedMacroSectionId,
+        sessionMode: state.sessionMode,
         chunkQueue: state.chunkQueue,
+        plannedQueue: state.plannedQueue,
+        pendingClosingProbes: state.pendingClosingProbes,
+        closingBudgetSec: state.closingBudgetSec,
+        closingPhaseStarted: state.closingPhaseStarted,
+        completedBoutCount: state.completedBoutCount,
         currentQueueIndex: state.currentQueueIndex,
         resumePhase,
         stage0State: pausedStage0,
@@ -912,7 +1097,13 @@ export const useGuidedSessionStore = create<GuidedSessionState>((set, get) => ({
       sessionPhase: restoredPhase,
       timeBoxMinutes: snap.timeBoxMinutes,
       selectedMacroSectionId: snap.selectedMacroSectionId,
+      sessionMode: snap.sessionMode,
       chunkQueue: effectiveQueue,
+      plannedQueue: snap.plannedQueue,
+      pendingClosingProbes: snap.pendingClosingProbes,
+      closingBudgetSec: snap.closingBudgetSec,
+      closingPhaseStarted: snap.closingPhaseStarted,
+      completedBoutCount: snap.completedBoutCount,
       currentQueueIndex: restoredIndex,
       stage0State: resumedStage0,
       sessionStartedAtMs: snap.sessionStartedAtMs,
@@ -927,6 +1118,7 @@ export const useGuidedSessionStore = create<GuidedSessionState>((set, get) => ({
   endSession: () =>
     set((state) => ({
       ...initialGuidedState,
+      performanceDateKey: state.performanceDateKey,
       cc64CommandEnabled: state.cc64CommandEnabled,
       microRestDurationSec: state.microRestDurationSec,
       microRestDurationMs: state.microRestDurationSec * 1000,

@@ -502,7 +502,7 @@ describe("Ticket #30: Two-stage Micro-Rest veil & non-blocking Audiation Priming
     expect(pianoStop).toHaveBeenCalled();
     expect(container.querySelector('[data-testid="guided-phase-badge"]')?.textContent).toContain("Stage 0");
 
-    // Complete chunk 2 Stage 0 & continuous play -> Micro-Rest -> summary phase -> B0/F bottom slot toggle
+    // Complete chunk 2 Stage 0 & continuous play -> Micro-Rest -> Round 2 Audiation -> click end once for summary -> B0/F bottom slot toggle
     for (const step of [[67, 52], [69], [71, 55], [72]]) {
       now += 350;
       await act(async () => {
@@ -520,6 +520,10 @@ describe("Ticket #30: Two-stage Micro-Rest veil & non-blocking Audiation Priming
     await act(async () => {
       sendNoteOn(108, 88, now + 100);
       sendNoteOff(108, now + 140);
+    });
+    expect(container.querySelector('[data-testid="guided-phase-badge"]')?.textContent).toContain("Audiation");
+    await act(async () => {
+      (container.querySelector('[data-testid="guided-end-session-btn"]') as HTMLButtonElement).click();
     });
     expect(container.querySelector('[data-testid="guided-phase-badge"]')?.textContent).toContain("本轮小结");
     expect(container.querySelector('[data-testid="guided-delayed-feedback-panel"]')).not.toBeNull();

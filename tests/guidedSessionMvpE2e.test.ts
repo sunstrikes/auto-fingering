@@ -459,10 +459,13 @@ describe("Ticket #33 Guided Session MVP E2E (Simulated MIDI + clockDeps cross-da
     expect(container.querySelector('[data-testid="guided-macro-rest-veil"]')).toBeNull();
     expect(container.querySelector('[data-testid="guided-micro-rest-veil"]')).not.toBeNull();
 
-    // End session and switch to 25 min session -> triggers Early Macro-Rest once at 13 min!
+    // End session (1st click enters early summary after completed bout, 2nd click returns to Free Studio) and switch to 25 min session -> triggers Early Macro-Rest once at 13 min!
     await act(async () => {
       (container.querySelector('[data-testid="guided-end-session-btn"]') as HTMLButtonElement).click();
       resetAudio();
+    });
+    await act(async () => {
+      (container.querySelector('[data-testid="guided-end-session-btn"]') as HTMLButtonElement).click();
     });
     await act(async () => {
       (container.querySelector('[data-testid="enter-guided-session-btn"]') as HTMLButtonElement).click();
@@ -503,6 +506,9 @@ describe("Ticket #33 Guided Session MVP E2E (Simulated MIDI + clockDeps cross-da
       resetAudio();
     });
     await act(async () => {
+      (container.querySelector('[data-testid="guided-end-session-btn"]') as HTMLButtonElement).click();
+    });
+    await act(async () => {
       (container.querySelector('[data-testid="enter-guided-session-btn"]') as HTMLButtonElement).click();
     });
     await act(async () => {
@@ -534,6 +540,9 @@ describe("Ticket #33 Guided Session MVP E2E (Simulated MIDI + clockDeps cross-da
     await act(async () => {
       (container.querySelector('[data-testid="guided-end-session-btn"]') as HTMLButtonElement).click();
       resetAudio();
+    });
+    await act(async () => {
+      (container.querySelector('[data-testid="guided-end-session-btn"]') as HTMLButtonElement).click();
     });
     await act(async () => {
       (container.querySelector('[data-testid="enter-guided-session-btn"]') as HTMLButtonElement).click();

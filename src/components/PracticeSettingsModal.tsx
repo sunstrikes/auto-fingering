@@ -9,6 +9,11 @@ import type { SpeedMultiplier } from "../audio/playbackEngine";
 import type { HandSpanProfile, PriorMode, SpanPreset } from "../domain/types";
 import type { EhsActiveLookaheadPreset, EhsGhostOpacity } from "../guided/ehsController";
 import type { ScaffoldingPreference } from "../guided/fadingScaffolding";
+import {
+  DEFAULT_MAX_INTERVAL_DAYS,
+  diffLocalDateDays,
+  timestampToUtcDateKey,
+} from "../guided/motorFsrs";
 import type { MidiConnectionState } from "../midi/webMidi";
 import type { PriorLoadProgress } from "../prior/loader";
 import {
@@ -48,6 +53,8 @@ export interface PracticeSettingsModalProps {
   ehsGhostOpacity?: EhsGhostOpacity;
   ehsAutoStallFlashEnabled?: boolean;
   ehsDisabledInL0?: boolean;
+  performanceDateKey?: string | null;
+  currentLocalDateKey?: string;
   showStatusBar?: boolean;
   showPianoOverhead?: boolean;
   showFullPalm?: boolean;
@@ -79,6 +86,7 @@ export interface PracticeSettingsModalProps {
   onChangeEhsLookaheadPreset?: (preset: EhsActiveLookaheadPreset) => void;
   onChangeEhsGhostOpacity?: (opacity: EhsGhostOpacity) => void;
   onToggleEhsAutoStallFlash?: () => void;
+  onChangePerformanceDateKey?: (dateKey: string | null) => void;
   onToggleShowStatusBar?: () => void;
   onToggleShowPianoOverhead?: () => void;
   onToggleShowFullPalm?: () => void;
@@ -150,6 +158,8 @@ export function PracticeSettingsModal({
   ehsGhostOpacity = 0.06,
   ehsAutoStallFlashEnabled = true,
   ehsDisabledInL0 = false,
+  performanceDateKey = null,
+  currentLocalDateKey,
   showStatusBar = true,
   showPianoOverhead = true,
   showFullPalm = true,
@@ -181,6 +191,7 @@ export function PracticeSettingsModal({
   onChangeEhsLookaheadPreset,
   onChangeEhsGhostOpacity,
   onToggleEhsAutoStallFlash,
+  onChangePerformanceDateKey,
   onToggleShowStatusBar,
   onToggleShowPianoOverhead,
   onToggleShowFullPalm,
@@ -554,6 +565,66 @@ export function PracticeSettingsModal({
                 className="h-4 w-4 shrink-0 accent-teal-600"
               />
             </label>
+
+            {/* Per-piece Performance Date Interval Tightening */}
+            <div className="space-y-1.5 border-t border-teal-200/60 pt-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label htmlFor="performance-date-input" className="font-medium text-slate-900">
+                  当前曲目演出 / 考核日期（可选）
+                </label>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    id="performance-date-input"
+                    data-testid="performance-date-input"
+                    aria-label="当前曲目演出日期"
+                    type="date"
+                    value={performanceDateKey ?? ""}
+                    onChange={(e) => {
+                      const val = e.target.value.trim();
+                      onChangePerformanceDateKey?.(val ? val : null);
+                    }}
+                    className="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-800"
+                  />
+                  {performanceDateKey && (
+                    <button
+                      type="button"
+                      data-testid="performance-date-clear-btn"
+                      onClick={() => onChangePerformanceDateKey?.(null)}
+                      className="rounded-md border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-100"
+                    >
+                      清除
+                    </button>
+                  )}
+                </div>
+              </div>
+              <div
+                data-testid="performance-date-status"
+                className="text-[11px] text-slate-600"
+              >
+                {(() => {
+                  if (!performanceDateKey) {
+                    return "未设置（常规维护上限 21–30 天，仅对当前曲目生效）";
+                  }
+                  const todayKey =
+                    currentLocalDateKey ??
+                    timestampToUtcDateKey(Date.now(), new Date().getTimezoneOffset());
+                  const daysUntil = diffLocalDateDays(todayKey, performanceDateKey);
+                  if (daysUntil < 0) {
+                    return "演出日期已过，已自动恢复常规复习间隔（可点击清除）";
+                  }
+                  if (daysUntil <= 1) {
+                    return daysUntil === 0
+                      ? "演出就在今天：最大复习间隔已收紧至 1 天"
+                      : "距演出还有 1 天：最大复习间隔已收紧至 1 天";
+                  }
+                  const tightenedCap = Math.min(
+                    DEFAULT_MAX_INTERVAL_DAYS,
+                    Math.max(1, Math.floor(daysUntil * 0.8)),
+                  );
+                  return `距演出还有 ${daysUntil} 天：最大复习间隔已收紧至 ${tightenedCap} 天`;
+                })()}
+              </div>
+            </div>
 
             <div className="space-y-1.5 border-t border-teal-200/60 pt-2">
               <div className="font-medium text-slate-900">渐进撤拐策略（Fading Scaffolding · L0–L3）</div>

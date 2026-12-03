@@ -76,6 +76,7 @@ export interface MotorUnitMemoryState {
   consecutiveAgainDays: number;
   lastAgainDateKey?: string;
   reviewCount: number;
+  lastCoachTakeaway?: string;
   inheritedFromSplit?: boolean;
   pendingInternalJunctionVerify?: boolean;
   internalJunctionCoords?: ScoreCoord[];
@@ -92,6 +93,7 @@ export interface PiecePracticeState {
   eventCount: number;
   bestStableSpeed: number;
   lastPracticedAtMs?: number;
+  performanceDateKey?: string;
   layoutSignature: string;
   chunkStates: Record<string, MotorUnitMemoryState>;
   junctionStates: Record<string, MotorUnitMemoryState>;
@@ -268,10 +270,12 @@ export function computeMaintenanceIntervalDays(
   let effectiveCap = baseCap;
   if (options.performanceDateKey && options.currentDateKey) {
     const daysUntil = diffLocalDateDays(options.currentDateKey, options.performanceDateKey);
-    if (daysUntil <= 1) {
-      effectiveCap = 1;
-    } else {
-      effectiveCap = Math.min(baseCap, Math.max(1, Math.floor(daysUntil * 0.8)));
+    if (daysUntil >= 0) {
+      if (daysUntil <= 1) {
+        effectiveCap = 1;
+      } else {
+        effectiveCap = Math.min(baseCap, Math.max(1, Math.floor(daysUntil * 0.8)));
+      }
     }
   }
   if (stabilityDays <= 0) return 0;
@@ -464,6 +468,10 @@ export function applyEventToUnitState(
   next.lastScoreFingerprint = event.scoreFingerprint;
   next.lastReviewedAtMs = event.timestampMs;
   next.reviewCount += 1;
+  const trimmedTakeaway = event.coachTakeaway?.trim();
+  if (trimmedTakeaway) {
+    next.lastCoachTakeaway = trimmedTakeaway;
+  }
 
   // First practice event initializes conservative Day-0 motor stability without inflating S.
   if (prev.reviewCount === 0 && prev.stabilityDays === 0) {
@@ -652,6 +660,8 @@ export function mergeSubUnitStates(
   let fallbackHand: PracticeMode = "both";
   let latestFingerprint: string | undefined;
   let latestFpTime = -1;
+  let latestCoachTakeaway: string | undefined;
+  let latestCoachTakeawayTime = -1;
   const internalBoundaries: ScoreCoord[] = [];
   const sorted = [...subStates].sort((a, b) => compareScoreCoord(a.startCoord, b.startCoord));
 
@@ -684,6 +694,10 @@ export function mergeSubUnitStates(
       latestFpTime = s.lastReviewedAtMs ?? 0;
       latestFingerprint = s.lastScoreFingerprint;
     }
+    if (s.lastCoachTakeaway && (s.lastReviewedAtMs ?? 0) >= latestCoachTakeawayTime) {
+      latestCoachTakeawayTime = s.lastReviewedAtMs ?? 0;
+      latestCoachTakeaway = s.lastCoachTakeaway;
+    }
     totalReviews += s.reviewCount;
     if (i > 0) {
       internalBoundaries.push(s.startCoord);
@@ -711,6 +725,7 @@ export function mergeSubUnitStates(
     sleepConsolidatedNights: Number.isFinite(minNights) ? minNights : 0,
     consecutiveAgainDays: 0,
     reviewCount: totalReviews,
+    ...(latestCoachTakeaway ? { lastCoachTakeaway: latestCoachTakeaway } : {}),
     pendingInternalJunctionVerify: true,
     internalJunctionCoords: internalBoundaries,
   };
@@ -1204,6 +1219,7 @@ export function reducePiecePracticeState(
     eventCount: sortedEvents.length,
     bestStableSpeed,
     ...(latestEvent ? { lastPracticedAtMs: latestEvent.timestampMs } : {}),
+    ...(context.performanceDateKey ? { performanceDateKey: context.performanceDateKey } : {}),
     layoutSignature,
     chunkStates,
     junctionStates,

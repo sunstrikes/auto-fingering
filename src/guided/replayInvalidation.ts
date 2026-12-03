@@ -153,6 +153,7 @@ export async function readValidDerivedSnapshot(
   pieceId: string,
   expectedLastEventId?: string,
   expectedLayoutSignature?: string,
+  expectedPerformanceDateKey?: string | null,
 ): Promise<PiecePracticeState | undefined> {
   const snap = await storage.get("derivedSnapshots", pieceId);
   if (!snap || snap.reducerVersion !== MOTOR_FSRS_REDUCER_VERSION) return undefined;
@@ -163,6 +164,12 @@ export async function readValidDerivedSnapshot(
   if (
     expectedLayoutSignature !== undefined &&
     snap.state.layoutSignature !== expectedLayoutSignature
+  ) {
+    return undefined;
+  }
+  if (
+    expectedPerformanceDateKey !== undefined &&
+    (snap.state.performanceDateKey ?? null) !== expectedPerformanceDateKey
   ) {
     return undefined;
   }
@@ -208,6 +215,7 @@ export async function loadOrReducePiecePracticeState(
     pieceId,
     latestEventId,
     expectedLayoutSignature,
+    context.performanceDateKey ?? null,
   );
   if (cached && cached.eventCount === sorted.length) {
     return { state: cached, fromCache: true };

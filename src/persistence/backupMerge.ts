@@ -199,6 +199,7 @@ function hasValidPrefs(row: ObjectRecord) {
     validOptional("scaffoldingPreference", (value) => value === "auto-fade" || value === "always-full" || value === "hide-keyboard-early") &&
     validOptional("ehsLookaheadPreset", (value) => value === "1-beat" || value === "2-beats" || value === "1-bar") &&
     validOptional("ehsGhostOpacity", (value) => value === 0 || value === 0.06) &&
+    validOptional("performanceDateKey", (value) => typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value)) &&
     validOptional("microRestDurationSec", (value) => isNumber(value) && value >= 10 && value <= 15) &&
     validOptional("audiationPreviewMode", (value) => value === "auto-unfamiliar" || value === "manual") &&
     validOptional("handSpanProfile", (value) => {
@@ -709,13 +710,25 @@ export async function importPracticeBackup(
     unionEventsById.set(ev.eventId, { ...ev, pieceId: mapLoc(ev.pieceId) });
   }
   const overrideEventIds: string[] = [];
+  const takeawayPatches: Array<{ eventId: string; coachTakeaway: string }> = [];
   for (const ev of events) {
     const existing = unionEventsById.get(ev.eventId);
     if (!existing) {
       unionEventsById.set(ev.eventId, { ...ev, pieceId: mapImp(ev.pieceId) });
-    } else if (ev.userGradeOverride === 2 && existing.userGradeOverride !== 2) {
-      unionEventsById.set(ev.eventId, { ...existing, userGradeOverride: 2 });
-      overrideEventIds.push(ev.eventId);
+    } else {
+      let patched = existing;
+      if (ev.userGradeOverride === 2 && existing.userGradeOverride !== 2) {
+        patched = { ...patched, userGradeOverride: 2 };
+        overrideEventIds.push(ev.eventId);
+      }
+      const impTakeaway = ev.coachTakeaway?.trim();
+      if (impTakeaway && !existing.coachTakeaway?.trim()) {
+        patched = { ...patched, coachTakeaway: impTakeaway };
+        takeawayPatches.push({ eventId: ev.eventId, coachTakeaway: impTakeaway });
+      }
+      if (patched !== existing) {
+        unionEventsById.set(ev.eventId, patched);
+      }
     }
   }
   const eventsByPiece = new Map<string, PracticeEvent[]>();
@@ -723,6 +736,52 @@ export async function importPracticeBackup(
     const list = eventsByPiece.get(ev.pieceId);
     if (list) list.push(ev);
     else eventsByPiece.set(ev.pieceId, [ev]);
+  }
+
+  // Resolve WorkspacePrefs up front so rebuilt DerivedSnapshots honor performanceDateKey
+  const localPrefsById = new Map(localPrefs.map((row) => [row.scopeKey, row]));
+  const importedPrefsById = new Map<string, WorkspacePrefs>();
+  for (const row of prefs) {
+    const scopeKey = row.scopeKey === GLOBAL_WORKSPACE ? GLOBAL_WORKSPACE : mapImp(row.scopeKey);
+    const normalized: WorkspacePrefs = {
+      ...row,
+      scopeKey,
+      ...(row.lastOpenedPieceId ? { lastOpenedPieceId: mapImp(row.lastOpenedPieceId) } : {}),
+      ...(row.repairEdge
+        ? {
+            repairEdge: {
+              ...row.repairEdge,
+              otherDraft: {
+                ...row.repairEdge.otherDraft,
+                pieceId: mapImp(row.repairEdge.otherDraft.pieceId),
+              },
+            },
+          }
+        : {}),
+    };
+    const prev = importedPrefsById.get(scopeKey);
+    if (!prev || (normalized.updatedAtMs ?? 0) > (prev.updatedAtMs ?? 0)) {
+      importedPrefsById.set(scopeKey, normalized);
+    }
+  }
+  const mergedPrefs: WorkspacePrefs[] = [];
+  const effectivePrefsByScope = new Map<string, WorkspacePrefs>(localPrefsById);
+  for (const [scopeKey, impPref] of importedPrefsById.entries()) {
+    const locPref = localPrefsById.get(scopeKey);
+    if (!locPref) {
+      mergedPrefs.push(impPref);
+      effectivePrefsByScope.set(scopeKey, impPref);
+      continue;
+    }
+    const explicit = choiceByConflictId.get(`prefs:${scopeKey}`);
+    const adopt =
+      explicit !== undefined
+        ? explicit === "adopt-imported"
+        : (impPref.updatedAtMs ?? 0) > (locPref.updatedAtMs ?? -1);
+    if (adopt) {
+      mergedPrefs.push(impPref);
+      effectivePrefsByScope.set(scopeKey, impPref);
+    }
   }
 
   // Merge active unified PieceProfiles & archived profiles, then replay Motor-FSRS per piece
@@ -789,11 +848,13 @@ export async function importPracticeBackup(
         : latestLocalCueOv ?? latestImpCueOv;
 
     const pieceEvents = sortPracticeEventsChronologically(eventsByPiece.get(canonicalPieceId) ?? []);
+    const resolvedPerformanceDateKey = effectivePrefsByScope.get(canonicalPieceId)?.performanceDateKey;
     let bestStableSpeed = primary.bestStableSpeed;
     if (pieceEvents.length > 0) {
       const replayed = reducePiecePracticeState(pieceEvents, {
         pieceId: canonicalPieceId,
         chunkOverrides: resolvedOverrides,
+        ...(resolvedPerformanceDateKey ? { performanceDateKey: resolvedPerformanceDateKey } : {}),
       });
       rebuiltSnapshots.push(buildDerivedSnapshot(canonicalPieceId, replayed));
       if (replayed.bestStableSpeed > 0) {
@@ -857,47 +918,6 @@ export async function importPracticeBackup(
     if (adopt) mergedDrafts.push(impDraft);
   }
 
-  // Resolve WorkspacePrefs
-  const localPrefsById = new Map(localPrefs.map((row) => [row.scopeKey, row]));
-  const importedPrefsById = new Map<string, WorkspacePrefs>();
-  for (const row of prefs) {
-    const scopeKey = row.scopeKey === GLOBAL_WORKSPACE ? GLOBAL_WORKSPACE : mapImp(row.scopeKey);
-    const normalized: WorkspacePrefs = {
-      ...row,
-      scopeKey,
-      ...(row.lastOpenedPieceId ? { lastOpenedPieceId: mapImp(row.lastOpenedPieceId) } : {}),
-      ...(row.repairEdge
-        ? {
-            repairEdge: {
-              ...row.repairEdge,
-              otherDraft: {
-                ...row.repairEdge.otherDraft,
-                pieceId: mapImp(row.repairEdge.otherDraft.pieceId),
-              },
-            },
-          }
-        : {}),
-    };
-    const prev = importedPrefsById.get(scopeKey);
-    if (!prev || (normalized.updatedAtMs ?? 0) > (prev.updatedAtMs ?? 0)) {
-      importedPrefsById.set(scopeKey, normalized);
-    }
-  }
-  const mergedPrefs: WorkspacePrefs[] = [];
-  for (const [scopeKey, impPref] of importedPrefsById.entries()) {
-    const locPref = localPrefsById.get(scopeKey);
-    if (!locPref) {
-      mergedPrefs.push(impPref);
-      continue;
-    }
-    const explicit = choiceByConflictId.get(`prefs:${scopeKey}`);
-    const adopt =
-      explicit !== undefined
-        ? explicit === "adopt-imported"
-        : (impPref.updatedAtMs ?? 0) > (locPref.updatedAtMs ?? -1);
-    if (adopt) mergedPrefs.push(impPref);
-  }
-
   // Write unified events (note: storage.commit skips existing eventIds; if a local event's pieceId was absorbed into another local profile, commit the remapped copy under new IDs? Only newly imported events need committing unless absorbed)
   const existingEventIds = new Set(localEvents.map((e) => e.eventId));
   const eventsToWrite: PracticeEvent[] = [];
@@ -921,5 +941,8 @@ export async function importPracticeBackup(
   });
   for (const evId of overrideEventIds) {
     await storage.applyPracticeEventGradeOverride?.(evId, 2);
+  }
+  for (const patch of takeawayPatches) {
+    await storage.applyPracticeEventCoachTakeaway?.(patch.eventId, patch.coachTakeaway);
   }
 }

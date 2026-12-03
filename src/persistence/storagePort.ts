@@ -113,6 +113,7 @@ export interface WorkspacePrefs {
   ehsLookaheadPreset?: "1-beat" | "2-beats" | "1-bar";
   ehsGhostOpacity?: 0 | 0.06;
   ehsAutoStallFlashEnabled?: boolean;
+  performanceDateKey?: string;
   freePracticeMinutes?: number;
   repairEdge?: RepairEdge;
   updatedAtMs?: number;
@@ -162,6 +163,8 @@ export interface PracticeStoragePort {
   commit(write: PracticeStorageWrite): Promise<void>;
   /** One-way conservative Hard override on an existing persisted PracticeEvent. */
   applyPracticeEventGradeOverride?(eventId: string, userGradeOverride: 2): Promise<void>;
+  /** Writes or upgrades the external-focus coach takeaway on an existing persisted PracticeEvent. */
+  applyPracticeEventCoachTakeaway?(eventId: string, coachTakeaway: string): Promise<void>;
 }
 
 export interface ScoreCacheOptions {

@@ -105,6 +105,38 @@ export function buildFreeStudioOfflineTip(payload: CoachTelemetryPayload): strin
 }
 
 /**
+ * Formats a compact single-line takeaway (top focus cue + next-pass listening goal)
+ * suitable for persisting on `PracticeEvent.coachTakeaway` and recalling in Audiation.
+ */
+export function formatCoachTakeaway(response: CoachResponse): string {
+  const clean = (s: string) => s.replace(/[\r\n]+/g, " ").trim();
+  const topCue = response.focusCues[0];
+  const cueText = topCue
+    ? `${topCue.measures.length > 0 ? `m.${topCue.measures.join("–")} ` : ""}${clean(topCue.soundCue)}`.trim()
+    : "";
+  const goalText = clean(response.nextPassListeningGoal);
+  const praiseText = clean(response.praise);
+
+  let combined = "";
+  if (cueText && goalText) {
+    if (goalText.includes(cueText)) {
+      combined = goalText;
+    } else if (cueText.includes(goalText)) {
+      combined = cueText;
+    } else {
+      combined = `${cueText} · ${goalText}`;
+    }
+  } else {
+    combined = cueText || goalText || praiseText;
+  }
+
+  if (combined.length > 160) {
+    return `${combined.slice(0, 159).trimEnd()}…`;
+  }
+  return combined;
+}
+
+/**
  * Deterministic offline external-focus imagery label for a sparse PerformanceCue.
  */
 export function buildOfflineExternalFocusCueLabel(

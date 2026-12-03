@@ -447,7 +447,11 @@ describe("Ticket #34 Bridge Window & Chaffin Cold-Start Probe UI E2E (Simulated 
     expect(bridgeEv).toBeDefined();
     expect(bridgeEv!.junctionBoundaryCoord).toBeDefined();
 
-    // Return to Free Studio -> whole-measure A-B Loop has ZERO regression!
+    // Return to Free Studio (1st click enters early summary after completed bouts, 2nd click exits) -> whole-measure A-B Loop has ZERO regression!
+    await act(async () => {
+      (container.querySelector('[data-testid="guided-end-session-btn"]') as HTMLButtonElement).click();
+    });
+    expect(container.querySelector('[data-testid="guided-phase-badge"]')?.textContent).toContain("本轮小结");
     await act(async () => {
       (container.querySelector('[data-testid="guided-end-session-btn"]') as HTMLButtonElement).click();
     });

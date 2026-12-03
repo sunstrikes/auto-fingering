@@ -996,3 +996,52 @@ export function advanceMotorScheduler(
     currentDirective: buildDirectiveForUnit(picked.unit, state),
   };
 }
+
+/**
+ * Computes the time-box closing reserve in seconds when Chaffin cold-start probes are pending.
+ */
+export function computeClosingReserveSec(
+  timeBoxMinutes: GuidedTimeBoxMinutes,
+  closingBudgetSec: number,
+  hasPendingProbes: boolean,
+): number {
+  if (!hasPendingProbes) return 0;
+  return Math.max(closingBudgetSec, Math.min(180, Math.round(timeBoxMinutes * 60 * 0.12)));
+}
+
+/**
+ * Materializes a runtime `chunk` or `bridge` `SchedulerDirective` into a `PlannedQueueItem`
+ * so dynamic Active Rotation Pool rounds append seamlessly to the live session queue.
+ */
+export function directiveToPlannedQueueItem(
+  directive: SchedulerDirective,
+  itemIdSuffix: string,
+): PlannedQueueItem | null {
+  if (directive.kind === "chunk") {
+    return {
+      itemId: `pool-${itemIdSuffix}-${directive.chunk.chunkId}`,
+      segment: "middle-build",
+      boutKind: "chunk",
+      chunk: directive.chunk,
+      skipStage0: directive.skipStage0,
+      isColdFirstPass: directive.isColdFirstPass,
+      targetSpeed: directive.targetSpeed,
+      estimatedDurationSec: 30,
+      ...(directive.clusterId ? { clusterId: directive.clusterId } : {}),
+    };
+  }
+  if (directive.kind === "bridge") {
+    return {
+      itemId: `pool-bridge-${itemIdSuffix}-${directive.junction.junctionId}`,
+      segment: "middle-build",
+      boutKind: "bridge",
+      chunk: directive.chunk,
+      junction: directive.junction,
+      skipStage0: true,
+      isColdFirstPass: false,
+      targetSpeed: directive.targetSpeed,
+      estimatedDurationSec: 25,
+    };
+  }
+  return null;
+}

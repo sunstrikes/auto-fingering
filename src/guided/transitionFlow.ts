@@ -50,6 +50,7 @@ export interface AudiationCueSummary {
     lh?: string;
   };
   singleLinePrompt: string;
+  lastCoachTakeaway?: string;
 }
 
 export interface AudiationPrimingState {
@@ -207,6 +208,7 @@ export function deriveAudiationCue(params: {
   onsetSlices?: readonly OnsetSlice[];
   historicalPassCount?: number;
   previewMode?: AudiationPreviewMode;
+  lastCoachTakeaway?: string;
 }): AudiationCueSummary {
   const {
     nextChunk,
@@ -216,6 +218,7 @@ export function deriveAudiationCue(params: {
     onsetSlices,
     historicalPassCount = 0,
     previewMode = "auto-unfamiliar",
+    lastCoachTakeaway,
   } = params;
 
   const isUnfamiliar = historicalPassCount < UNFAMILIAR_PASS_THRESHOLD;
@@ -284,6 +287,7 @@ export function deriveAudiationCue(params: {
       ...(lhSpan ? { lh: lhSpan } : {}),
     },
     singleLinePrompt,
+    ...(lastCoachTakeaway?.trim() ? { lastCoachTakeaway: lastCoachTakeaway.trim() } : {}),
   };
 }
 

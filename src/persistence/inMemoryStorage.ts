@@ -54,5 +54,12 @@ export function createInMemoryStorage(options: ScoreCacheOptions = {}): Practice
       if (!existing || existing.userGradeOverride === 2) return;
       records.practiceEvents.set(eventId, copyStorageRecord("practiceEvents", { ...existing, userGradeOverride: 2 }));
     },
+    async applyPracticeEventCoachTakeaway(eventId, coachTakeaway) {
+      const trimmed = coachTakeaway.trim();
+      if (!trimmed) return;
+      const existing = records.practiceEvents.get(eventId);
+      if (!existing || existing.coachTakeaway === trimmed) return;
+      records.practiceEvents.set(eventId, copyStorageRecord("practiceEvents", { ...existing, coachTakeaway: trimmed }));
+    },
   };
 }

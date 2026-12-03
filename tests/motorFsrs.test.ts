@@ -5,6 +5,8 @@ import {
   computeFsrsRetrievability,
   computeMaintenanceIntervalDays,
   computeNextSpeedStep,
+  createEmptyUnitState,
+  mergeSubUnitStates,
   normalizeUserGradeOverride,
   reducePiecePracticeState,
 } from "../src/guided/motorFsrs";
@@ -608,5 +610,103 @@ describe("Motor-FSRS pure deterministic reducer", () => {
     expect(afterRh.chunkStates["c0"].sleepConsolidatedNights).toBe(0);
     expect(afterRh.chunkStates["c0"].stabilityDays).toBe(beforeRh.chunkStates["c0"].stabilityDays);
     expect(afterRh.bestStableSpeed).toBe(0.75);
+  });
+
+  it("ignores expired performanceDateKey (restoring 21-30d cap), tightens same-day to 1d, and stamps performanceDateKey onto PiecePracticeState", () => {
+    const expiredCap = computeMaintenanceIntervalDays(120, {
+      currentDateKey: "2026-12-05",
+      performanceDateKey: "2026-11-30",
+    });
+    expect(expiredCap).toBeGreaterThanOrEqual(21);
+    expect(expiredCap).toBeLessThanOrEqual(30);
+
+    const sameDayCap = computeMaintenanceIntervalDays(120, {
+      currentDateKey: "2026-11-30",
+      performanceDateKey: "2026-11-30",
+    });
+    expect(sameDayCap).toBe(1);
+
+    const chunk = makeChunk("c0", 0, 1);
+    const ev = makeEvent({ eventId: "e-perf", speedMultiplier: 0.85, autoGrade: 4 });
+    const reduced = reducePiecePracticeState([ev], {
+      pieceId: "p1",
+      chunks: [chunk],
+      nowLocalDateKey: "2026-11-20",
+      performanceDateKey: "2026-11-30",
+    });
+    expect(reduced.performanceDateKey).toBe("2026-11-30");
+    expect(reduced.chunkStates["c0"].intervalDays).toBeLessThanOrEqual(8);
+  });
+
+  it("aggregates latest PracticeEvent.coachTakeaway across direct events, upgrades, and mergeSubUnitStates", () => {
+    const chunk0 = makeChunk("c0", 0, 0);
+    const chunk1 = makeChunk("c1", 1, 1);
+    const mergedChunk = makeChunk("c0+c1", 0, 1);
+    const t0 = Date.UTC(2026, 10, 10, 10, 0, 0);
+
+    const e0 = makeEvent({
+      eventId: "e0",
+      timestampMs: t0,
+      localDateKey: "2026-11-10",
+      startCoord: chunk0.startCoord,
+      endCoord: chunk0.endCoord,
+      speedMultiplier: 0.65,
+      autoGrade: 3,
+      coachTakeaway: "m.1 让旋律浮出 · 下一遍听句尾呼吸",
+    });
+    const e1Upgrade = makeEvent({
+      eventId: "e1",
+      timestampMs: t0 + 60_000,
+      localDateKey: "2026-11-10",
+      startCoord: chunk0.startCoord,
+      endCoord: chunk0.endCoord,
+      speedMultiplier: 0.85,
+      autoGrade: 4,
+      coachTakeaway: "m.1 颗粒均匀推向下一乐句",
+    });
+    const e2NoTakeaway = makeEvent({
+      eventId: "e2",
+      timestampMs: t0 + 120_000,
+      localDateKey: "2026-11-10",
+      startCoord: chunk0.startCoord,
+      endCoord: chunk0.endCoord,
+      practiceMode: "rh-only",
+      speedMultiplier: 0.85,
+      autoGrade: 3,
+    });
+
+    const reduced = reducePiecePracticeState([e0, e1Upgrade, e2NoTakeaway], {
+      pieceId: "p1",
+      chunks: [chunk0, chunk1],
+    });
+    expect(reduced.chunkStates["c0"].lastCoachTakeaway).toBe("m.1 颗粒均匀推向下一乐句");
+    expect(reduced.chunkStates["c1"]).toBeUndefined();
+
+    const s0 = {
+      ...createEmptyUnitState({
+        unitId: "c0",
+        unitKind: "chunk",
+        startCoord: chunk0.startCoord,
+        endCoord: chunk0.endCoord,
+        measureIndices: [0],
+        targetSpeed: 1,
+      }),
+      lastReviewedAtMs: t0 + 1000,
+      lastCoachTakeaway: "旧要点",
+    };
+    const s1 = {
+      ...createEmptyUnitState({
+        unitId: "c1",
+        unitKind: "chunk",
+        startCoord: chunk1.startCoord,
+        endCoord: chunk1.endCoord,
+        measureIndices: [1],
+        targetSpeed: 1,
+      }),
+      lastReviewedAtMs: t0 + 5000,
+      lastCoachTakeaway: "最新合并要点",
+    };
+    const merged = mergeSubUnitStates(mergedChunk, [s0, s1]);
+    expect(merged.lastCoachTakeaway).toBe("最新合并要点");
   });
 });

@@ -26,7 +26,7 @@ const fields: { [K in PracticeStore]: readonly (keyof PracticeStorageRecords[K])
     "cc64CommandEnabled", "microRestDurationSec", "audiationPreviewMode", "audiationImageryTimerEnabled",
     "overspeedProbeEnabled", "scaffoldingPreference", "l3SilentBeatEnabled",
     "ehsEnabled", "ehsLookaheadPreset", "ehsGhostOpacity", "ehsAutoStallFlashEnabled",
-    "freePracticeMinutes", "repairEdge", "updatedAtMs"],
+    "performanceDateKey", "freePracticeMinutes", "repairEdge", "updatedAtMs"],
   scoreBlobs: ["fingerprint", "bytes", "fileName", "byteLength", "lastAccessedAtMs", "sourceFormat", "repairAlternate"],
 };
 

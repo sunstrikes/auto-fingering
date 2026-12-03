@@ -4,6 +4,11 @@ import type {
   MotorChunk,
   PassageCluster,
 } from "../chunking/types";
+import {
+  DEFAULT_MAX_INTERVAL_DAYS,
+  diffLocalDateDays,
+  timestampToUtcDateKey,
+} from "../guided/motorFsrs";
 import type { SessionPlan } from "../guided/sessionPlanner";
 import type { GuidedTimeBoxMinutes } from "../store/useGuidedSessionStore";
 
@@ -17,6 +22,8 @@ export interface GuidedSessionLaunchCardProps {
   timeBoxMinutes: GuidedTimeBoxMinutes;
   selectedMacroSectionId: string | null;
   blindColdProbeEnabled?: boolean;
+  performanceDateKey?: string | null;
+  currentLocalDateKey?: string;
   onSelectTimeBox: (minutes: GuidedTimeBoxMinutes) => void;
   onSelectMacroSection: (sectionId: string | null) => void;
   onToggleBlindColdProbe?: () => void;
@@ -44,6 +51,8 @@ export function GuidedSessionLaunchCard({
   timeBoxMinutes,
   selectedMacroSectionId,
   blindColdProbeEnabled = false,
+  performanceDateKey = null,
+  currentLocalDateKey,
   onSelectTimeBox,
   onSelectMacroSection,
   onToggleBlindColdProbe,
@@ -69,6 +78,18 @@ export function GuidedSessionLaunchCard({
     return sum + Math.max(0, cluster.totalCoveredMeasures - protoMeasures);
   }, 0);
   const topLeverage = passageClusters.reduce((best, c) => Math.max(best, c.leverageRatio), 1);
+  const perfCountdown = (() => {
+    if (!performanceDateKey) return null;
+    const todayKey =
+      currentLocalDateKey ?? timestampToUtcDateKey(Date.now(), new Date().getTimezoneOffset());
+    const daysUntil = diffLocalDateDays(todayKey, performanceDateKey);
+    if (daysUntil < 0) return null;
+    const maxCap =
+      daysUntil <= 1
+        ? 1
+        : Math.min(DEFAULT_MAX_INTERVAL_DAYS, Math.max(1, Math.floor(daysUntil * 0.8)));
+    return { daysUntil, maxCap };
+  })();
 
   return (
     <section
@@ -78,13 +99,23 @@ export function GuidedSessionLaunchCard({
     >
       <div className="flex flex-wrap items-start justify-between gap-2 border-b border-slate-100 pb-2">
         <div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <span className="rounded-full bg-teal-100 px-2 py-0.5 text-[11px] font-semibold text-teal-800">
               Guided Session
             </span>
             <h2 className="text-sm font-semibold text-slate-900">
               {pieceTitle || "当前乐谱"} · 单曲科学练琴排课
             </h2>
+            {perfCountdown && (
+              <span
+                data-testid="guided-launch-performance-countdown"
+                className="rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-900"
+              >
+                {perfCountdown.daysUntil === 0
+                  ? "今日演出 · 间隔收紧至 1 天"
+                  : `距演出 ${perfCountdown.daysUntil} 天 · 上限 ${perfCountdown.maxCap} 天`}
+              </span>
+            )}
           </div>
           <p className="mt-0.5 text-xs text-slate-500">
             单曲时长制 · 先 Stage 0 友好落键（1 遍 ≥90% 或 2 分钟上限自动毕业），再转定速连贯与微休息。

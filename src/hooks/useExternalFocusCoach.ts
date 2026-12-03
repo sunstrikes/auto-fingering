@@ -21,6 +21,7 @@ import {
 } from "../coach/secretStorage";
 import {
   buildFreeStudioOfflineTip,
+  formatCoachTakeaway,
   generateOfflineCoachFeedback,
 } from "../coach/templates";
 import type {
@@ -35,6 +36,13 @@ import type { AcousticProfileResult } from "../guided/acousticProfile";
 import type { GuidedSessionPhase } from "../guided/pianoCommandKeys";
 import type { GuidedBoutSummary } from "../store/useGuidedSessionStore";
 
+export interface PersistCoachTakeawayParams {
+  eventId: string;
+  chunkId: string;
+  takeaway: string;
+  source: CoachResult["source"];
+}
+
 export interface UseExternalFocusCoachOptions {
   coachFetch?: typeof fetch;
   scoreDoc: ScoreDocument | null;
@@ -44,6 +52,8 @@ export interface UseExternalFocusCoachOptions {
   studioMode: "free" | "guided";
   sessionPhase: GuidedSessionPhase;
   lastBoutSummary: GuidedBoutSummary | null;
+  lastBoutEventId?: string | null;
+  onPersistCoachTakeaway?: (params: PersistCoachTakeawayParams) => void;
   onUpsertCueOverride: (entry: PerformanceCueOverrideEntry) => void;
 }
 
@@ -56,6 +66,8 @@ export function useExternalFocusCoach({
   studioMode,
   sessionPhase,
   lastBoutSummary,
+  lastBoutEventId = null,
+  onPersistCoachTakeaway,
   onUpsertCueOverride,
 }: UseExternalFocusCoachOptions) {
   const [settings, setSettings] = useState<CoachSettings>(() => readCoachSettings());
@@ -73,6 +85,8 @@ export function useExternalFocusCoach({
   const continuousBoutCountRef = useRef(0);
   const lastSummaryRef = useRef<GuidedBoutSummary | null>(null);
   const summaryAutoFiredRef = useRef(false);
+  const onPersistCoachTakeawayRef = useRef(onPersistCoachTakeaway);
+  onPersistCoachTakeawayRef.current = onPersistCoachTakeaway;
 
   const currentOrigin = globalThis.location?.origin;
   const userAgent = globalThis.navigator?.userAgent;
@@ -112,7 +126,11 @@ export function useExternalFocusCoach({
   );
 
   const runRemoteCoach = useCallback(
-    async (payload: CoachTelemetryPayload) => {
+    async (
+      payload: CoachTelemetryPayload,
+      targetEventId: string | null = null,
+      targetChunkId: string | null = null,
+    ) => {
       const token = ++reqTokenRef.current;
       setCoachLoading(true);
       try {
@@ -124,6 +142,19 @@ export function useExternalFocusCoach({
           currentOrigin,
           userAgent,
         });
+        // Always upgrade the originating PracticeEvent takeaway if the LLM output passed verification,
+        // even if the user has already advanced to a subsequent chunk.
+        if (res.source === "llm" && targetEventId && targetChunkId) {
+          const takeaway = formatCoachTakeaway(res.response);
+          if (takeaway) {
+            onPersistCoachTakeawayRef.current?.({
+              eventId: targetEventId,
+              chunkId: targetChunkId,
+              takeaway,
+              source: "llm",
+            });
+          }
+        }
         if (reqTokenRef.current !== token) return;
         setCoachResult(res);
         setDiagnostic(res.diagnostic ?? null);
@@ -149,23 +180,46 @@ export function useExternalFocusCoach({
     const payload = buildPayloadFromSummary(lastBoutSummary);
     if (!payload) return;
 
+    const targetEventId = lastBoutEventId ?? null;
+    const targetChunkId = lastBoutSummary.chunkId;
+    const templateResponse = generateOfflineCoachFeedback(payload);
+
     continuousBoutCountRef.current += 1;
     summaryAutoFiredRef.current = false;
     setCoachResult({
       source: "template",
-      response: generateOfflineCoachFeedback(payload),
+      response: templateResponse,
       telemetry: payload,
       retried: false,
     });
+
+    if (targetEventId) {
+      const takeaway = formatCoachTakeaway(templateResponse);
+      if (takeaway) {
+        onPersistCoachTakeawayRef.current?.({
+          eventId: targetEventId,
+          chunkId: targetChunkId,
+          takeaway,
+          source: "template",
+        });
+      }
+    }
 
     if (
       settings.cadence === "every-3-bouts" &&
       continuousBoutCountRef.current % 3 === 0 &&
       remoteConfigured
     ) {
-      void runRemoteCoach(payload);
+      void runRemoteCoach(payload, targetEventId, targetChunkId);
     }
-  }, [lastBoutSummary, buildPayloadFromSummary, settings.cadence, remoteConfigured, runRemoteCoach]);
+  }, [
+    lastBoutSummary,
+    lastBoutEventId,
+    buildPayloadFromSummary,
+    settings.cadence,
+    remoteConfigured,
+    runRemoteCoach,
+  ]);
 
   // Optional end-of-session auto summary cadence
   useEffect(() => {
@@ -184,7 +238,7 @@ export function useExternalFocusCoach({
       const payload = buildPayloadFromSummary(lastBoutSummary);
       if (payload) {
         summaryAutoFiredRef.current = true;
-        void runRemoteCoach(payload);
+        void runRemoteCoach(payload, lastBoutEventId ?? null, lastBoutSummary.chunkId);
       }
     }
   }, [
@@ -193,6 +247,7 @@ export function useExternalFocusCoach({
     settings.cadence,
     remoteConfigured,
     lastBoutSummary,
+    lastBoutEventId,
     buildPayloadFromSummary,
     runRemoteCoach,
   ]);
@@ -201,17 +256,31 @@ export function useExternalFocusCoach({
     if (!lastBoutSummary?.acousticProfile) return;
     const payload = buildPayloadFromSummary(lastBoutSummary);
     if (!payload) return;
+    const targetEventId = lastBoutEventId ?? null;
+    const targetChunkId = lastBoutSummary.chunkId;
     if (!remoteConfigured) {
+      const templateResponse = generateOfflineCoachFeedback(payload);
       setCoachResult({
         source: "template",
-        response: generateOfflineCoachFeedback(payload),
+        response: templateResponse,
         telemetry: payload,
         retried: false,
       });
+      if (targetEventId) {
+        const takeaway = formatCoachTakeaway(templateResponse);
+        if (takeaway) {
+          onPersistCoachTakeawayRef.current?.({
+            eventId: targetEventId,
+            chunkId: targetChunkId,
+            takeaway,
+            source: "template",
+          });
+        }
+      }
       return;
     }
-    void runRemoteCoach(payload);
-  }, [lastBoutSummary, buildPayloadFromSummary, remoteConfigured, runRemoteCoach]);
+    void runRemoteCoach(payload, targetEventId, targetChunkId);
+  }, [lastBoutSummary, lastBoutEventId, buildPayloadFromSummary, remoteConfigured, runRemoteCoach]);
 
   const handleChangeSettings = useCallback(
     (next: CoachSettings) => {
