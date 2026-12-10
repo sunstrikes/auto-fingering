@@ -3,6 +3,7 @@ import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
 import { afterEach, describe, expect, it } from "vitest";
+import { guidedObservations, resumeTarget } from "../src/practice/resumePractice";
 import { PracticeBackupPanel } from "../src/components/PracticeBackupPanel";
 import { MOTOR_FSRS_REDUCER_VERSION, type PiecePracticeState } from "../src/guided/motorFsrs";
 import { loadOrReducePiecePracticeState } from "../src/guided/replayInvalidation";
@@ -60,6 +61,25 @@ function makeEvent(overrides: Partial<PracticeEvent> = {}): PracticeEvent {
 }
 
 describe("Multi-device JSON union replay merge & conflict preview", () => {
+  it("rebuilds resume evidence from distinct witnessed bouts across repeated backup imports", async () => {
+    const local = createInMemoryStorage();
+    const other = createInMemoryStorage();
+    for (const [index, storage] of [local, other].entries()) {
+      const pieceId = "p" + index;
+      await storage.commit({
+        pieceProfiles: [{ pieceId, title: "Duet", fingerprints: ["fp"], measureHashesByFingerprint: { fp: ["a", "b"] } }],
+        practiceEvents: [makeEvent({ pieceId, scoreFingerprint: "fp", eventId: "pass" + index, timestampMs: 100 + index,
+          coveredMeasureBpms: { 1: 90 }, measureFaultCounts: { 1: { missed: 1, extra: 0, hesitations: 0 } } })],
+      });
+    }
+    const backup = await createPracticeBackup(other);
+    for (let n = 0; n < 2; n++) await importPracticeBackup(local, backup.metadataOnlyJson);
+    const observations = guidedObservations(await local.listPracticeEvents("p0"), "fp");
+    expect(observations[1]).toHaveLength(2);
+    expect(resumeTarget({ fingerprint: "fp", suggest: true }, "both", 0.75, 2, [120, 120], observations))
+      .toMatchObject({ reason: "missed", trouble: 1 });
+  });
+
   it("performs commutative (A ∪ B = B ∪ A) and idempotent two-device merge, unifying profiles and rebuilding derivedSnapshots & bestStableSpeed", async () => {
     const t0 = Date.UTC(2026, 10, 10, 10, 0, 0);
 

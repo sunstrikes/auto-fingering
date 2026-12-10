@@ -1,3 +1,4 @@
+import { observedMeasures, type ResumePass } from "../practice/resumePractice";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   buildMetronomeBeats,
@@ -142,6 +143,7 @@ export function usePlaybackAndMidi({
   const activeMetronomeBeatRef = useRef<MetronomeBeatEvent | null>(null);
   const [freeAcousticState, setFreeAcousticState] = useState<FreeAcousticState | null>(null);
   const [freeAcousticOpen, setFreeAcousticOpen] = useState<boolean>(false);
+  const resumeLoop = useRef<{ paused: AbLoopBounds; saved: AbLoopBounds } | null>(null);
   const [abLoop, setAbLoop] = useState<AbLoopBounds>(() => createDefaultAbLoopBounds(0));
   const [audioStatus, setAudioStatus] = useState<AudioEngineStatus>("idle");
   const [pianoTimbre, setPianoTimbre] = useState<PianoTimbreId>(() =>
@@ -179,6 +181,8 @@ export function usePlaybackAndMidi({
     activeChunkSteps: PracticeStep[];
   } | null>(null);
 
+  const resumeStrikeRef = useRef<((midi: number) => void) | null>(null);
+  const resumePassRef = useRef<((pass: ResumePass) => void) | null>(null);
   const freeLoopContextRef = useRef<{
     waitingModeEnabled: boolean;
     practiceSteps: PracticeStep[];
@@ -270,6 +274,8 @@ export function usePlaybackAndMidi({
           deviceNames: ctx.deviceNames,
         });
         if (!analyzed) return;
+        resumePassRef.current?.({ covered: observedMeasures(ctx.practiceSteps, loopSteps, analyzed.attribution),
+          mode: ctx.effectivePracticeMode, tempoMultiplier: anchor.speedMultiplier, at: ctx.nowMs() });
         setFreeAcousticState((prev) => ({
           profile: analyzed.acousticProfile,
           startMeasureIndex,
@@ -307,6 +313,9 @@ export function usePlaybackAndMidi({
         if (routed.intercepted) {
           return;
         }
+      }
+      if (guidedState?.studioMode !== "guided" && event.source === "midi" && event.velocity > 0) {
+        resumeStrikeRef.current?.(event.midi);
       }
       const shouldPlayLocalAudio = waitingActive
         ? midiLocalSoundRef.current
@@ -427,6 +436,14 @@ export function usePlaybackAndMidi({
   };
 
   const measureCount = scoreDoc?.measureCount ?? 0;
+
+  const suspendLoopForResume = () => {
+    if (!abLoop.enabled) return;
+    const paused = { ...abLoop, enabled: false };
+    resumeLoop.current = { paused, saved: abLoop };
+    setAbLoop(paused);
+    playbackEngineRef.current?.setAbLoop(paused);
+  };
 
   const updateAbLoop = (next: AbLoopBounds) => {
     const normalized = normalizeAbLoopBounds(next, measureCount);
@@ -565,6 +582,8 @@ export function usePlaybackAndMidi({
     freeAcousticOpen,
     setFreeAcousticOpen,
     abLoop,
+    savedAbLoop: resumeLoop.current?.paused === abLoop ? resumeLoop.current.saved : abLoop,
+    suspendLoopForResume,
     setAbLoop,
     audioStatus,
     pianoTimbre,
@@ -579,6 +598,8 @@ export function usePlaybackAndMidi({
     setMidiLocalSound,
     midiState,
     midiDeviceNames,
+    resumeStrikeRef,
+    resumePassRef,
     pressedMidis,
     sustainPedalPressed,
     guidedControllerRef,

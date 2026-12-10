@@ -62,6 +62,8 @@ export interface PracticeEvent {
     handSyncStatus?: "green" | "amber" | "red";
     bleQuantizationRelaxed?: boolean;
   };
+  /** Target BPM for each measure whose first and last steps were witnessed in this bout. */
+  coveredMeasureBpms?: Record<number, number>;
   measureFaultCounts: Record<number, { missed: number; extra: number; hesitations: number }>;
   coachTakeaway?: string;
 }
@@ -92,6 +94,7 @@ export interface RepairEdge {
 
 export interface WorkspacePrefs {
   scopeKey: string;
+  resumePractice?: import("../practice/resumePractice").ResumePractice;
   lastOpenedPieceId?: string;
   scoreFingerprint?: string;
   handSpanProfile?: HandSpanProfile;

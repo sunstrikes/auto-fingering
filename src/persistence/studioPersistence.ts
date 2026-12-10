@@ -185,14 +185,16 @@ export async function archivePieceAndRestart(storage: PracticeStoragePort, previ
   const identity = getScoreIdentity(score);
   const restarted = newPieceProfile(score, identity);
   const now = Date.now();
+  const restartedPrefs: WorkspacePrefs = { ...prefs, resumePractice: undefined, scopeKey: restarted.pieceId,
+    scoreFingerprint: identity.fingerprint, freePracticeMinutes: 0, updatedAtMs: now };
   await storage.commit({
     pieceProfiles: [{ ...previous, archivedAtMs: now }, restarted],
     workspacePrefs: [
-      { ...prefs, scopeKey: restarted.pieceId, scoreFingerprint: identity.fingerprint, freePracticeMinutes: 0, updatedAtMs: now },
+      restartedPrefs,
       lastOpenedRecord(restarted.pieceId, now),
     ],
   });
-  return restarted;
+  return { profile: restarted, prefs: restartedPrefs };
 }
 
 export async function requestPracticeDurability(storage: PracticeStoragePort): Promise<boolean> {

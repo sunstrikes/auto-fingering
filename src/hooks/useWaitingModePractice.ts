@@ -985,6 +985,7 @@ export function useWaitingModePractice({
     practiceAccuracyPercent,
     practiceProgression,
     resetPracticeProgress,
+    getWaitingStep: () => practiceSteps[waitingStateRef.current.currentStepIndex],
     resetWaitingCursor: (stepIndex = 0) => setWaitingStateSync(createWaitingModeState(stepIndex)),
     handleAdvanceProgressionMeasures,
     handlePracticeModeChange,

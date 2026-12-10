@@ -209,7 +209,7 @@ export function buildMetronomeBeats(scoreDoc: ScoreDocument): ScheduledMetronome
   return beats;
 }
 
-function getBpmAtTick(scoreDoc: ScoreDocument, tick: number): number {
+export function getBpmAtTick(scoreDoc: ScoreDocument, tick: number): number {
   const points = scoreDoc.tempoPoints;
   if (!points || points.length === 0) return 100;
   let bpm = points[0].bpm;

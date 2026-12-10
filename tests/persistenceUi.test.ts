@@ -3,6 +3,8 @@ import { act, createElement, StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, expect, it, vi } from "vitest";
 import App from "../src/App";
+import { getBpmAtTick } from "../src/audio/metronome";
+import type { MIDIInputLike } from "../src/midi/webMidi";
 import type { ScoreRendererHandle } from "../src/components/ScoreViewer";
 import type { PracticeStoragePort } from "../src/persistence/storagePort";
 import { createPracticeBackup, importPracticeBackup } from "../src/persistence/backupMerge";
@@ -28,11 +30,12 @@ const roots: ReturnType<typeof createRoot>[] = [];
 afterEach(() => {
   for (const root of roots.splice(0)) act(() => root.unmount());
   document.body.replaceChildren();
+  localStorage.clear();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
 
-async function mount(practiceStorage: PracticeStoragePort, solverClient?: SolverClient) {
+async function mount(practiceStorage: PracticeStoragePort, solverClient?: SolverClient, midiInput?: MIDIInputLike) {
   vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false }));
   const element = document.createElement("div");
   document.body.append(element);
@@ -47,6 +50,7 @@ async function mount(practiceStorage: PracticeStoragePort, solverClient?: Solver
   await act(async () => {
     root.render(createElement(StrictMode, {}, createElement(App, {
       practiceStorage,
+      midiDeps: midiInput ? { requestMIDIAccess: async () => ({ inputs: new Map([[midiInput.id, midiInput]]), onstatechange: null }) } : undefined,
       solverClientFactory: () => solverClient ?? ({
         solve: async (slices, profile, options) => solveFingering(slices, profile, options),
         dispose() {},
@@ -404,4 +408,112 @@ it("restores same-fingerprint repair Undo and Redo from a full backup without a 
   await act(async () => undone.element.querySelector<HTMLButtonElement>('[data-testid="redo-btn"]')!.click());
   expect(duration()).toBe(1);
   expect(undone.rendered()).toMatch(/<fingering[^>]*>4<\/fingering>/);
+});
+
+it("remembers a chosen measure across reopening and consumes it only on a played note", async () => {
+  const storage = createInMemoryStorage();
+  const input: MIDIInputLike = { id: "piano", onmidimessage: null };
+  const source = xml.replace("</part>", '<measure number="2"><note><pitch><step>D</step><octave>3</octave></pitch><duration>1</duration><staff>2</staff></note></measure></part>');
+  const {pieceId} = await seed(storage, source);
+  let ui = await mount(storage, undefined, input);
+  const saved = async () => (await storage.get("workspacePrefs", pieceId))?.resumePractice;
+  const click = async (label: string) => {
+    const button = [...ui.element.querySelectorAll<HTMLButtonElement>('section[aria-label="续练"] button')]
+      .find(item => item.textContent === label);
+    expect(button, label).toBeDefined();
+    await act(async () => button!.click());
+  };
+  await act(async () => { await vi.waitFor(() => expect(ui.rendered()).toContain("First Étude")); });
+  await act(async () => useStudioStore.getState().selectMeasure(1));
+  await click("续练设置");
+  await click("下次从第 2 小节开始");
+  await vi.waitFor(async () => expect((await saved())?.next).toBe(1));
+  act(() => roots.pop()!.unmount());
+  ui = await mount(storage, undefined, input);
+  await act(async () => { await vi.waitFor(() => expect(ui.rendered()).toContain("First Étude")); });
+  await click("从第 2 小节开始");
+  expect(useStudioStore.getState().selectedMeasureIndex).toBe(1);
+  await act(async () => input.onmidimessage!({data: [0xb0, 64, 127]}));
+  expect((await saved())?.next).toBe(1);
+  await act(async () => input.onmidimessage!({data: [0x90, 70, 96]}));
+  await vi.waitFor(async () => {
+    expect((await saved())?.next).toBeUndefined();
+    expect((await saved())?.last).toBe(1);
+  });
+});
+
+it.each([false, true])("clears repeated misses after a witnessed MIDI pass (waiting mode %s)", async waiting => {
+  const storage = createInMemoryStorage();
+  const input: MIDIInputLike = { id: "piano", onmidimessage: null };
+  const source = xml.replace("</part>", '<measure number="2"><note><pitch><step>D</step><octave>3</octave></pitch><duration>1</duration><staff>2</staff></note></measure></part>');
+  const {pieceId, identity, score} = await seed(storage, source);
+  const prefs = (await storage.get("workspacePrefs", pieceId))!;
+  const speed = getBpmAtTick(score, score.measureTimelines[1].startTick) * prefs.speedMultiplier!;
+  await storage.commit({ workspacePrefs: [{ ...prefs, abLoop: { ...prefs.abLoop!, endMeasureIndex: 1 },
+    resumePractice: { fingerprint: identity.fingerprint, suggest: true, observations: {
+      1: [1, 2].map(at => ({ at, speed, mode: "lh-only", missed: true })),
+    } } }] });
+  let ui = await mount(storage, undefined, input);
+  const card = () => ui.element.querySelector('section[aria-label="续练"]')!;
+  await vi.waitFor(() => expect(card()?.textContent).toContain("最近两遍"));
+  if (waiting) {
+    await act(async () => ui.element.querySelector<HTMLButtonElement>('[data-testid="waiting-mode-toggle-btn"]')!.click());
+    const begin = [...card().querySelectorAll("button")].find(b => b.textContent?.includes("从第 1 小节开始"))!;
+    await act(async () => begin.click());
+    expect(ui.element.querySelector('[data-testid="measure-ruler-item-1"]')?.getAttribute("data-in-ab-loop")).toBe("false");
+    expect((await storage.get("workspacePrefs", pieceId))?.abLoop).toEqual({ ...prefs.abLoop, endMeasureIndex: 1 });
+    await act(async () => input.onmidimessage!({data: [0x90, 48, 96]}));
+  } else {
+    await act(async () => ui.element.querySelector<HTMLButtonElement>('[data-testid="measure-ruler-item-1"]')!.click());
+  }
+  await act(async () => input.onmidimessage!({data: [0x90, 50, 96]}));
+  await vi.waitFor(async () => expect((await storage.get("workspacePrefs", pieceId))?.resumePractice?.observations?.[1].at(-1)?.missed).toBe(false));
+  act(() => roots.pop()!.unmount());
+  ui = await mount(storage);
+  await vi.waitFor(() => expect(card()?.textContent).toContain("上次弹到这里"));
+  expect(card().textContent).toContain("从第 2 小节开始");
+});
+
+it("aligns a left-hand rest with the next playable step and keeps the pin on the rest", async () => {
+  const storage = createInMemoryStorage();
+  const input: MIDIInputLike = { id: "piano", onmidimessage: null };
+  const source = xml.replace("</part>",
+    '<measure number="2"><note><pitch><step>G</step><octave>4</octave></pitch><duration>1</duration><staff>1</staff></note></measure>' +
+    '<measure number="3"><note><pitch><step>D</step><octave>3</octave></pitch><duration>1</duration><staff>2</staff></note></measure></part>');
+  const {pieceId, identity} = await seed(storage, source);
+  const prefs = (await storage.get("workspacePrefs", pieceId))!;
+  await storage.commit({ workspacePrefs: [{ ...prefs, resumePractice: { fingerprint: identity.fingerprint, next: 1 } }] });
+  const ui = await mount(storage, undefined, input);
+  const button = () => [...ui.element.querySelectorAll("button")].find(b => b.textContent === "从第 2 小节开始");
+  await vi.waitFor(() => expect(button()).toBeDefined());
+  await act(async () => ui.element.querySelector<HTMLButtonElement>('[data-testid="waiting-mode-toggle-btn"]')!.click());
+  await act(async () => button()!.click());
+  expect(useStudioStore.getState().selectedMeasureIndex).toBe(2);
+  await act(async () => input.onmidimessage!({data: [0x90, 50, 96]}));
+  await vi.waitFor(async () => expect((await storage.get("workspacePrefs", pieceId))?.resumePractice)
+    .toMatchObject({ next: 1, last: 2 }));
+});
+
+it("recovers a dismissal after navigation interrupts the preference write and includes it in backups", async () => {
+  const storage = createInMemoryStorage();
+  const {pieceId, identity, score} = await seed(storage);
+  const prefs = (await storage.get("workspacePrefs", pieceId))!;
+  const speed = getBpmAtTick(score, 0) * prefs.speedMultiplier!;
+  const beforeDismiss = { ...prefs, resumePractice: { fingerprint: identity.fingerprint, suggest: true,
+    observations: { 0: [1, 2].map(at => ({ at, speed, mode: "lh-only" as const, missed: true })) } } };
+  await storage.commit({ workspacePrefs: [beforeDismiss] });
+  let ui = await mount(storage);
+  const defer = () => [...ui.element.querySelectorAll("button")].find(b => b.textContent === "先放下这段");
+  await vi.waitFor(() => expect(defer()).toBeDefined());
+  await act(async () => defer()!.click());
+  await act(async () => { window.dispatchEvent(new Event("pagehide")); });
+  act(() => roots.pop()!.unmount());
+  // Model a browser cancelling the last IDB transaction at navigation.
+  await storage.commit({ workspacePrefs: [beforeDismiss] });
+  ui = await mount(storage);
+  await vi.waitFor(() => expect(ui.element.querySelector('section[aria-label="续练"]')).toBeTruthy());
+  expect(defer()).toBeUndefined();
+  const backup = await createPracticeBackup(storage);
+  const exported = JSON.parse(backup.metadataOnlyJson).workspacePrefs.find((p: { scopeKey: string }) => p.scopeKey === pieceId);
+  expect(exported.resumePractice.dismissedThrough[0]).toBeGreaterThan(2);
 });

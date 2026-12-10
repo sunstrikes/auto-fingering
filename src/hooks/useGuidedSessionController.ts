@@ -56,6 +56,7 @@ import { useGuidedSessionLifecycle } from "./guided/useGuidedSessionLifecycle";
 export { getMidisForChunk, getStepsForChunk };
 
 export interface UseGuidedSessionControllerOptions {
+  onResumeEvent?: Parameters<typeof useGuidedBoutRunner>[0]["onResumeEvent"];
   scoreDoc: ScoreDocument | null;
   solveResult: SolveResult | null;
   anchors?: Record<string, AnchorOverride>;
@@ -96,6 +97,7 @@ const EMPTY_PERFORMANCE_CUES: PerformanceCue[] = [];
  * auto-graduation, continuous Motor Chunk playback, Micro-Rest timers, and Suspend/Resume.
  */
 export function useGuidedSessionController({
+  onResumeEvent,
   scoreDoc,
   solveResult,
   anchors = EMPTY_ANCHORS,
@@ -280,6 +282,7 @@ export function useGuidedSessionController({
   });
 
   const boutRunner = useGuidedBoutRunner({
+    onResumeEvent,
     scoreDoc,
     practiceSteps,
     motorChunks,

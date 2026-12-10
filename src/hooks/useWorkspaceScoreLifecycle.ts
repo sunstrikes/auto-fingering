@@ -2,12 +2,13 @@ import { useEffect, useRef, useState } from "react";
 import type { HandSpanProfile, ScoreDocument, SolveResult } from "../domain/types";
 import { parseMusicXml } from "../musicxml/parser";
 import { loadScoreInput, type LoadedScoreSession } from "../musicxml/scoreSession";
+import { recoverResume } from "../persistence/resumeCheckpoint";
 import { getScoreIdentity } from "../persistence/fingerprint";
 import { applyDraft, type AnchorState } from "../persistence/anchorDrafts";
 import { archivePieceAndRestart, newPieceProfile, readLastOpenedPrefs, readRepairAlternate, resolvePieceOpen,
   type CurrentWorkspace, type OpenChoice, type OpenDecision } from "../persistence/studioPersistence";
 import type { BackupImportResolutions } from "../persistence/backupMerge";
-import type { PieceProfile, ScoreBlobSource, WorkspacePrefs } from "../persistence/storagePort";
+import type { PieceProfile, PracticeEvent, ScoreBlobSource, WorkspacePrefs } from "../persistence/storagePort";
 import { useStudioStore, type StudioSnapshot, type StudioState } from "../store/useStudioStore";
 import { SolverCancelledError } from "../workers/solverClient";
 import type { usePracticePersistence } from "./usePracticePersistence";
@@ -16,7 +17,7 @@ interface WorkspaceScoreLifecycleOptions {
   persistence: Pick<ReturnType<typeof usePracticePersistence>, "storage" | "getActive" | "activate" | "persistCurrent" | "importBackup">;
   durablePrefs: CurrentWorkspace["prefs"];
   solveScore(score: ScoreDocument, profile: HandSpanProfile, ignoreAnchors: boolean, state: AnchorState): Promise<SolveResult>;
-  restorePreferences(score: ScoreDocument, saved: WorkspacePrefs | undefined, profile?: PieceProfile): void;
+  restorePreferences(score: ScoreDocument, saved: WorkspacePrefs | undefined, profile?: PieceProfile, events?: PracticeEvent[]): void;
   stopPlayback(): void;
   resetPracticeProgress(): void;
 }
@@ -76,7 +77,7 @@ export function useWorkspaceScoreLifecycle({
       }
     }
     assertCurrent();
-    const saved = identity?.prefs;
+    let saved = identity?.prefs;
     const profile = saved?.handSpanProfile ?? store.handSpanProfile;
     const ignore = identity?.fingeringDecision === "adopt-imported"
       ? false : saved?.ignoreExistingFingerings ?? store.ignoreExistingFingerings;
@@ -105,10 +106,21 @@ export function useWorkspaceScoreLifecycle({
         // Missing or damaged alternate must not prevent reopening the active score.
       }
     }
+    const events = storage && identity?.profile
+      ? await storage.listPracticeEvents(identity.profile.pieceId).catch(() => []) : [];
     assertCurrent();
+    if (storage && identity?.profile) {
+      const fingerprint = saved?.resumePractice?.fingerprint ?? getScoreIdentity(score).fingerprint;
+      const recovered = recoverResume(identity.profile.pieceId, saved?.resumePractice, fingerprint);
+      if (recovered && recovered !== saved?.resumePractice) {
+        saved = { ...saved, scopeKey: identity.profile.pieceId, resumePractice: recovered };
+        await storage.commit({ workspacePrefs: [saved] }).catch(() => { /* Keep the checkpoint for the next open. */ });
+        assertCurrent();
+      }
+    }
     store.setHandSpanProfile(profile);
     store.setIgnoreExistingFingerings(ignore);
-    restorePreferences(score, saved, identity?.profile);
+    restorePreferences(score, saved, identity?.profile, events);
     if (storage) persistence.activate(identity?.profile ?? newPieceProfile(score), saved?.freePracticeMinutes, cachedPrefs ? "restore" : "open");
     store.setSolvedScore({ scoreDoc: score, rawXmlText: session.rawXmlText, mxlContainer: session.mxlContainer,
       fileName: name, exportFormat: session.sourceFormat, solveResult: result, resetHistory: true,
@@ -189,7 +201,8 @@ export function useWorkspaceScoreLifecycle({
     const result = await solveScore(score, state.handSpanProfile, state.ignoreExistingFingerings, applyDraft(score));
     const restarted = await archivePieceAndRestart(storage, active.profile, score, durablePrefs);
     resetPracticeProgress();
-    persistence.activate(restarted);
+    restorePreferences(score, restarted.prefs, restarted.profile);
+    persistence.activate(restarted.profile);
     state.setSolvedScore({ scoreDoc: score, rawXmlText: state.rawXmlText, mxlContainer: state.mxlContainer,
       fileName: state.fileName, exportFormat: state.exportFormat, solveResult: result, resetHistory: true });
   };

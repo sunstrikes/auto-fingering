@@ -1,3 +1,4 @@
+import { mergeResumeEvidence } from "../practice/resumePractice";
 import { buildDerivedSnapshot } from "../guided/replayInvalidation";
 import { reducePiecePracticeState, sortPracticeEventsChronologically } from "../guided/motorFsrs";
 import { isSimilarScore } from "./fingerprint";
@@ -161,6 +162,11 @@ function isAcoustic(value: unknown) {
     optional(row.bleQuantizationRelaxed, isBoolean);
 }
 
+function isMeasureValues(value: unknown, valid: (n: unknown) => boolean) {
+  return value !== null && typeof value === "object" && !Array.isArray(value) &&
+    Object.entries(value).every(([key, n]) => /^(0|[1-9]\d*)$/.test(key) && valid(n));
+}
+
 function isPracticeEvent(row: ObjectRecord) {
   return isString(row.pieceId) && isString(row.scoreFingerprint) && isNonnegative(row.timestampMs) &&
     isString(row.localDateKey) && /^\d{4}-\d{2}-\d{2}$/.test(row.localDateKey) && isInteger(row.timezoneOffsetMin) &&
@@ -173,6 +179,7 @@ function isPracticeEvent(row: ObjectRecord) {
     optional(row.ehsLookaheadPreset, (preset) => preset === "off" || preset === "1-beat" || preset === "2-beats" || preset === "1-bar") &&
     (row.autoGrade === 1 || row.autoGrade === 2 || row.autoGrade === 3 || row.autoGrade === 4) &&
     optional(row.userGradeOverride, (grade) => grade === 2) && isFluency(row.fluency) && optional(row.acoustic, isAcoustic) &&
+    optional(row.coveredMeasureBpms, value => isMeasureValues(value, n => isNumber(n) && n > 0)) &&
     Object.entries(asObject(row.measureFaultCounts)).every(([index, value]) => {
       const { missed, extra, hesitations } = asObject(value);
       return /^(0|[1-9]\d*)$/.test(index) && isCount(Number(index)) && isCount(missed) && isCount(extra) && isCount(hesitations);
@@ -187,10 +194,24 @@ function isDraft(row: ObjectRecord) {
   return isString(row.pieceId) && isString(row.sourceFingeringHash) && isNumber(row.updatedAtMs) &&
     isStringList(row.removedRawCoords) && Object.values(asObject(row.anchorsByCoord)).every(isAnchor);
 }
+export function isResumePractice(value: unknown): value is NonNullable<WorkspacePrefs["resumePractice"]> {
+  const resume = asObject(value);
+  if (!isString(resume.fingerprint) || !optional(resume.positionUpdatedAt, isNonnegative) || !optional(resume.next, isCount) ||
+      !optional(resume.nextFingerprint, isString) || !optional(resume.dismissedThrough, value => isMeasureValues(value, isNonnegative)) ||
+      !optional(resume.last, isCount) || !optional(resume.suggest, isBoolean)) return false;
+  if (resume.observations === undefined) return true;
+  if (!resume.observations || typeof resume.observations !== "object" || Array.isArray(resume.observations)) return false;
+  return Object.entries(resume.observations).every(([key, history]) =>
+    /^(0|[1-9]\d*)$/.test(key) && Array.isArray(history) && history.every(item => {
+      const row = asObject(item);
+      return optional(row.passId, isString) && isNonnegative(row.at) && isPracticeMode(row.mode) && isNumber(row.speed) && row.speed > 0 && isBoolean(row.missed);
+    }));
+}
+
 function hasValidPrefs(row: ObjectRecord) {
   const validOptional = (key: string, validate: (value: unknown) => boolean) =>
     row[key] === undefined || validate(row[key]);
-  return validOptional("speedMultiplier", isNumber) && validOptional("freePracticeMinutes", isNumber) &&
+  return validOptional("resumePractice", isResumePractice) && validOptional("speedMultiplier", isNumber) && validOptional("freePracticeMinutes", isNumber) &&
     validOptional("updatedAtMs", isNumber) && validOptional("lastOpenedPieceId", isString) &&
     validOptional("scoreFingerprint", isString) && validOptional("singleStaffHand", (hand) => hand === "RH" || hand === "LH") &&
     validOptional("practiceMode", isPracticeMode) &&
@@ -778,9 +799,14 @@ export async function importPracticeBackup(
       explicit !== undefined
         ? explicit === "adopt-imported"
         : (impPref.updatedAtMs ?? 0) > (locPref.updatedAtMs ?? -1);
-    if (adopt) {
-      mergedPrefs.push(impPref);
-      effectivePrefsByScope.set(scopeKey, impPref);
+    const preferred = adopt ? impPref : locPref;
+    const other = adopt ? locPref : impPref;
+    const base = preferred.resumePractice ?? (preferred.scoreFingerprint ? { fingerprint: preferred.scoreFingerprint } : undefined);
+    const resumePractice = base && other.resumePractice ? mergeResumeEvidence(base, other.resumePractice) : base;
+    const merged = resumePractice !== base ? { ...preferred, resumePractice } : preferred;
+    if (adopt || merged !== locPref) {
+      mergedPrefs.push(merged);
+      effectivePrefsByScope.set(scopeKey, merged);
     }
   }
 

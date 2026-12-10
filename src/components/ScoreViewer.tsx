@@ -1585,7 +1585,11 @@ export function ScoreViewer({
 
     if (!onSelectNote || !rendererRef.current?.hitTestNoteAtClientPoint) return;
     const hit = rendererRef.current.hitTestNoteAtClientPoint(event.clientX, event.clientY);
-    if (!hit) return;
+    if (!hit) {
+      const measure = rendererRef.current.hitTestMeasureAtClientPoint?.(event.clientX, event.clientY);
+      if (measure != null) onSelectMeasure?.(measure);
+      return;
+    }
     const matched = matchHitToNoteEvent(hit, noteEvents);
     if (matched) {
       onSelectNote(matched.noteUid, {

@@ -1,3 +1,6 @@
+import { useResumePractice } from "./hooks/useResumePractice";
+import { ResumePracticeCard } from "./components/ResumePracticeCard";
+import { resumeTarget } from "./practice/resumePractice";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   createDefaultAbLoopBounds,
@@ -108,6 +111,7 @@ export default function App({
   const priorLambda = useStudioStore((s) => s.priorLambda);
   const customModelBaseUrl = useStudioStore((s) => s.customModelBaseUrl);
   const scoreDoc = useStudioStore((s) => s.scoreDoc);
+  const resume = useResumePractice(scoreDoc, nowMs);
   const renderedXml = useStudioStore((s) => s.renderedXml);
   const solveResult = useStudioStore((s) => s.solveResult);
   const fingerByNoteUid = useStudioStore((s) => s.fingerByNoteUid);
@@ -212,11 +216,45 @@ export default function App({
     nowMs,
   };
 
+  playback.resumeStrikeRef.current = (midi) => {
+    const step = waiting.waitingModeEnabled && playback.playbackState !== "stopped" ? waiting.getWaitingStep() : undefined;
+    resume.onStrike(midi, useStudioStore.getState().selectedMeasureIndex, waiting.practiceSteps, step,
+      !waiting.waitingModeEnabled && playback.playbackState === "stopped", waiting.effectivePracticeMode, playback.playbackSpeed);
+  };
+  playback.resumePassRef.current = resume.onPass;
+  const selectPracticeMeasure = (measure: number, fromResumeCard = false) => {
+    const step = waiting.practiceSteps.find(item => item.measureIndex >= measure);
+    if (fromResumeCard) {
+      if (!step) return false;
+      playback.suspendLoopForResume();
+      waiting.handleStop();
+    }
+    const start = (fromResumeCard || waiting.waitingModeEnabled) && step ? step.measureIndex : measure;
+    waiting.handleSelectMeasure(start);
+    const waitForKey = waiting.waitingModeEnabled && (fromResumeCard || playback.playbackState === "stopped");
+    if (step && (fromResumeCard || waitForKey)) {
+      waiting.resetWaitingCursor(step.stepIndex);
+      playback.syncToPracticeStep(step, waitForKey ? "paused" : "stopped");
+      if (waitForKey) playback.updatePlaybackState("paused");
+    }
+    resume.arm(start, waiting.practiceSteps, waiting.effectivePracticeMode, playback.playbackSpeed);
+    return true;
+  };
+  const selectPracticeNote = (noteUid: string, anchorRect?: PopoverAnchorRect) => {
+    waiting.handleSelectNote(noteUid, anchorRect);
+    const selected = useStudioStore.getState().selectedMeasureIndex;
+    if (selected !== null) resume.arm(selected, waiting.practiceSteps, waiting.effectivePracticeMode, playback.playbackSpeed, noteUid);
+  };
+  const suggestedStart = useMemo(
+    () => resumeTarget(resume.state, waiting.effectivePracticeMode, playback.playbackSpeed, scoreDoc?.measureCount ?? 0, resume.measureBpms, resume.evidence),
+    [resume.state, resume.evidence, resume.measureBpms, waiting.effectivePracticeMode, playback.playbackSpeed, scoreDoc?.measureCount],
+  );
   const durablePrefs = useMemo(
     () => ({
+      ...(resume.state.fingerprint ? { resumePractice: resume.state } : {}),
       handSpanProfile,
       speedMultiplier: playback.playbackSpeed,
-      abLoop: playback.abLoop,
+      abLoop: playback.savedAbLoop,
       practiceMode: waiting.effectivePracticeMode,
       singleStaffHand,
       ignoreExistingFingerings,
@@ -236,9 +274,10 @@ export default function App({
       ...(performanceDateKey ? { performanceDateKey } : {}),
     }),
     [
+      resume.state,
       handSpanProfile,
       playback.playbackSpeed,
-      playback.abLoop,
+      playback.savedAbLoop,
       waiting.effectivePracticeMode,
       singleStaffHand,
       ignoreExistingFingerings,
@@ -283,7 +322,8 @@ export default function App({
     durablePrefs,
     solveScore: scoreCtrl.solveScore,
     resetPracticeProgress: resetAllPracticeProgress,
-    restorePreferences(score, saved, profile) {
+    restorePreferences(score, saved, profile, events) {
+      resume.restore(score, saved?.resumePractice, profile, events);
       const loop = saved?.abLoop
         ? normalizeAbLoopBounds(saved.abLoop, score.measureCount)
         : createDefaultAbLoopBounds(score.measureCount);
@@ -360,6 +400,7 @@ export default function App({
   });
 
   const guided = useGuidedSessionController({
+    onResumeEvent: resume.onGuidedEvent,
     scoreDoc,
     solveResult,
     anchors,
@@ -706,7 +747,7 @@ export default function App({
             freeAcousticOpen={playback.freeAcousticOpen}
             setFreeAcousticOpen={playback.setFreeAcousticOpen}
             freeAcousticCoachTip={freeAcousticCoachTip}
-            onSelectMeasure={waiting.handleSelectMeasure}
+            onSelectMeasure={selectPracticeMeasure}
             totalPracticeFaults={waiting.totalPracticeFaults}
             practiceAnalytics={waiting.practiceAnalytics}
             handsRejoinSpeed={waiting.handsRejoinSpeed}
@@ -723,7 +764,7 @@ export default function App({
             lastDiff={lastDiff}
             diffDropdownOpen={diffDropdownOpen}
             setDiffDropdownOpen={setDiffDropdownOpen}
-            onSelectNote={waiting.handleSelectNote}
+            onSelectNote={selectPracticeNote}
           />
         )}
 
@@ -736,6 +777,19 @@ export default function App({
           </div>
         )}
 
+        {scoreDoc && guided.studioMode === "free" && scoreDoc.measureCount > 0 && (
+          <ResumePracticeCard
+            key={resume.visit + ":" + resume.state.fingerprint}
+            state={resume.state}
+            target={suggestedStart}
+            count={scoreDoc.measureCount}
+            selected={selectedMeasureIndex ?? 0}
+            playingStarted={resume.started}
+            onUpdate={change => resume.update(change, true)}
+            onDismiss={resume.dismiss}
+            onBegin={index => selectPracticeMeasure(index, true)}
+          />
+        )}
         {/* Top Pane: Continuous Scrolling Score Canvas + Inline Note Anchor Popover */}
         <div
           data-testid="top-score-pane"
@@ -784,8 +838,8 @@ export default function App({
             blindProbeLabel={guided.blindProbeLabel}
             onTriggerBlindPeek={guided.triggerBlindPeek}
             onLayoutModeChange={setLayoutMode}
-            onSelectMeasure={waiting.handleSelectMeasure}
-            onSelectNote={waiting.handleSelectNote}
+            onSelectMeasure={selectPracticeMeasure}
+            onSelectNote={selectPracticeNote}
             onPickAbMeasure={playback.handlePickAbMeasure}
             onMeasureGeometryChange={setMeasureGeometry}
             onSplitChunkAtMeasure={chunking.handleSplitChunkAtMeasure}
@@ -870,7 +924,7 @@ export default function App({
           onPause={waiting.handlePause}
           onStop={waiting.handleStop}
           onJumpToStart={waiting.handleJumpToStart}
-          onJumpToMeasure={waiting.handleSelectMeasure}
+          onJumpToMeasure={selectPracticeMeasure}
           onChangeSpeed={playback.handleSpeedChange}
           onToggleMetronome={playback.handleToggleMetronome}
           onToggleWaitingMode={waiting.handleToggleWaitingMode}
@@ -906,7 +960,7 @@ export default function App({
             onContinueNext={() => guided.executeCommandAction("continue-next")}
             onReplayCurrent={() => guided.executeCommandAction("replay-chunk")}
             onSelectTroubleMeasure={(measureIndex) => {
-              waiting.handleSelectMeasure(measureIndex);
+              selectPracticeMeasure(measureIndex);
               guided.setBottomSlotView("piano");
             }}
             onMarkHard={() => void guided.handleMarkLastBoutHard()}

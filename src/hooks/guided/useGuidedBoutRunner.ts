@@ -1,3 +1,5 @@
+import { getBpmAtTick } from "../../audio/metronome";
+import { observedMeasures, targetBpm } from "../../practice/resumePractice";
 import { useCallback, useRef } from "react";
 import type { PlaybackClockAnchor, PlaybackEngine } from "../../audio/playbackEngine";
 import type {
@@ -47,6 +49,7 @@ import {
 } from "./guidedSessionHelpers";
 
 export interface UseGuidedBoutRunnerOptions {
+  onResumeEvent?: (event: PracticeEvent) => void;
   scoreDoc: ScoreDocument | null;
   practiceSteps: PracticeStep[];
   motorChunks: MotorChunk[];
@@ -82,6 +85,7 @@ export interface UseGuidedBoutRunnerOptions {
 }
 
 export function useGuidedBoutRunner({
+  onResumeEvent,
   scoreDoc,
   practiceSteps,
   motorChunks,
@@ -224,6 +228,14 @@ export function useGuidedBoutRunner({
         timezoneOffsetMin: tz,
         seq,
       });
+
+    const covered = observedMeasures(practiceSteps, ctx.expectedSteps, attr);
+    if (covered.size) {
+      newEvent.coveredMeasureBpms = Object.fromEntries(Array.from(covered.keys(), index => [
+        index, targetBpm(getBpmAtTick(scoreDoc, scoreDoc.measureTimelines[index].startTick), ctx.speedMultiplier),
+      ]));
+      onResumeEvent?.(newEvent);
+    }
 
     const commitEvent = () =>
       commitBoutEvent({
@@ -398,6 +410,8 @@ export function useGuidedBoutRunner({
     });
   }, [
     scoreDoc,
+    practiceSteps,
+    onResumeEvent,
     sliceContinuousMidiWindow,
     resetMidiCapture,
     passageClusters,
