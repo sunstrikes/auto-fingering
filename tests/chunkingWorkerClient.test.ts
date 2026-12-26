@@ -132,4 +132,45 @@ describe("workers seam: createChunkingClient & chunking.worker", () => {
       expect(resp.error.length).toBeGreaterThan(0);
     }
   });
+
+  it("auto-terminates idle worker and lazily respawns on the next request", async () => {
+    vi.useFakeTimers();
+    try {
+      const terminateSpy = vi.fn();
+      let spawned = 0;
+      const factory = () => {
+        spawned += 1;
+        const w: ChunkingWorkerLike = {
+          onmessage: null,
+          onerror: null,
+          postMessage(msg: unknown) {
+            const req = msg as ChunkingWorkerRequest;
+            queueMicrotask(() => {
+              w.onmessage?.({
+                data: handleChunkingWorkerRequest(req),
+              } as MessageEvent<ChunkingWorkerResponse>);
+            });
+          },
+          terminate: terminateSpy,
+        };
+        return w;
+      };
+
+      const client = createChunkingClient(factory, { idleTerminateMs: 500 });
+      const empty = { noteEvents: [], onsetSlices: [], measureTimelines: [], ticksPerQuarter: 480, measureCount: 0 };
+      await client.analyzeStatic(empty);
+      expect(spawned).toBe(1);
+      expect(terminateSpy).toHaveBeenCalledTimes(0);
+
+      vi.advanceTimersByTime(500);
+      expect(terminateSpy).toHaveBeenCalledTimes(1);
+
+      await client.analyzeStatic(empty);
+      expect(spawned).toBe(2);
+      client.dispose();
+      expect(terminateSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

@@ -56,7 +56,7 @@ interface PersistedRemotePriorRecord {
   lastAccessedAtMs: number;
 }
 
-const REQUEST_CACHE_LIMIT = 16;
+const REQUEST_CACHE_LIMIT = 4;
 const IDB_NAME = "auto-fingering-remote-prior-v1";
 const IDB_STORE = "priors";
 const IDB_MAX_ENTRIES = 32;
@@ -387,6 +387,33 @@ function createRemotePriorFromResponse(
   const transitionLogitsByPair = new Map<string, Float32Array>();
   const intraChordLogitsByPair = new Map<string, Float32Array>();
 
+  // Pack all unary / marginal / pair logits into a single contiguous Float32Array slab
+  // to avoid ~15k separate tiny ArrayBuffer backing stores on large scores.
+  let totalFloats = 0;
+  for (const payload of payloads) {
+    const hp = response.hands?.[payload.hand];
+    if (!hp) continue;
+    const n = payload.noteUids.length;
+    for (let i = 0; i < n; i++) {
+      if (hp.unary?.[i]) totalFloats += hp.unary[i].length;
+      if (hp.marg_log_probs?.[i]) totalFloats += hp.marg_log_probs[i].length;
+    }
+    for (const [, , mat] of hp.voice_pairs ?? []) {
+      if (Array.isArray(mat) && mat.length >= 25) totalFloats += 25;
+    }
+    for (const [, , mat] of hp.intra_pairs ?? []) {
+      if (Array.isArray(mat) && mat.length >= 25) totalFloats += 25;
+    }
+  }
+  const slab = new Float32Array(totalFloats);
+  let cursor = 0;
+  const pack = (arr: readonly number[], len = arr.length): Float32Array => {
+    const view = slab.subarray(cursor, cursor + len);
+    for (let k = 0; k < len; k++) view[k] = arr[k];
+    cursor += len;
+    return view;
+  };
+
   for (const payload of payloads) {
     const hp = response.hands?.[payload.hand];
     if (!hp) continue;
@@ -394,24 +421,24 @@ function createRemotePriorFromResponse(
     for (let i = 0; i < n; i++) {
       const uid = payload.noteUids[i];
       if (hp.unary?.[i]) {
-        unaryLogitsByUid[uid] = Float32Array.from(hp.unary[i]);
+        unaryLogitsByUid[uid] = pack(hp.unary[i]);
       }
       if (hp.marg_log_probs?.[i]) {
-        noteLogProbsByUid[uid] = Float32Array.from(hp.marg_log_probs[i]);
+        noteLogProbsByUid[uid] = pack(hp.marg_log_probs[i]);
       }
     }
     for (const [u, v, mat] of hp.voice_pairs ?? []) {
       const uidU = payload.noteUids[u];
       const uidV = payload.noteUids[v];
       if (uidU && uidV && Array.isArray(mat) && mat.length >= 25) {
-        transitionLogitsByPair.set(`${uidU}->${uidV}`, Float32Array.from(mat));
+        transitionLogitsByPair.set(`${uidU}->${uidV}`, pack(mat, 25));
       }
     }
     for (const [u, v, mat] of hp.intra_pairs ?? []) {
       const uidU = payload.noteUids[u];
       const uidV = payload.noteUids[v];
       if (uidU && uidV && Array.isArray(mat) && mat.length >= 25) {
-        intraChordLogitsByPair.set(`${uidU}->${uidV}`, Float32Array.from(mat));
+        intraChordLogitsByPair.set(`${uidU}->${uidV}`, pack(mat, 25));
       }
     }
   }

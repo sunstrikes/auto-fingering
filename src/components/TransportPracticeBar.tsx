@@ -1,5 +1,5 @@
 import { StudioIcon } from "./StudioIcon";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { MetronomeBeatEvent } from "../audio/metronome";
 import {
   DEFAULT_PIANO_TIMBRE,
@@ -209,30 +209,43 @@ export function TransportPracticeBar({
     totalMeasureCount
   );
 
-  const rulerMeasures: Array<{ measureIndex: number; isPickup: boolean; label: string }> =
-    measureTimelines.length > 0
-      ? measureTimelines.map((m) => ({
-          measureIndex: m.measureIndex,
-          isPickup: m.isPickup,
-          label: m.isPickup
-            ? `第${m.measureIndex + 1}小节 (弱起, ${m.timeBeats}/${m.timeBeatType})`
-            : `第${m.measureIndex + 1}小节 (${m.timeBeats}/${m.timeBeatType})`,
-        }))
-      : Array.from({ length: measureCount }, (_, i) => ({
-          measureIndex: i,
-          isPickup: false,
-          label: `第${i + 1}小节`,
-        }));
+  const rulerMeasures: Array<{ measureIndex: number; isPickup: boolean; label: string }> = useMemo(
+    () =>
+      measureTimelines.length > 0
+        ? measureTimelines.map((m) => ({
+            measureIndex: m.measureIndex,
+            isPickup: m.isPickup,
+            label: m.isPickup
+              ? `第${m.measureIndex + 1}小节 (弱起, ${m.timeBeats}/${m.timeBeatType})`
+              : `第${m.measureIndex + 1}小节 (${m.timeBeats}/${m.timeBeatType})`,
+          }))
+        : Array.from({ length: measureCount }, (_, i) => ({
+            measureIndex: i,
+            isPickup: false,
+            label: `第${i + 1}小节`,
+          })),
+    [measureTimelines, measureCount]
+  );
 
-  const riskByMeasure = new Map<number, MeasureRiskSummary>();
-  for (const r of measureRisks) {
-    riskByMeasure.set(r.measureIndex, r);
-  }
-  const rulerMeasureByIndex = new Map(rulerMeasures.map((m) => [m.measureIndex, m]));
-  const systemGroups = groupMeasuresIntoSystems(totalMeasureCount, measureGeometry, {
-    layoutMode,
-    fallbackPerRow: 4,
-  });
+  const riskByMeasure = useMemo(() => {
+    const map = new Map<number, MeasureRiskSummary>();
+    for (const r of measureRisks) {
+      map.set(r.measureIndex, r);
+    }
+    return map;
+  }, [measureRisks]);
+  const rulerMeasureByIndex = useMemo(
+    () => new Map(rulerMeasures.map((m) => [m.measureIndex, m])),
+    [rulerMeasures]
+  );
+  const systemGroups = useMemo(
+    () =>
+      groupMeasuresIntoSystems(totalMeasureCount, measureGeometry, {
+        layoutMode,
+        fallbackPerRow: 4,
+      }),
+    [totalMeasureCount, measureGeometry, layoutMode]
+  );
 
   const rulerRef = useRef<HTMLDivElement>(null);
   useEffect(() => {

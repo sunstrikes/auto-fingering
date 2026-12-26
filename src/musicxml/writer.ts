@@ -1,4 +1,5 @@
 import type { Finger, NoteEvent, ScoreDocument } from "../domain/types";
+import { patchFingeringsInXml } from "./fastWriter";
 import {
   disposeXmlDocument,
   hasMaterializedXmlDom,
@@ -189,6 +190,15 @@ export function writeFingeringsToXml(
   deps?: XmlDomDeps
 ): string {
   if (scoreDoc.rawXmlText && !hasMaterializedXmlDom(scoreDoc)) {
+    const patched = patchFingeringsInXml(
+      scoreDoc.rawXmlText,
+      scoreDoc.noteEvents,
+      fingerByNoteUid,
+      options
+    );
+    if (patched !== null) {
+      return patched;
+    }
     const { xmlDoc, noteElementsByUid, originalFingeringByUid } = parseMusicXmlDomIndex(
       scoreDoc.rawXmlText,
       deps

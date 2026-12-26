@@ -21,6 +21,7 @@ import {
   findDirectChild as firstDirectChild,
   findDirectChildren as directChildrenByTag,
   findXmlParserError,
+  stripInterTagWhitespace,
   textOfDirectChild as textOfChild,
 } from "./xmlHelpers";
 
@@ -87,7 +88,7 @@ export function parseMusicXmlDomIndex(xmlText: string, deps?: XmlDomDeps): Score
     throw new Error("DOMParser is not available in this environment.");
   }
   const parser = new ParserCtor();
-  const xmlDoc = parser.parseFromString(xmlText, "application/xml");
+  const xmlDoc = parser.parseFromString(stripInterTagWhitespace(xmlText), "application/xml");
   const parserError = findXmlParserError(xmlDoc);
   if (parserError) {
     const msg = parserError.textContent?.trim() ?? "XML parse error";
@@ -507,7 +508,7 @@ export function parseMusicXml(xmlText: string, deps?: ParseMusicXmlOptions): Sco
   }
 
   const parser = new ParserCtor();
-  const xmlDoc = parser.parseFromString(xmlText, "application/xml");
+  const xmlDoc = parser.parseFromString(stripInterTagWhitespace(xmlText), "application/xml");
   try {
     return parseMusicXmlFromDoc(xmlDoc, xmlText, {
       ...deps,
@@ -1298,9 +1299,11 @@ export function parseMusicXmlFromDoc(
     return slot.cache;
   };
 
+  // Keep lazy DOM accessors non-enumerable so Object.keys, spreads, console inspection,
+  // and React 19 dev-mode prop diffing never materialize and retain a 100k+ node XMLDocument.
   Object.defineProperties(score, {
     xmlDoc: {
-      enumerable: true,
+      enumerable: false,
       configurable: true,
       get: () => ensureDom().xmlDoc,
       set: (value: Document) => {
@@ -1308,7 +1311,7 @@ export function parseMusicXmlFromDoc(
       },
     },
     noteElementsByUid: {
-      enumerable: true,
+      enumerable: false,
       configurable: true,
       get: () => ensureDom().noteElementsByUid,
       set: (value: Map<string, Element>) => {
@@ -1316,7 +1319,7 @@ export function parseMusicXmlFromDoc(
       },
     },
     originalFingeringByUid: {
-      enumerable: true,
+      enumerable: false,
       configurable: true,
       get: () => ensureDom().originalFingeringByUid,
       set: (value: Map<string, Element> | undefined) => {

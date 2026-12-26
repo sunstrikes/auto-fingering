@@ -327,6 +327,9 @@
 .workspace[data-reading] :is(.studio-header, .practice-overview, .backup-reminder) { display: none; }
 .workspace[data-reading] .piano-pane { background: white; }
 .workspace[data-reading] .step-guide { max-width: var(--width); margin: 4px auto; }
+[data-hide-fingerings="true"] :is(.osmd-fingering, .vf-fingering, [data-osmd-fingering="true"]) {
+  opacity: 0;
+}
 
 /* Keep full chords together and let previews use the remaining line. */
 .step-guide { flex-wrap: wrap; row-gap: 5px; }

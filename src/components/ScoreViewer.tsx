@@ -110,10 +110,22 @@ export interface EhsScoreViewerRuntime {
 
 export type AbPickStep = "idle" | "start" | "end";
 
+export interface ScoreMeasureRange {
+  startMeasureIndex: number;
+  endMeasureIndex: number;
+}
+
+export const SCORE_VIRTUAL_THRESHOLD_MEASURES = 32;
+export const SCORE_VIRTUAL_WINDOW_MEASURES = 24;
+
 export interface ScoreRendererHandle {
   render(
     xmlString: string,
-    options?: { layoutMode?: ScoreLayoutMode; zoom?: number }
+    options?: {
+      layoutMode?: ScoreLayoutMode;
+      zoom?: number;
+      measureRange?: ScoreMeasureRange | null;
+    }
   ): Promise<{
     measureCount: number;
     measureGeometry: MeasureGeometry[];
@@ -490,28 +502,35 @@ export function matchMeasureGraphicalNotes<T extends MatchableScoreItem>(
  */
 export function createOsmdScoreRenderer(container: HTMLElement): ScoreRendererHandle {
   let activeLayoutMode: ScoreLayoutMode = "page";
+  let activeMeasureRange: ScoreMeasureRange | null = null;
+  let activeShowTitle = true;
   let generation = 0;
   let library: typeof import("opensheetmusicdisplay");
   let osmd: OpenSheetMusicDisplay;
-  const buildOsmd = (mode: ScoreLayoutMode) =>
+  const buildOsmd = (mode: ScoreLayoutMode, showTitle: boolean) =>
     new library.OpenSheetMusicDisplay(container, {
       // ScoreViewer also refreshes the risk gutter, ruler and overlays after a reflow.
       autoResize: false,
       backend: "svg",
+      // Disable OSMD's hidden Chromium warm-keeper score to avoid keeping an extra ~11 MB DOM alive.
+      keepWarm: false,
       drawFingerings: true,
       fingeringPosition: "aboveorbelow",
       followCursor: false, // OSMD scrollIntoView jitters on iPad; scrolling handled by ScoreViewer
       renderSingleHorizontalStaffline: mode === "horizontal",
-      drawTitle: mode === "page",
-      drawSubtitle: mode === "page",
-      drawComposer: mode === "page",
-      drawLyricist: mode === "page",
-      drawCredits: mode === "page",
+      drawTitle: showTitle,
+      drawSubtitle: showTitle,
+      drawComposer: showTitle,
+      drawLyricist: showTitle,
+      drawCredits: showTitle,
     });
 
   let lastCursorKey: CursorSyncTarget | null = null;
   let lastHighlightedMeasure: number | null | undefined = undefined;
   let lastSelectedNote: NoteEvent | null | undefined = undefined;
+  let loadedXmlString: string | null = null;
+  let defaultPageLeftMargin = 5;
+  let defaultPageRightMargin = 5;
   let currentNoteEvents: NoteEvent[] = [];
   let noteLookupCache: MatchMeasureNotesCache = {
     noteByUid: new Map(),
@@ -527,6 +546,7 @@ export function createOsmdScoreRenderer(container: HTMLElement): ScoreRendererHa
   const practiceHeads = new Map<SVGGraphicsElement, number>();
   let currentScoreDoc: ScoreDocument | null = null;
   let cachedFingeringNodes: IndexedFingeringNode[] | null = null;
+  let lastFadingVisual: FadingScaffoldingVisual | null = null;
   let cachedEhsGeometry: EhsExtractedGeometry | null = null;
   const ehsApplier = createEhsOsmdOverlayApplier(container);
 
@@ -796,60 +816,164 @@ export function createOsmdScoreRenderer(container: HTMLElement): ScoreRendererHa
     ehsApplier.reset();
     lastCursorKey = null;
     osmd.cursor?.hide();
+    if (lastFadingVisual) {
+      applyFadingScaffoldingVisual(lastFadingVisual);
+    }
     return extractMeasureGeometry();
+  };
+
+  const applyFadingScaffoldingVisual = (visual: FadingScaffoldingVisual | null) => {
+    if (!visual && !cachedFingeringNodes) return;
+    if (!cachedFingeringNodes) {
+      cachedFingeringNodes = buildFingeringNodeIndex();
+    }
+    if (cachedFingeringNodes.length === 0) return;
+
+    if (!visual || visual.peekActive || visual.level <= 1) {
+      const nextOpacity = visual ? "1" : "";
+      for (let i = 0; i < cachedFingeringNodes.length; i++) {
+        const node = cachedFingeringNodes[i];
+        node.element.style.opacity = nextOpacity;
+        node.element.setAttribute("data-scaffolding-opacity", "1");
+      }
+      return;
+    }
+
+    if (visual.level === 3) {
+      for (let i = 0; i < cachedFingeringNodes.length; i++) {
+        const node = cachedFingeringNodes[i];
+        node.element.style.opacity = "0";
+        node.element.setAttribute("data-scaffolding-opacity", "0");
+      }
+      return;
+    }
+
+    const preservedUids = new Set(visual.preservedNoteUids);
+    const preservedMeasures = new Set(visual.preservedMeasureIndices);
+    for (let i = 0; i < cachedFingeringNodes.length; i++) {
+      const node = cachedFingeringNodes[i];
+      const visible =
+        node.noteUid !== null
+          ? preservedUids.has(node.noteUid)
+          : node.measureIndex !== null && preservedMeasures.has(node.measureIndex);
+      node.element.style.opacity = visible ? "1" : "0";
+      node.element.setAttribute("data-scaffolding-opacity", visible ? "1" : "0");
+    }
   };
 
   return {
     reflow,
-    async render(xmlString: string, options?: { layoutMode?: ScoreLayoutMode; zoom?: number }) {
+    async render(
+      xmlString: string,
+      options?: {
+        layoutMode?: ScoreLayoutMode;
+        zoom?: number;
+        measureRange?: ScoreMeasureRange | null;
+      }
+    ) {
       const request = ++generation;
+      const isWarm = Boolean(library && osmd && osmd.GraphicSheet && loadedXmlString === xmlString);
+      // Let updated button/zoom feedback paint first and coalesce rapid clicks.
+      if (isWarm && typeof requestAnimationFrame === "function") {
+        await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+        if (request !== generation) return { measureCount: 0, measureGeometry: [] };
+      }
       // Keep the engraver out of the welcome screen and ignore stale loads
       // when the pianist changes score or layout while the module is loading.
       library ??= await import("opensheetmusicdisplay");
       if (request !== generation) return { measureCount: 0, measureGeometry: [] };
       const nextMode = options?.layoutMode ?? activeLayoutMode;
-      if (!osmd || nextMode !== activeLayoutMode) {
+      const nextZoom = options?.zoom ?? 0.85;
+      const nextRange = options?.measureRange ?? null;
+      const nextShowTitle = nextMode === "page" && (!nextRange || nextRange.startMeasureIndex === 0);
+      let needReload = !osmd || loadedXmlString !== xmlString || !osmd.GraphicSheet;
+      const modeChanged = Boolean(osmd && nextMode !== activeLayoutMode);
+      const rangeChanged =
+        (activeMeasureRange?.startMeasureIndex ?? -1) !== (nextRange?.startMeasureIndex ?? -1) ||
+        (activeMeasureRange?.endMeasureIndex ?? -1) !== (nextRange?.endMeasureIndex ?? -1);
+      const titleChanged = Boolean(osmd && nextShowTitle !== activeShowTitle);
+
+      if (!osmd) {
         activeLayoutMode = nextMode;
-        if (osmd) {
-          osmd.AutoResizeEnabled = false;
-          (osmd as unknown as { dispose?: () => void }).dispose?.();
-        }
+        activeShowTitle = nextShowTitle;
         container.innerHTML = "";
-        osmd = buildOsmd(nextMode);
+        osmd = buildOsmd(nextMode, nextShowTitle);
+        defaultPageLeftMargin = osmd.EngravingRules.PageLeftMargin;
+        defaultPageRightMargin = osmd.EngravingRules.PageRightMargin;
+        needReload = true;
+      } else if (modeChanged || titleChanged) {
+        // Reuse the loaded MusicSheet and OSMD instance when toggling layout or paging windows.
+        activeLayoutMode = nextMode;
+        activeShowTitle = nextShowTitle;
+        osmd.setOptions({
+          renderSingleHorizontalStaffline: nextMode === "horizontal",
+          drawTitle: nextShowTitle,
+          drawSubtitle: nextShowTitle,
+          drawComposer: nextShowTitle,
+          drawLyricist: nextShowTitle,
+          drawCredits: nextShowTitle,
+        });
       }
-      if (activeLayoutMode === "horizontal") {
-        container.style.width = "max-content";
-        container.style.minWidth = "100%";
-        osmd.EngravingRules.PageTopMargin = 1;
-        osmd.EngravingRules.PageBottomMargin = 1;
-        osmd.EngravingRules.PageLeftMargin = 1.5;
-        osmd.EngravingRules.PageRightMargin = 1.5;
-      } else {
-        container.style.width = "";
-        container.style.minWidth = "";
-        // Keep the title and credits while leaving room for the first grand staff.
-        osmd.EngravingRules.PageTopMargin = 1.5;
-        osmd.EngravingRules.TitleTopDistance = 1.5;
-        osmd.EngravingRules.SheetTitleHeight = 2.8;
-        osmd.EngravingRules.PageBottomMargin = 4;
+
+      if (needReload || modeChanged) {
+        if (activeLayoutMode === "horizontal") {
+          container.style.width = "max-content";
+          container.style.minWidth = "100%";
+          osmd.EngravingRules.PageTopMargin = 1;
+          osmd.EngravingRules.PageBottomMargin = 1;
+          osmd.EngravingRules.PageLeftMargin = 1.5;
+          osmd.EngravingRules.PageRightMargin = 1.5;
+        } else {
+          container.style.width = "";
+          container.style.minWidth = "";
+          // Keep the title and credits while leaving room for the first grand staff.
+          osmd.EngravingRules.PageTopMargin = 1.5;
+          osmd.EngravingRules.TitleTopDistance = 1.5;
+          osmd.EngravingRules.SheetTitleHeight = 2.8;
+          osmd.EngravingRules.PageBottomMargin = 4;
+          osmd.EngravingRules.PageLeftMargin = defaultPageLeftMargin;
+          osmd.EngravingRules.PageRightMargin = defaultPageRightMargin;
+        }
+        // Slightly more space and weight for fingering numbers on small screens.
+        osmd.EngravingRules.FingeringLabelFontHeight = 1.9;
+        osmd.EngravingRules.FingeringTextSize = 1.75;
       }
-      // Slightly more space and weight for fingering numbers on small screens.
-      osmd.EngravingRules.FingeringLabelFontHeight = 1.9;
-      osmd.EngravingRules.FingeringTextSize = 1.75;
-      if (osmd.GraphicSheet) {
-        (osmd as unknown as { clear?: () => void }).clear?.();
+
+      if (needReload) {
+        if (osmd.GraphicSheet) {
+          (osmd as unknown as { clear?: () => void }).clear?.();
+        }
+        // Strip indentation-only whitespace text nodes before passing to OSMD so its internal
+        // XMLDocument does not retain ~80k inert Blink Text nodes on large scores (export XML is untouched).
+        const compactOsmdXml = xmlString.replace(/>\s+</g, "><");
+        await osmd.load(compactOsmdXml);
+        if (request !== generation) return { measureCount: 0, measureGeometry: [] };
+        loadedXmlString = xmlString;
       }
-      // Strip indentation-only whitespace text nodes before passing to OSMD so its internal
-      // XMLDocument does not retain ~80k inert Blink Text nodes on large scores (export XML is untouched).
-      const compactOsmdXml = xmlString.replace(/>\s+</g, "><");
-      await osmd.load(compactOsmdXml);
-      if (request !== generation) return { measureCount: 0, measureGeometry: [] };
-      // Let short exercises fill one line without stretching the coda of longer pieces.
-      osmd.EngravingRules.StretchLastSystemLine =
-        activeLayoutMode === "page" && (osmd.Sheet?.SourceMeasures?.length ?? Infinity) <= 4;
-      osmd.Zoom = options?.zoom ?? 0.85;
+
+      activeMeasureRange = nextRange ? { ...nextRange } : null;
+      osmd.EngravingRules.MinMeasureToDrawNumber = 0;
+      osmd.EngravingRules.MaxMeasureToDrawNumber = Number.MAX_VALUE;
+      osmd.EngravingRules.MinMeasureToDrawIndex = nextRange ? nextRange.startMeasureIndex : 0;
+      osmd.EngravingRules.MaxMeasureToDrawIndex = nextRange ? nextRange.endMeasureIndex : Number.MAX_VALUE;
+
+      if (needReload || modeChanged || rangeChanged) {
+        // Let short exercises fill one line without stretching the coda of longer pieces.
+        osmd.EngravingRules.StretchLastSystemLine =
+          activeLayoutMode === "page" &&
+          !nextRange &&
+          (osmd.Sheet?.SourceMeasures?.length ?? Infinity) <= 4;
+      }
+      if (!needReload && rangeChanged) {
+        // Rebuild GraphicalMusicSheet for the new window so previous-window SVG element refs are freed.
+        osmd.updateGraphic();
+      }
+      osmd.Zoom = nextZoom;
       const measureGeometry = reflow();
-      return { measureCount: osmd.GraphicSheet?.MeasureList?.length ?? 0, measureGeometry };
+      return {
+        measureCount: osmd.Sheet?.SourceMeasures?.length ?? osmd.GraphicSheet?.MeasureList?.length ?? 0,
+        measureGeometry,
+      };
     },
 
     setNoteEvents(events: NoteEvent[]) {
@@ -872,6 +996,27 @@ export function createOsmdScoreRenderer(container: HTMLElement): ScoreRendererHa
       snapshot: EhsFrameSnapshot | null,
       options?: { layoutMode?: ScoreLayoutMode; scrollContainer?: HTMLElement | null }
     ): EhsVisualInspection {
+      // Avoid measuring every notehead with getBoundingClientRect when EHS is inactive.
+      if (!cachedEhsGeometry && (!snapshot || !snapshot.active)) {
+        return {
+          active: false,
+          isMasked: false,
+          extractMs: 0,
+          lastFrameMs: 0,
+          frameCount: 0,
+          noteCount: 0,
+          sharedBeamGroupCount: 0,
+          measureCount: osmd?.GraphicSheet?.MeasureList?.length ?? 0,
+          systemCount: 0,
+          measures: [],
+          spotlightRect: null,
+          nextSystemSpotlightRect: null,
+          rescueMeasureRect: null,
+          clefZonesProtected: true,
+          preScrollTargetTop: null,
+          notes: [],
+        };
+      }
       if (!cachedEhsGeometry) {
         cachedEhsGeometry = extractEhsOsmdGeometry(
           osmd,
@@ -892,41 +1037,8 @@ export function createOsmdScoreRenderer(container: HTMLElement): ScoreRendererHa
     },
 
     setFadingScaffoldingVisual(visual: FadingScaffoldingVisual | null) {
-      if (!cachedFingeringNodes) {
-        cachedFingeringNodes = buildFingeringNodeIndex();
-      }
-      if (cachedFingeringNodes.length === 0) return;
-
-      if (!visual || visual.peekActive || visual.level <= 1) {
-        const nextOpacity = visual ? "1" : "";
-        for (let i = 0; i < cachedFingeringNodes.length; i++) {
-          const node = cachedFingeringNodes[i];
-          node.element.style.opacity = nextOpacity;
-          node.element.setAttribute("data-scaffolding-opacity", "1");
-        }
-        return;
-      }
-
-      if (visual.level === 3) {
-        for (let i = 0; i < cachedFingeringNodes.length; i++) {
-          const node = cachedFingeringNodes[i];
-          node.element.style.opacity = "0";
-          node.element.setAttribute("data-scaffolding-opacity", "0");
-        }
-        return;
-      }
-
-      const preservedUids = new Set(visual.preservedNoteUids);
-      const preservedMeasures = new Set(visual.preservedMeasureIndices);
-      for (let i = 0; i < cachedFingeringNodes.length; i++) {
-        const node = cachedFingeringNodes[i];
-        const visible =
-          node.noteUid !== null
-            ? preservedUids.has(node.noteUid)
-            : node.measureIndex !== null && preservedMeasures.has(node.measureIndex);
-        node.element.style.opacity = visible ? "1" : "0";
-        node.element.setAttribute("data-scaffolding-opacity", visible ? "1" : "0");
-      }
+      lastFadingVisual = visual;
+      applyFadingScaffoldingVisual(visual);
     },
 
     highlightMeasure(measureIndex: number | null) {
@@ -935,12 +1047,15 @@ export function createOsmdScoreRenderer(container: HTMLElement): ScoreRendererHa
       clearElementsByAttr("data-studio-highlight", "data-active-measure");
       if (measureIndex === null) return;
       const els = getMeasureSvgElements(measureIndex);
+      const pending: Array<{ g: SVGGElement; box: DOMRect | null }> = [];
       for (const g of els) {
+        pending.push({ g, box: getCachedBBox(g) });
+      }
+      const svgNs = "http://www.w3.org/2000/svg";
+      for (const { g, box } of pending) {
         g.setAttribute("data-active-measure", "true");
         trackHostAttr("data-studio-highlight", g, "data-active-measure");
-        const box = getCachedBBox(g);
         if (box) {
-          const svgNs = "http://www.w3.org/2000/svg";
           const rect = container.ownerDocument.createElementNS(svgNs, "rect");
           rect.setAttribute("data-studio-highlight", "true");
           rect.setAttribute("x", String(box.x - 4));
@@ -961,27 +1076,30 @@ export function createOsmdScoreRenderer(container: HTMLElement): ScoreRendererHa
       if (!range) return;
       const start = Math.max(0, Math.min(range.startMeasureIndex, range.endMeasureIndex));
       const end = Math.max(start, Math.max(range.startMeasureIndex, range.endMeasureIndex));
+      const pending: Array<{ g: SVGGElement; box: DOMRect | null }> = [];
       for (let m = start; m <= end; m++) {
         const els = getMeasureSvgElements(m);
         for (const g of els) {
-          g.setAttribute("data-ab-loop-measure", "true");
-          trackHostAttr("data-studio-ab-loop", g, "data-ab-loop-measure");
-          const box = getCachedBBox(g);
-          if (box) {
-            const svgNs = "http://www.w3.org/2000/svg";
-            const rect = container.ownerDocument.createElementNS(svgNs, "rect");
-            rect.setAttribute("data-studio-ab-loop", "true");
-            rect.setAttribute("x", String(box.x - 2));
-            rect.setAttribute("y", String(box.y - 4));
-            rect.setAttribute("width", String(Math.max(10, box.width + 4)));
-            rect.setAttribute("height", String(Math.max(20, box.height + 8)));
-            rect.setAttribute("rx", "4");
-            rect.setAttribute("fill", "rgba(79, 70, 229, 0.10)");
-            rect.setAttribute("stroke", "rgba(79, 70, 229, 0.45)");
-            rect.setAttribute("stroke-width", "1.2");
-            g.insertBefore(rect, g.firstChild);
-            trackMarker("data-studio-ab-loop", rect);
-          }
+          pending.push({ g, box: getCachedBBox(g) });
+        }
+      }
+      const svgNs = "http://www.w3.org/2000/svg";
+      for (const { g, box } of pending) {
+        g.setAttribute("data-ab-loop-measure", "true");
+        trackHostAttr("data-studio-ab-loop", g, "data-ab-loop-measure");
+        if (box) {
+          const rect = container.ownerDocument.createElementNS(svgNs, "rect");
+          rect.setAttribute("data-studio-ab-loop", "true");
+          rect.setAttribute("x", String(box.x - 2));
+          rect.setAttribute("y", String(box.y - 4));
+          rect.setAttribute("width", String(Math.max(10, box.width + 4)));
+          rect.setAttribute("height", String(Math.max(20, box.height + 8)));
+          rect.setAttribute("rx", "4");
+          rect.setAttribute("fill", "rgba(79, 70, 229, 0.10)");
+          rect.setAttribute("stroke", "rgba(79, 70, 229, 0.45)");
+          rect.setAttribute("stroke-width", "1.2");
+          g.insertBefore(rect, g.firstChild);
+          trackMarker("data-studio-ab-loop", rect);
         }
       }
     },
@@ -1010,12 +1128,20 @@ export function createOsmdScoreRenderer(container: HTMLElement): ScoreRendererHa
 
     markAnchoredNotes(anchors: AnchorMarkerInfo[]) {
       clearElementsByAttr("data-studio-anchor-marker", "data-anchor-note");
+      const pending: Array<{
+        matched: AnchorMarkerInfo;
+        noteSvg: SVGGElement;
+        head: SVGGraphicsElement;
+        box: DOMRect | null;
+      }> = [];
       iterateMeasureGraphicalNotes(anchors, false, (matched, noteSvg, head) => {
+        pending.push({ matched, noteSvg, head, box: getCachedBBox(head) });
+      });
+      const svgNs = "http://www.w3.org/2000/svg";
+      for (const { matched, noteSvg, head, box } of pending) {
         head.setAttribute("data-anchor-note", matched.noteUid);
         trackHostAttr("data-studio-anchor-marker", head, "data-anchor-note");
-        const box = getCachedBBox(head);
         if (box) {
-          const svgNs = "http://www.w3.org/2000/svg";
           const dot = container.ownerDocument.createElementNS(svgNs, "circle");
           dot.setAttribute("data-studio-anchor-marker", "true");
           dot.setAttribute("cx", String(box.x + box.width / 2));
@@ -1027,17 +1153,25 @@ export function createOsmdScoreRenderer(container: HTMLElement): ScoreRendererHa
           noteSvg.appendChild(dot);
           trackMarker("data-studio-anchor-marker", dot);
         }
-      });
+      }
     },
 
     markDiffNotes(diffs: NoteDiffEntry[]) {
       clearElementsByAttr("data-studio-diff-marker", "data-diff-note");
+      const pending: Array<{
+        matched: NoteDiffEntry;
+        noteSvg: SVGGElement;
+        head: SVGGraphicsElement;
+        box: DOMRect | null;
+      }> = [];
       iterateMeasureGraphicalNotes(diffs, false, (matched, noteSvg, head) => {
+        pending.push({ matched, noteSvg, head, box: getCachedBBox(head) });
+      });
+      const svgNs = "http://www.w3.org/2000/svg";
+      for (const { matched, noteSvg, head, box } of pending) {
         head.setAttribute("data-diff-note", matched.noteUid);
         trackHostAttr("data-studio-diff-marker", head, "data-diff-note");
-        const box = getCachedBBox(head);
         if (box) {
-          const svgNs = "http://www.w3.org/2000/svg";
           const badge = container.ownerDocument.createElementNS(svgNs, "rect");
           badge.setAttribute("data-studio-diff-marker", "true");
           badge.setAttribute("x", String(box.x - 3));
@@ -1051,36 +1185,39 @@ export function createOsmdScoreRenderer(container: HTMLElement): ScoreRendererHa
           noteSvg.insertBefore(badge, noteSvg.firstChild);
           trackMarker("data-studio-diff-marker", badge);
         }
-      });
+      }
     },
 
     highlightVariantDiffs(diffs: VariantDiffCoord[] | null) {
       clearElementsByAttr("data-studio-variant-diff", "data-variant-diff-measure");
       if (!diffs || diffs.length === 0) return;
       const seenMeasures = new Set<number>();
+      const pending: Array<{ g: SVGGElement; box: DOMRect | null }> = [];
       for (const diff of diffs) {
         if (seenMeasures.has(diff.measureIndex)) continue;
         seenMeasures.add(diff.measureIndex);
         const els = getMeasureSvgElements(diff.measureIndex);
         for (const g of els) {
-          g.setAttribute("data-variant-diff-measure", "true");
-          trackHostAttr("data-studio-variant-diff", g, "data-variant-diff-measure");
-          const box = getCachedBBox(g);
-          if (box) {
-            const svgNs = "http://www.w3.org/2000/svg";
-            const rect = container.ownerDocument.createElementNS(svgNs, "rect");
-            rect.setAttribute("data-studio-variant-diff", "true");
-            rect.setAttribute("x", String(box.x - 2));
-            rect.setAttribute("y", String(box.y - 4));
-            rect.setAttribute("width", String(Math.max(10, box.width + 4)));
-            rect.setAttribute("height", String(Math.max(20, box.height + 8)));
-            rect.setAttribute("rx", "4");
-            rect.setAttribute("fill", "rgba(13, 148, 136, 0.14)");
-            rect.setAttribute("stroke", "rgba(13, 148, 136, 0.65)");
-            rect.setAttribute("stroke-width", "1.4");
-            g.insertBefore(rect, g.firstChild);
-            trackMarker("data-studio-variant-diff", rect);
-          }
+          pending.push({ g, box: getCachedBBox(g) });
+        }
+      }
+      const svgNs = "http://www.w3.org/2000/svg";
+      for (const { g, box } of pending) {
+        g.setAttribute("data-variant-diff-measure", "true");
+        trackHostAttr("data-studio-variant-diff", g, "data-variant-diff-measure");
+        if (box) {
+          const rect = container.ownerDocument.createElementNS(svgNs, "rect");
+          rect.setAttribute("data-studio-variant-diff", "true");
+          rect.setAttribute("x", String(box.x - 2));
+          rect.setAttribute("y", String(box.y - 4));
+          rect.setAttribute("width", String(Math.max(10, box.width + 4)));
+          rect.setAttribute("height", String(Math.max(20, box.height + 8)));
+          rect.setAttribute("rx", "4");
+          rect.setAttribute("fill", "rgba(13, 148, 136, 0.14)");
+          rect.setAttribute("stroke", "rgba(13, 148, 136, 0.65)");
+          rect.setAttribute("stroke-width", "1.4");
+          g.insertBefore(rect, g.firstChild);
+          trackMarker("data-studio-variant-diff", rect);
         }
       }
     },
@@ -1300,6 +1437,16 @@ export function createOsmdScoreRenderer(container: HTMLElement): ScoreRendererHa
       }
 
       if (
+        activeMeasureRange &&
+        (target.measureIndex < activeMeasureRange.startMeasureIndex ||
+          target.measureIndex > activeMeasureRange.endMeasureIndex)
+      ) {
+        cursor.hide();
+        lastCursorKey = null;
+        return;
+      }
+
+      if (
         lastCursorKey &&
         lastCursorKey.sliceId === target.sliceId &&
         lastCursorKey.measureIndex === target.measureIndex &&
@@ -1389,6 +1536,9 @@ export function createOsmdScoreRenderer(container: HTMLElement): ScoreRendererHa
       practiceHeads.clear();
       currentScoreDoc = null;
       currentNoteEvents = [];
+      loadedXmlString = null;
+      activeMeasureRange = null;
+      activeShowTitle = true;
       if (!osmd) return;
       osmd.AutoResizeEnabled = false;
       (osmd as unknown as { clear?: () => void }).clear?.();
@@ -1398,6 +1548,7 @@ export function createOsmdScoreRenderer(container: HTMLElement): ScoreRendererHa
       lastHighlightedMeasure = undefined;
       lastSelectedNote = undefined;
       cachedFingeringNodes = null;
+      lastFadingVisual = null;
       cachedEhsGeometry = null;
       noteLookupCache.graphicalByMeasure.clear();
       bboxCache = new WeakMap<SVGGraphicsElement, DOMRect>();
@@ -1431,6 +1582,8 @@ export interface ScoreViewerProps {
   playbackFrame?: PlaybackFrame | null;
   playbackFrameChannel?: PlaybackFrameChannel | null;
   layoutMode?: ScoreLayoutMode;
+  showFingerings?: boolean;
+  onShowFingeringsChange?: (show: boolean) => void;
   readingMode?: ReadingMode;
   onReadingModeChange?: (mode: ReadingMode) => void;
   abLoopRange?: AbLoopHighlightRange | null;
@@ -1488,6 +1641,8 @@ export function ScoreViewer({
   playbackFrame = null,
   playbackFrameChannel = null,
   layoutMode = "page",
+  showFingerings = false,
+  onShowFingeringsChange,
   readingMode = "normal",
   onReadingModeChange,
   abLoopRange = null,
@@ -1525,7 +1680,8 @@ export function ScoreViewer({
 }: ScoreViewerProps) {
   const reading = readingMode !== "normal";
   const hideFingers = readingMode === "unmarked";
-  const fadingScaffolding = hideFingers ? unmarkedScore : guidedScaffolding;
+  const hideScoreFingerings = hideFingers || (!guidedScaffolding && !showFingerings);
+  const fadingScaffolding = hideScoreFingerings ? unmarkedScore : guidedScaffolding;
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const osmdContainerRef = useRef<HTMLDivElement | null>(null);
   const rendererRef = useRef<ScoreRendererHandle | null>(null);
@@ -1536,8 +1692,70 @@ export function ScoreViewer({
   const [renderError, setRenderError] = useState<string | null>(null);
   // A new geometry array also signals that OSMD replaced the SVG and its markers.
   const [measureGeometry, setMeasureGeometry] = useState<MeasureGeometry[]>();
+  const [renderedLayoutMode, setRenderedLayoutMode] = useState<ScoreLayoutMode>(layoutMode);
+  const [isReflowing, setIsReflowing] = useState<boolean>(false);
+  // Defer page -> horizontal container swap until OSMD finishes so we avoid restyling the old page SVG;
+  // switch horizontal -> page immediately so the vertical risk gutter reserves its width before OSMD measures.
+  const activeSurfaceMode: ScoreLayoutMode = layoutMode === "page" ? "page" : renderedLayoutMode;
+  const lastRenderedXmlRef = useRef<string | null>(null);
   const [manualScrollPaused, setManualScrollPaused] = useState<boolean>(false);
   const [scoreZoomOverride, setScoreZoom] = useState<number | null>(null);
+  const totalMeasures = scoreDoc?.measureCount ?? measureRisks.length;
+  const isVirtualized = totalMeasures > SCORE_VIRTUAL_THRESHOLD_MEASURES;
+  const pageCount = isVirtualized ? Math.ceil(totalMeasures / SCORE_VIRTUAL_WINDOW_MEASURES) : 1;
+  const followMeasureIndex =
+    playbackFrame?.state === "playing" && cursorTarget
+      ? cursorTarget.measureIndex
+      : spotlightChunk
+        ? spotlightChunk.startMeasureIndex
+        : selectedMeasureIndex;
+  const [windowPageIndex, setWindowPageIndex] = useState<number>(0);
+  const [trackedScoreDoc, setTrackedScoreDoc] = useState<ScoreDocument | null>(scoreDoc);
+  const lastFollowedMeasureRef = useRef<number | null>(followMeasureIndex);
+  let effectivePageIndex = windowPageIndex;
+  if (trackedScoreDoc !== scoreDoc) {
+    setTrackedScoreDoc(scoreDoc);
+    effectivePageIndex =
+      isVirtualized && selectedMeasureIndex !== null && selectedMeasureIndex >= 0
+        ? Math.floor(selectedMeasureIndex / SCORE_VIRTUAL_WINDOW_MEASURES)
+        : 0;
+    if (effectivePageIndex !== windowPageIndex) {
+      setWindowPageIndex(effectivePageIndex);
+    }
+    lastFollowedMeasureRef.current = followMeasureIndex;
+  }
+  const clampedPageIndex = isVirtualized
+    ? Math.max(0, Math.min(pageCount - 1, effectivePageIndex))
+    : 0;
+  const windowStartMeasure = clampedPageIndex * SCORE_VIRTUAL_WINDOW_MEASURES;
+  const windowEndMeasure = isVirtualized
+    ? Math.min(totalMeasures - 1, windowStartMeasure + SCORE_VIRTUAL_WINDOW_MEASURES - 1)
+    : -1;
+  const activeMeasureRange: ScoreMeasureRange | null = isVirtualized
+    ? { startMeasureIndex: windowStartMeasure, endMeasureIndex: windowEndMeasure }
+    : null;
+
+  // Auto-turn page when playback cursor, selected measure, or spotlight jumps outside the active window.
+  useEffect(() => {
+    if (!isVirtualized || followMeasureIndex === null || followMeasureIndex < 0) return;
+    if (lastFollowedMeasureRef.current === followMeasureIndex) return;
+    lastFollowedMeasureRef.current = followMeasureIndex;
+    const targetPage = Math.floor(followMeasureIndex / SCORE_VIRTUAL_WINDOW_MEASURES);
+    if (targetPage !== clampedPageIndex) {
+      setWindowPageIndex(targetPage);
+    }
+  }, [isVirtualized, followMeasureIndex]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const handleGoToPage = (nextPage: number) => {
+    const safePage = Math.max(0, Math.min(pageCount - 1, nextPage));
+    if (safePage === clampedPageIndex) return;
+    lastFollowedMeasureRef.current = followMeasureIndex;
+    setWindowPageIndex(safePage);
+    if (scrollContainerRef.current) {
+      scrollContainerRef.current.scrollTop = 0;
+      scrollContainerRef.current.scrollLeft = 0;
+    }
+  };
   const [widePage] = useState(() =>
     typeof matchMedia === "function" ? matchMedia("(min-width: 1280px) and (min-height: 820px)") : null
   );
@@ -1549,6 +1767,16 @@ export function ScoreViewer({
     return () => widePage.removeEventListener("change", update);
   }, [widePage]);
   const scoreZoom = scoreZoomOverride ?? (wide ? 1.05 : 0.85);
+
+  const activeMeasureRisks = useMemo(
+    () =>
+      isVirtualized
+        ? measureRisks.filter(
+            (m) => m.measureIndex >= windowStartMeasure && m.measureIndex <= windowEndMeasure
+          )
+        : measureRisks,
+    [isVirtualized, measureRisks, windowStartMeasure, windowEndMeasure]
+  );
 
   // Build per-measure [startSec, endSec] lookup for smooth intra-measure continuous horizontal scrolling
   const measureTimeBounds = useRef<Map<number, { startSec: number; endSec: number }>>(new Map());
@@ -1580,16 +1808,25 @@ export function ScoreViewer({
     if (!container || !xmlString) {
       rendererRef.current?.dispose();
       rendererRef.current = null;
+      lastRenderedXmlRef.current = null;
       if (container) container.innerHTML = "";
       setMeasureGeometry(undefined);
+      setIsReflowing(false);
       onMeasureGeometryChange?.([]);
       lastScrolledMeasureRef.current = null;
       return;
     }
 
     let cancelled = false;
+    const xmlChanged = lastRenderedXmlRef.current !== xmlString;
+    lastRenderedXmlRef.current = xmlString;
     setRenderError(null);
-    setMeasureGeometry(undefined);
+    // Keep the previous measureGeometry during zoom/layout reflows so MarginRiskGutter
+    // does not collapse into unpositioned flex buttons or flash the loading indicator.
+    if (xmlChanged) {
+      setMeasureGeometry(undefined);
+    }
+    setIsReflowing(true);
     lastScrolledMeasureRef.current = null;
 
     const renderScore = async () => {
@@ -1600,13 +1837,17 @@ export function ScoreViewer({
         const info = await rendererRef.current.render(xmlString, {
           layoutMode,
           zoom: scoreZoom,
+          ...(activeMeasureRange ? { measureRange: activeMeasureRange } : {}),
         });
         if (!cancelled) {
+          setRenderedLayoutMode(layoutMode);
           setMeasureGeometry(info.measureGeometry);
+          setIsReflowing(false);
           onMeasureGeometryChange?.(info.measureGeometry);
         }
       } catch (err) {
         if (!cancelled) {
+          setIsReflowing(false);
           setRenderError(err instanceof Error ? err.message : String(err));
         }
       }
@@ -1617,7 +1858,7 @@ export function ScoreViewer({
     return () => {
       cancelled = true;
     };
-  }, [xmlString, layoutMode, scoreZoom, rendererFactory]);
+  }, [xmlString, layoutMode, scoreZoom, rendererFactory, windowStartMeasure, windowEndMeasure]);
 
   useEffect(() => {
     const container = osmdContainerRef.current;
@@ -1628,10 +1869,10 @@ export function ScoreViewer({
     let width = container.clientWidth;
     let timer: number | undefined;
     const observer = new ResizeObserver(() => {
-      if (width === container.clientWidth) return;
+      if (Math.abs(container.clientWidth - width) <= 1) return;
       window.clearTimeout(timer);
       timer = window.setTimeout(() => {
-        if (!container.clientWidth || container.clientWidth === width) return;
+        if (!container.clientWidth || Math.abs(container.clientWidth - width) <= 1) return;
         width = container.clientWidth;
         try {
           const geometry = reflow();
@@ -2012,8 +2253,9 @@ export function ScoreViewer({
           ? `${spotlightChunk.startMeasureIndex}-${spotlightChunk.endMeasureIndex}`
           : undefined
       }
-      data-scaffolding-level={fadingScaffolding ? `L${fadingScaffolding.level}` : undefined}
-      data-scaffolding-peek={fadingScaffolding?.peekActive ? "true" : undefined}
+      data-measure-window={isVirtualized ? `${windowStartMeasure}-${windowEndMeasure}` : undefined}
+      data-scaffolding-level={guidedScaffolding ? `L${guidedScaffolding.level}` : undefined}
+      data-scaffolding-peek={guidedScaffolding?.peekActive ? "true" : undefined}
       className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-slate-200 bg-white px-2 py-1 shadow-sm"
     >
       <div
@@ -2067,6 +2309,46 @@ export function ScoreViewer({
             >
               回到游标
             </button>
+          )}
+
+          {isVirtualized && (
+            <div
+              data-testid="score-page-controls"
+              className="inline-flex shrink-0 items-center rounded-md border border-teal-200 bg-teal-50/70 p-0.5 text-[11px] font-medium text-teal-900"
+              role="group"
+              aria-label="乐谱分页"
+            >
+              <button
+                type="button"
+                data-testid="score-page-prev"
+                aria-label="上一页乐谱"
+                disabled={clampedPageIndex <= 0}
+                onClick={() => handleGoToPage(clampedPageIndex - 1)}
+                className="rounded px-1.5 py-0.5 hover:bg-white disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                ‹
+              </button>
+              <span
+                data-testid="score-page-label"
+                className="whitespace-nowrap px-1 text-center tabular-nums"
+                title={`第 ${windowStartMeasure + 1}–${windowEndMeasure + 1} 小节（共 ${totalMeasures} 小节）`}
+              >
+                <span className="hidden xl:inline">
+                  {windowStartMeasure + 1}–{windowEndMeasure + 1}/{totalMeasures} ·{" "}
+                </span>
+                {clampedPageIndex + 1}/{pageCount}
+              </span>
+              <button
+                type="button"
+                data-testid="score-page-next"
+                aria-label="下一页乐谱"
+                disabled={clampedPageIndex >= pageCount - 1}
+                onClick={() => handleGoToPage(clampedPageIndex + 1)}
+                className="rounded px-1.5 py-0.5 hover:bg-white disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                ›
+              </button>
+            </div>
           )}
 
           <div
@@ -2145,11 +2427,18 @@ export function ScoreViewer({
             </div>
           )}
 
-          {reading && onReadingModeChange && (
+          {(onShowFingeringsChange || (reading && onReadingModeChange)) && (
             <button type="button" data-testid="reading-fingers" className="reading-mode"
-              title="在谱面和练习提示中一同切换指法，不会修改乐谱"
-              onClick={() => onReadingModeChange(hideFingers ? "focused" : "unmarked")}>
-              {hideFingers ? "显示指法" : "隐藏指法"}
+              aria-pressed={!hideScoreFingerings}
+              title={reading ? "在谱面和练习提示中一同切换指法，不会修改乐谱" : "在谱面上显示或隐藏指法标注，不会修改乐谱"}
+              onClick={() => {
+                if (onShowFingeringsChange) {
+                  onShowFingeringsChange(hideScoreFingerings);
+                } else {
+                  onReadingModeChange?.(hideFingers ? "focused" : "unmarked");
+                }
+              }}>
+              {hideScoreFingerings ? "显示指法" : "隐藏指法"}
             </button>
           )}
           {onReadingModeChange && (
@@ -2224,12 +2513,12 @@ export function ScoreViewer({
         <div
           ref={scrollContainerRef}
           data-testid="score-scroll-container"
-          aria-busy={!measureGeometry && !renderError}
+          aria-busy={isReflowing || (!measureGeometry && !renderError)}
           onWheel={markManualScroll}
           onPointerDown={markManualScroll}
           onScroll={handleContainerScroll}
           className={`relative min-h-0 min-w-0 flex-1 rounded-lg border border-slate-100 ${
-            layoutMode === "horizontal"
+            activeSurfaceMode === "horizontal"
               ? playbackFrame?.state === "playing"
                 ? "overflow-x-auto overflow-y-hidden"
                 : "overflow-x-auto overflow-y-auto"
@@ -2237,10 +2526,10 @@ export function ScoreViewer({
           }`}
           style={{ overscrollBehavior: "contain" }}
         >
-          {layoutMode === "page" && measureRisks.length > 0 && (
+          {activeSurfaceMode === "page" && activeMeasureRisks.length > 0 && (
             <div className="sticky left-0 z-10 shrink-0 bg-white px-1">
               <MarginRiskGutter
-                measures={measureRisks}
+                measures={activeMeasureRisks}
                 selectedMeasureIndex={selectedMeasureIndex}
                 measureGeometry={measureGeometry}
                 orientation="vertical"
@@ -2249,10 +2538,10 @@ export function ScoreViewer({
             </div>
           )}
 
-          {layoutMode === "horizontal" && measureRisks.length > 0 && (
-            <div className="sticky top-0 z-10 border-b border-slate-100 bg-white/90 px-1.5 py-0.5 backdrop-blur-xs">
+          {activeSurfaceMode === "horizontal" && activeMeasureRisks.length > 0 && (
+            <div className="sticky top-0 z-10 border-b border-slate-100 bg-white/95 px-1.5 py-0.5">
               <MarginRiskGutter
-                measures={measureRisks}
+                measures={activeMeasureRisks}
                 selectedMeasureIndex={selectedMeasureIndex}
                 measureGeometry={measureGeometry}
                 orientation="horizontal"
@@ -2262,11 +2551,39 @@ export function ScoreViewer({
           )}
 
           <div
-            ref={osmdContainerRef}
-            data-testid="osmd-canvas-surface"
-            onClick={handleSurfaceClick}
-            className={layoutMode === "horizontal" ? "min-w-full cursor-pointer" : "min-w-0 flex-1 cursor-pointer"}
-          />
+            className={activeSurfaceMode === "horizontal" ? "min-w-full" : "flex min-w-0 flex-1 flex-col"}
+          >
+            <div
+              ref={osmdContainerRef}
+              data-testid="osmd-canvas-surface"
+              data-hide-fingerings={hideScoreFingerings ? "true" : undefined}
+              onClick={handleSurfaceClick}
+              className={activeSurfaceMode === "horizontal" ? "min-w-full cursor-pointer" : "min-w-0 flex-1 cursor-pointer"}
+            />
+            {isVirtualized && activeSurfaceMode === "page" && measureGeometry && (
+              <div className="flex shrink-0 items-center justify-center gap-2 border-t border-slate-100 py-2 text-[11px] text-slate-600">
+                <button
+                  type="button"
+                  disabled={clampedPageIndex <= 0}
+                  onClick={() => handleGoToPage(clampedPageIndex - 1)}
+                  className="rounded-md border border-slate-200 bg-white px-2.5 py-1 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-35"
+                >
+                  ← 上一段
+                </button>
+                <span className="tabular-nums text-slate-500">
+                  第 {windowStartMeasure + 1}–{windowEndMeasure + 1} 小节 / 共 {totalMeasures} 小节（{clampedPageIndex + 1}/{pageCount}）
+                </span>
+                <button
+                  type="button"
+                  disabled={clampedPageIndex >= pageCount - 1}
+                  onClick={() => handleGoToPage(clampedPageIndex + 1)}
+                  className="rounded-md border border-slate-200 bg-white px-2.5 py-1 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-35"
+                >
+                  下一段 →
+                </button>
+              </div>
+            )}
+          </div>
           {!measureGeometry && !renderError && (
             <div className="absolute inset-x-0 top-12 text-center text-sm text-teal-800" role="status">
               正在排版乐谱…

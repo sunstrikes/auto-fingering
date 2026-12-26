@@ -138,13 +138,12 @@ To enable PyTorch fallback or local ONNX export, install `server/requirements-se
 3. Start everything with one command. On first launch, missing weights download automatically from GitHub Releases into `models/local-service/onnx/`. Press `Ctrl+C` to stop all processes cleanly:
 
 ```bash
-# Development mode (default https://localhost:5173)
-./scripts/start.sh
-# or npm start
-
 # Production preview mode (default https://localhost:4173; builds dist/ if missing)
-./scripts/start.sh --mode preview
-# or npm run start:preview
+./scripts/start.sh
+# or npm start / npm run start:preview
+
+# Development mode (https://localhost:5173, hot reload)
+./scripts/start.sh --mode dev
 ```
 
 Common flags (run `./scripts/start.sh --help` for the full list):
@@ -160,7 +159,7 @@ Service layout and proxy routes:
 
 | Component | Default address / lifecycle | Vite same-origin route | Notes |
 | --- | --- | --- | --- |
-| Frontend & score library | `https://0.0.0.0:5173` (`4173` in preview) | `/api/scores` | Required; generates a self-signed certificate in `.certs/` on first run |
+| Frontend & score library | `https://0.0.0.0:4173` (`5173` in dev mode) | `/api/scores` | Required; generates a self-signed certificate in `.certs/` on first run |
 | High-accuracy fingering | On-demand one-shot subprocess (zero idle RAM) | `/api/fingering` | Writes disk cache to `uploaded-scores/.fingering-cache` for instant reloads |
 | MuJoCo hand physics | `http://127.0.0.1:8766` | `/api/physics` (HTTP + WebSocket) | Optional; renders continuous 3D translucent hands over the 88-key keyboard |
 
@@ -186,7 +185,7 @@ The frontend uses React 19, TypeScript (strict), Tailwind CSS 4, Vite 8, Zustand
 
 | Command | Purpose |
 | --- | --- |
-| `npm start` / `npm run start:preview` | Launch frontend and local Python backends via `scripts/start.sh` |
+| `npm start` / `npm run start:preview` | Launch the production-preview stack via `scripts/start.sh` (use `--mode dev` for development) |
 | `npm run dev` / `npm run build` / `npm run preview` | Run Vite dev server, production build (`dist/`), or preview server |
 | `npm run typecheck` | Run `tsc --noEmit` |
 | `npm test` | Run Vitest unit tests and [`test-corpus/`](test-corpus/) regression checks |

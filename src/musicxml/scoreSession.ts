@@ -50,10 +50,12 @@ export async function loadScoreInput(
     }
     const container = await readMxlContainer(rawBytes, options);
     const scoreDoc = parseMusicXml(container.xmlText, options);
+    // Drop the duplicate uncompressed xmlText copy on the retained MxlContainer;
+    // exportMxlContainer overwrites primaryPath with the caller's serialized XML.
     return {
       rawXmlText: container.xmlText,
       sourceFormat: "mxl",
-      mxlContainer: container,
+      mxlContainer: { primaryPath: container.primaryPath, zip: container.zip },
       scoreDoc,
     };
   }

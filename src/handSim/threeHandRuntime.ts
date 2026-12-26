@@ -300,7 +300,7 @@ export function createThreeHandRuntime(
     format: THREE.RGBAFormat,
     depthBuffer: true,
     stencilBuffer: false,
-    samples: renderer.capabilities.isWebGL2 ? 4 : 0,
+    samples: renderer.capabilities.isWebGL2 ? (dpr >= 2 ? 2 : 4) : 0,
   });
 
   const handScene = new THREE.Scene();

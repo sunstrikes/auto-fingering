@@ -15,7 +15,7 @@ import {
 } from "../domain/types";
 import { defaultStrength, DEFAULT_PRIOR_MODE } from "../prior/types";
 import type { MxlContainer } from "../musicxml/mxl";
-import { parseMusicXml, type XmlDomDeps } from "../musicxml/parser";
+import { parseMusicXml, releaseScoreXmlDom, type XmlDomDeps } from "../musicxml/parser";
 import type { ExportFormat } from "../musicxml/scoreSession";
 import { writeFingeringsToXml } from "../musicxml/writer";
 import { remapAnchorState, type AnchorState } from "../persistence/anchorDrafts";
@@ -248,6 +248,21 @@ function createSnapshot(state: StudioState, includeScore = false): StudioSnapsho
   };
 }
 
+function releaseIfDetached(
+  prevScoreDoc: ScoreDocument | null,
+  nextScoreDoc: ScoreDocument | null,
+  history: StudioState["history"]
+): void {
+  if (!prevScoreDoc || prevScoreDoc === nextScoreDoc) return;
+  if (
+    history.past.some((s) => s.scoreDoc === prevScoreDoc) ||
+    history.future.some((s) => s.scoreDoc === prevScoreDoc)
+  ) {
+    return;
+  }
+  releaseScoreXmlDom(prevScoreDoc);
+}
+
 function resolveSnapshotScoreDoc(
   snapshot: StudioSnapshot,
   fallbackScoreDoc: ScoreDocument,
@@ -359,7 +374,15 @@ const createStudioStateCreator: StateCreator<StudioState> = (set, get) => ({
   setStatus: (status) => set({ status }),
   setErrorMsg: (errorMsg) => set({ errorMsg }),
 
-  clearScoreErrorState: (errorMsg, status = "Unsupported or invalid score") =>
+  clearScoreErrorState: (errorMsg, status = "Unsupported or invalid score") => {
+    const prev = get();
+    if (prev.scoreDoc) releaseScoreXmlDom(prev.scoreDoc);
+    for (const s of prev.history.past) {
+      if (s.scoreDoc) releaseScoreXmlDom(s.scoreDoc);
+    }
+    for (const s of prev.history.future) {
+      if (s.scoreDoc) releaseScoreXmlDom(s.scoreDoc);
+    }
     set({
       rawXmlText: null,
       mxlContainer: undefined,
@@ -379,7 +402,8 @@ const createStudioStateCreator: StateCreator<StudioState> = (set, get) => ({
       scoreTitle: "",
       errorMsg,
       status,
-    }),
+    });
+  },
 
   setSolvedScore: ({
     scoreDoc,
@@ -418,6 +442,19 @@ const createStudioStateCreator: StateCreator<StudioState> = (set, get) => ({
         : undefined;
     const nextNote = preservedNote ?? nextSlice?.notes[0] ?? null;
 
+    releaseIfDetached(state.scoreDoc, scoreDoc, nextHistory);
+    if (resetHistory) {
+      for (const s of state.history.past) {
+        if (s.scoreDoc && s.scoreDoc !== scoreDoc && !nextHistory.past.some((n) => n.scoreDoc === s.scoreDoc) && !nextHistory.future.some((n) => n.scoreDoc === s.scoreDoc)) {
+          releaseScoreXmlDom(s.scoreDoc);
+        }
+      }
+      for (const s of state.history.future) {
+        if (s.scoreDoc && s.scoreDoc !== scoreDoc && !nextHistory.past.some((n) => n.scoreDoc === s.scoreDoc) && !nextHistory.future.some((n) => n.scoreDoc === s.scoreDoc)) {
+          releaseScoreXmlDom(s.scoreDoc);
+        }
+      }
+    }
     set({
       fileName,
       scoreTitle: scoreDoc.title,
@@ -579,6 +616,11 @@ const createStudioStateCreator: StateCreator<StudioState> = (set, get) => ({
         : undefined;
     const nextNote = preservedNote ?? fallbackSlice?.notes[0] ?? null;
 
+    const nextHistory = {
+      past: appendHistorySnapshot(state.history.past, snapshot),
+      future: [],
+    };
+    releaseIfDetached(state.scoreDoc, scoreDoc, nextHistory);
     set({
       rawXmlText,
       scoreDoc,
@@ -595,10 +637,7 @@ const createStudioStateCreator: StateCreator<StudioState> = (set, get) => ({
         nextFingerprint: nextIdentity.fingerprint,
         modifiedMeasureIndices: diffMeasureIndices(previousIdentity.measureHashes, nextIdentity.measureHashes),
       },
-      history: {
-        past: appendHistorySnapshot(state.history.past, snapshot),
-        future: [],
-      },
+      history: nextHistory,
       selectedSliceId: fallbackSlice?.sliceId ?? null,
       selectedMeasureIndex: fallbackSlice?.measureIndex ?? null,
       selectedNoteUid: nextNote?.noteUid ?? null,
@@ -728,7 +767,17 @@ const createStudioStateCreator: StateCreator<StudioState> = (set, get) => ({
     });
   },
 
-  reset: () => set({ ...INITIAL_DATA, history: { past: [], future: [] } }),
+  reset: () => {
+    const prev = get();
+    if (prev.scoreDoc) releaseScoreXmlDom(prev.scoreDoc);
+    for (const s of prev.history.past) {
+      if (s.scoreDoc) releaseScoreXmlDom(s.scoreDoc);
+    }
+    for (const s of prev.history.future) {
+      if (s.scoreDoc) releaseScoreXmlDom(s.scoreDoc);
+    }
+    set({ ...INITIAL_DATA, history: { past: [], future: [] } });
+  },
 });
 
 export function createStudioStore() {

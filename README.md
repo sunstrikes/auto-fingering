@@ -138,13 +138,12 @@ python3.12 -m venv .venv-physics
 3. 运行一键启动脚本（首次缺少权重时自动从 GitHub Releases 下载 ONNX 轻量包到 `models/local-service/onnx/`；按 `Ctrl+C` 一键停止全部进程）：
 
 ```bash
-# 开发模式（默认 https://localhost:5173）
-./scripts/start.sh
-# 或 npm start
-
 # 生产预览模式（默认 https://localhost:4173，缺少 dist/ 时自动构建）
-./scripts/start.sh --mode preview
-# 或 npm run start:preview
+./scripts/start.sh
+# 或 npm start / npm run start:preview
+
+# 开发模式（https://localhost:5173，热更新）
+./scripts/start.sh --mode dev
 ```
 
 常用启动选项（运行 `./scripts/start.sh --help` 查看全部参数）：
@@ -160,7 +159,7 @@ python3.12 -m venv .venv-physics
 
 | 组件 | 默认形态 / 地址 | Vite 同源路由 | 说明 |
 | --- | --- | --- | --- |
-| 前端与共享乐谱库 | `https://0.0.0.0:5173`（preview 为 `4173`） | `/api/scores` | 必需；首次运行在 `.certs/` 生成自签名证书 |
+| 前端与共享乐谱库 | `https://0.0.0.0:4173`（dev 为 `5173`） | `/api/scores` | 必需；首次运行在 `.certs/` 生成自签名证书 |
 | 高精度指法推理 | 按需单次子进程（推理完即退，零常驻内存） | `/api/fingering` | 首次推导后写入 `uploaded-scores/.fingering-cache`，后续直接读缓存 |
 | MuJoCo 物理手模 | `http://127.0.0.1:8766` | `/api/physics`（含 WebSocket） | 可选；为 88 键叠加 3D 半透明双手物理模拟 |
 
@@ -186,7 +185,7 @@ python3.12 -m venv .venv-physics
 
 | 命令 | 说明 |
 | --- | --- |
-| `npm start` / `npm run start:preview` | 通过 `scripts/start.sh` 一键启动开发或生产预览全套服务 |
+| `npm start` / `npm run start:preview` | 通过 `scripts/start.sh` 一键启动生产预览全套服务（开发模式用 `--mode dev`） |
 | `npm run dev` / `npm run build` / `npm run preview` | 单独运行 Vite 开发服务器、生产构建（`dist/`）或预览 |
 | `npm run typecheck` | TypeScript 类型检查（`tsc --noEmit`） |
 | `npm test` | 运行 Vitest 单元测试与 [`test-corpus/`](test-corpus/) 回归校验 |

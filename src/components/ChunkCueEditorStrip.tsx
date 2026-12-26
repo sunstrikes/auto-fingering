@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { memo, useEffect, useId, useRef, useState } from "react";
 import type { ScoreCoord } from "../domain/types";
 import type {
   ChunkJunction,
@@ -120,7 +120,7 @@ export function VariantDiffBanner({
  * barline Split/Merge and PerformanceCue editing. Renders directly inside ScoreViewer's
  * header line so it consumes zero vertical score height.
  */
-export function ChunkCueEditorTrigger({
+export const ChunkCueEditorTrigger = memo(function ChunkCueEditorTrigger({
   motorChunks,
   chunkJunctions,
   performanceCues,
@@ -552,7 +552,7 @@ export function ChunkCueEditorTrigger({
       </dialog>
     </>
   );
-}
+});
 
 /**
  * Composition wrapper combining VariantDiffBanner and ChunkCueEditorTrigger.

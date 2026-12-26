@@ -44,6 +44,13 @@ export function disposeXmlDocument(xmlDoc: Document | null | undefined): void {
   }
 }
 
+export function stripInterTagWhitespace(xmlText: string): string {
+  // Preserve comments and CDATA verbatim while dropping formatting whitespace between tags.
+  return xmlText.replace(/(<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>)|>\s+</g, (match, preserved?: string) =>
+    preserved ? match : "><"
+  );
+}
+
 export function findXmlParserError(xmlDoc: Document): Element | null {
   const root = xmlDoc.documentElement;
   if (root && (root.localName === "parsererror" || root.tagName === "parsererror")) {

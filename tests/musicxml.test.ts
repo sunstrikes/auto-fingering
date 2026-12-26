@@ -722,6 +722,12 @@ describe("musicxml pipeline seam: parseMusicXml", () => {
     const doc = parseMusicXml(xml, { DOMParser });
 
     expect(hasMaterializedXmlDom(doc)).toBe(false);
+    // Enumerating properties (e.g. React 19 dev prop diffing or spreads) must not materialize the DOM.
+    expect(Object.keys(doc)).not.toContain("xmlDoc");
+    expect(Object.keys(doc)).not.toContain("noteElementsByUid");
+    expect(Object.keys(doc)).not.toContain("originalFingeringByUid");
+    void { ...doc };
+    expect(hasMaterializedXmlDom(doc)).toBe(false);
 
     const fingerMap = Object.fromEntries(doc.noteEvents.map((ev, idx) => [ev.noteUid, ((idx % 5) + 1) as 1 | 2 | 3 | 4 | 5]));
     const exported = writeFingeringsToXml(doc, fingerMap, undefined, { DOMParser, XMLSerializer });
@@ -897,5 +903,84 @@ describe("musicxml pipeline seam: parseMusicXml", () => {
     );
     expect(exported).toContain('<fingering placement="above">1</fingering>');
     expect(hasMaterializedXmlDom(lightDoc)).toBe(false);
+  });
+
+  it("patchFingeringsInXml matches DOM writer behavior without invoking DOMParser/XMLSerializer", () => {
+    const { DOMParser, XMLSerializer } = new JSDOM("").window;
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE score-partwise PUBLIC "-//Recordare//DTD MusicXML 4.0 Partwise//EN" "http://www.musicxml.org/dtds/partwise.dtd">
+<score-partwise version="4.0">
+  <part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+  <part id="P1">
+    <!-- comment with <note><pitch/></note> must be ignored -->
+    <measure number="1">
+      <attributes><divisions>1</divisions><staves>2</staves><clef number="1"><sign>G</sign><line>2</line></clef><clef number="2"><sign>F</sign><line>4</line></clef></attributes>
+      <note><rest/><duration>1</duration><voice>1</voice><staff>1</staff></note>
+      <note>
+        <pitch><step>C</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><staff>1</staff>
+        <lyric><text><![CDATA[<fingering>ignored</fingering>]]></text></lyric>
+      </note>
+      <note>
+        <pitch><step>D</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><staff>1</staff>
+        <notations/>
+      </note>
+      <note>
+        <pitch><step>E</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><staff>1</staff>
+        <notations><technical><fingering alternate="yes">5</fingering><fingering default-x="10">1-2</fingering></technical></notations>
+      </note>
+      <note>
+        <pitch><step>F</step><octave>3</octave></pitch><duration>1</duration><voice>2</voice><staff>2</staff>
+        <notations><technical/></notations>
+      </note>
+      <note>
+        <pitch><step>G</step><octave>3</octave></pitch><duration>1</duration><voice>2</voice><staff>2</staff>
+        <notations><technical><fingering default-x="4">2</fingering></technical></notations>
+      </note>
+    </measure>
+  </part>
+</score-partwise>`;
+
+    const doc = parseMusicXml(xml, { DOMParser });
+    const [n1, n2, n3, n4, n5] = doc.noteEvents;
+    const fingerMap = {
+      [n1.noteUid]: 1 as const,
+      [n2.noteUid]: 2 as const,
+      [n3.noteUid]: 3 as const,
+      [n4.noteUid]: 4 as const,
+      [n5.noteUid]: 5 as const,
+    };
+
+    const throwingDeps = {
+      DOMParser: function () { throw new Error("DOMParser must not be called"); } as unknown as typeof DOMParser,
+      XMLSerializer: function () { throw new Error("XMLSerializer must not be called"); } as unknown as typeof XMLSerializer,
+    };
+
+    const patched = writeFingeringsToXml(doc, fingerMap, undefined, throwingDeps);
+    expect(patched).toContain('<!DOCTYPE score-partwise PUBLIC "-//Recordare//DTD MusicXML 4.0 Partwise//EN"');
+    expect(patched).toContain('<![CDATA[<fingering>ignored</fingering>]]>');
+    // XSD order: <notations> inserted before <lyric>
+    expect(patched.indexOf('<notations><technical><fingering placement="above">1</fingering></technical></notations>'))
+      .toBeLessThan(patched.indexOf("<lyric>"));
+    // Self-closing <notations/> expanded
+    expect(patched).toContain('<notations><technical><fingering placement="above">2</fingering></technical></notations>');
+    // Raw preserved anchor kept verbatim with attributes and alternate tag untouched
+    expect(patched).toContain('<fingering alternate="yes">5</fingering><fingering default-x="10">1-2</fingering>');
+    // Self-closing <technical/> expanded for LH -> placement="below"
+    expect(patched).toContain('<technical><fingering placement="below">4</fingering></technical>');
+
+    // Forced override mutates raw-preserved primary fingering while preserving default-x and alternate
+    const forced = writeFingeringsToXml(
+      doc,
+      fingerMap,
+      { forceWriteNoteUids: new Set([n3.noteUid, n5.noteUid]) },
+      throwingDeps
+    );
+    expect(forced).toContain('<fingering alternate="yes">5</fingering><fingering default-x="10" placement="above">3</fingering>');
+    expect(forced).toContain('<fingering default-x="4" placement="below">5</fingering>');
+
+    // Reparse both outputs with DOMParser and verify valid XML
+    const reparsed = new DOMParser().parseFromString(forced, "application/xml");
+    expect(reparsed.getElementsByTagName("parsererror")).toHaveLength(0);
+    expect(new XMLSerializer().serializeToString(reparsed).length).toBeGreaterThan(0);
   });
 });

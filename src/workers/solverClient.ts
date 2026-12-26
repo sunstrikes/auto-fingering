@@ -79,14 +79,41 @@ function defaultWorkerFactory(): WorkerLike {
  * Create a lightweight typed RPC client over the fingering Web Worker.
  * Automatically cancels any previous in-flight request when a new one starts.
  */
+const SOLVER_WORKER_IDLE_TERMINATE_MS = 4000;
+
 export function createSolverClient(
-  workerFactory: () => WorkerLike = defaultWorkerFactory
+  workerFactory: () => WorkerLike = defaultWorkerFactory,
+  options?: { idleTerminateMs?: number }
 ): SolverClient {
+  const idleTerminateMs = options?.idleTerminateMs ?? SOLVER_WORKER_IDLE_TERMINATE_MS;
   let worker: WorkerLike | null = null;
   let nextRequestId = 1;
   let activeRequest: PendingRequest | null = null;
+  let holdsPriorCache = false;
+  let idleTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function clearIdleTimer() {
+    if (idleTimer !== null) {
+      clearTimeout(idleTimer);
+      idleTimer = null;
+    }
+  }
+
+  function scheduleIdleTerminate() {
+    clearIdleTimer();
+    // Keep the worker alive if it holds a cached neural/remote prior model.
+    if (idleTerminateMs <= 0 || holdsPriorCache || !worker || activeRequest) return;
+    idleTimer = setTimeout(() => {
+      idleTimer = null;
+      if (activeRequest || holdsPriorCache || !worker) return;
+      const w = worker;
+      worker = null;
+      w.terminate();
+    }, idleTerminateMs);
+  }
 
   function ensureWorker(): WorkerLike {
+    clearIdleTimer();
     if (!worker) {
       worker = workerFactory();
       worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
@@ -104,6 +131,10 @@ export function createSolverClient(
         const pending = activeRequest;
         activeRequest = null;
         if (resp.ok) {
+          if ("priorReady" in resp && resp.priorReady) {
+            holdsPriorCache = true;
+          }
+          scheduleIdleTerminate();
           if ("result" in resp) {
             pending.resolve(resp.result);
           } else {
@@ -118,6 +149,7 @@ export function createSolverClient(
             });
           }
         } else {
+          scheduleIdleTerminate();
           pending.reject(new Error(resp.error));
         }
       };
@@ -125,6 +157,7 @@ export function createSolverClient(
         if (activeRequest) {
           const pending = activeRequest;
           activeRequest = null;
+          scheduleIdleTerminate();
           pending.reject(new Error(event.message || "Worker execution error"));
         }
       };
@@ -198,6 +231,7 @@ export function createSolverClient(
     },
 
     async preloadPrior(options): Promise<void> {
+      holdsPriorCache = true;
       await dispatch(
         (requestId) => ({
           type: "load-prior",
@@ -214,6 +248,8 @@ export function createSolverClient(
     },
 
     dispose() {
+      clearIdleTimer();
+      holdsPriorCache = false;
       if (activeRequest) {
         const pending = activeRequest;
         activeRequest = null;

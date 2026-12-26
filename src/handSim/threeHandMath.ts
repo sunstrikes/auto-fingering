@@ -318,7 +318,8 @@ export function parseHandManifest(raw: unknown): HandManifest {
 
 export const WEBGL_CONTEXT_ATTRIBUTES: WebGLContextAttributes = {
   alpha: true,
-  antialias: true,
+  // The onscreen canvas only composites a fullscreen 2-triangle quad from the MSAA offscreen target.
+  antialias: false,
   premultipliedAlpha: true,
   preserveDrawingBuffer: true,
   powerPreference: "low-power",

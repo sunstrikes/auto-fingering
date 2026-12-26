@@ -13,7 +13,7 @@ function loadJSZip(): Promise<typeof JSZip> {
 export const MXL_MIMETYPE = "application/vnd.recordare.musicxml";
 
 export interface MxlContainer {
-  xmlText: string;
+  xmlText?: string;
   primaryPath: string;
   zip: JSZip;
 }
@@ -25,7 +25,7 @@ export interface MxlContainer {
 export async function readMxlContainer(
   buffer: ArrayBuffer | Uint8Array,
   deps?: XmlDomDeps
-): Promise<MxlContainer> {
+): Promise<MxlContainer & { xmlText: string }> {
   const ParserCtor = deps?.DOMParser ?? globalThis.DOMParser;
   if (!ParserCtor) {
     throw new Error("DOMParser is not available in this environment.");

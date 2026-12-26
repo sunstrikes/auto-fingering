@@ -109,6 +109,7 @@ export default function App({
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
   const [studyOpen, setStudyOpen] = useState(false);
   const [reading, setReading] = useState<ReadingMode>("normal");
+  const [showScoreFingerings, setShowScoreFingerings] = useState<boolean>(false);
   const [backupOpen, setBackupOpen] = useState<boolean>(false);
   const [showStatusBar, setShowStatusBar] = useState<boolean>(true);
   const [showPianoOverhead, setShowPianoOverhead] = useState<boolean>(false);
@@ -525,7 +526,7 @@ export default function App({
   );
 
   const readingOnly = reading !== "normal" && scoreDoc !== null && guided.studioMode === "free";
-  const hideFingers = readingOnly && reading === "unmarked";
+  const hideFingers = readingOnly && !showScoreFingerings;
   const closeAllModals = () => {
     if (readingOnly && !popoverOpen && !settingsOpen && !studyOpen && !backupOpen) setReading("normal");
     setPopoverOpen(false);
@@ -948,10 +949,20 @@ export default function App({
             playbackFrame={playback.playbackFrame}
             playbackFrameChannel={playback.playbackFrameChannel}
             layoutMode={layoutMode}
-            readingMode={readingOnly ? reading : "normal"}
+            showFingerings={showScoreFingerings}
+            onShowFingeringsChange={guided.studioMode === "free" || guided.sessionPhase === "launch" ? (show) => {
+              setPopoverOpen(false);
+              setShowScoreFingerings(show);
+              if (reading !== "normal") setReading(show ? "focused" : "unmarked");
+            } : undefined}
+            readingMode={readingOnly ? (showScoreFingerings ? "focused" : "unmarked") : "normal"}
             onReadingModeChange={guided.studioMode === "free" ? mode => {
               setPopoverOpen(false);
-              setReading(mode);
+              if (mode === "normal") {
+                setReading("normal");
+              } else {
+                setReading(showScoreFingerings ? "focused" : "unmarked");
+              }
             } : undefined}
             abLoopRange={
               playback.abLoop.enabled

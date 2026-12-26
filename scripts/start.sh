@@ -9,7 +9,7 @@ FINGERING_PID=""
 PHYSICS_PID=""
 CLEANED_UP=0
 
-APP_MODE="${APP_MODE:-dev}"
+APP_MODE="${APP_MODE:-preview}"
 FORCE_BUILD="${FORCE_BUILD:-0}"
 WEB_HOST="${WEB_HOST:-0.0.0.0}"
 WEB_PORT_EXPLICIT=0
@@ -31,6 +31,8 @@ PHYSICS_PYTHON="${PHYSICS_PYTHON:-}"
 ENABLE_FINGERING="${ENABLE_FINGERING:-1}"
 ENABLE_PHYSICS="${ENABLE_PHYSICS:-1}"
 AUTO_DOWNLOAD_WEIGHTS="${AUTO_DOWNLOAD_WEIGHTS:-1}"
+# 与 scripts/fingering/download_weights.py 的 DEFAULT_RELEASE_TAG (weights-v4.0-onnx) 对应
+REQUIRED_WEIGHTS_VERSION="${FINGERING_WEIGHTS_VERSION:-v4.0}"
 AUTO_PORT="${AUTO_PORT:-0}"
 LOG_DIR="${LOG_DIR:-${TMPDIR:-/tmp}/auto-fingering}"
 VERBOSE="${VERBOSE:-0}"
@@ -58,7 +60,7 @@ usage() {
   3. MuJoCo 物理手模服务（services.hand_physics.app.server，默认 :8766，经 /api/physics 代理）
 
 常用选项:
-  --mode <dev|preview>        启动模式：dev（开发热更新）或 preview（生产构建预览），默认 dev
+  --mode <dev|preview>        启动模式：preview（生产构建预览，默认）或 dev（开发热更新）
   --dev                       等价于 --mode dev
   --preview                   等价于 --mode preview
   --build                     在 preview 模式下强制重新执行 npm run build
@@ -86,11 +88,11 @@ usage() {
   APP_MODE, WEB_HOST, WEB_PORT, PHYSICS_HOST, PHYSICS_PORT,
   FINGERING_MODEL_DIR, FINGERING_CACHE_DIR, FINGERING_PYTHON,
   PHYSICS_PYTHON, ENABLE_FINGERING, ENABLE_PHYSICS,
-  AUTO_DOWNLOAD_WEIGHTS, AUTO_PORT, LOG_DIR, VERBOSE
+  AUTO_DOWNLOAD_WEIGHTS, FINGERING_WEIGHTS_VERSION, AUTO_PORT, LOG_DIR, VERBOSE
 
 示例:
   ./scripts/start.sh
-  ./scripts/start.sh --mode preview
+  ./scripts/start.sh --mode dev
   ./scripts/start.sh --auto-port
   ./scripts/start.sh --no-physics
   ./scripts/start.sh --check --web-port 15173 --fingering-port 18765 --physics-port 18766
@@ -330,6 +332,57 @@ python_has_fingering_runtime() {
 python_has_onnxruntime() {
   local py="$1"
   "$py" -c "import importlib.util as u, sys; sys.exit(0 if (u.find_spec('numpy') is not None and u.find_spec('onnxruntime') is not None) else 1)" >/dev/null 2>&1
+}
+
+# 输出 "<state>|<manifest-path>|<version>":
+#   ready      —— ONNX 包完整，且版本与当前代码要求一致
+#   stale      —— 存在旧版 ONNX 包（升级后仅凭 manifest 存在会跳过下载）
+#   incomplete —— manifest 引用的模型文件缺失
+#   missing    —— 没有可用的 ONNX manifest
+weights_bundle_state() {
+  local model_dir="$1"
+  local expected_version="$2"
+  node -e '
+const fs = require("node:fs");
+const path = require("node:path");
+const modelDir = process.argv[1];
+const expectedVersion = process.argv[2];
+const candidates = [
+  path.join(modelDir, "manifest.json"),
+  path.join(modelDir, "onnx", "manifest.json"),
+];
+let found = null;
+for (const manifestPath of candidates) {
+  let data;
+  try {
+    data = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+  } catch {
+    continue;
+  }
+  if (!data || data.format !== "onnx-v1" || !Array.isArray(data.models) || data.models.length === 0) continue;
+  found = { manifestPath, data };
+  break;
+}
+if (!found) {
+  process.stdout.write("missing||\n");
+  process.exit(0);
+}
+const onnxDir = path.dirname(found.manifestPath);
+for (const entry of found.data.models) {
+  for (const key of ["file", "pair_file"]) {
+    if (entry[key] && !fs.existsSync(path.join(onnxDir, entry[key]))) {
+      process.stdout.write(`incomplete|${found.manifestPath}|${found.data.version || ""}\n`);
+      process.exit(0);
+    }
+  }
+}
+const version = String(found.data.version || "");
+if (expectedVersion && version !== expectedVersion) {
+  process.stdout.write(`stale|${found.manifestPath}|${version}\n`);
+  process.exit(0);
+}
+process.stdout.write(`ready|${found.manifestPath}|${version}\n`);
+' "$model_dir" "$expected_version"
 }
 
 is_port_free() {
@@ -690,26 +743,42 @@ if [[ "$ENABLE_PHYSICS" -eq 1 ]]; then
   PHYSICS_PYTHON="$RESOLVED_PHYSICS_PY"
 fi
 
-# 检查模型权重状态
+# 检查模型权重状态（ONNX 包需与当前代码要求的版本一致，旧版本会阻止升级后重新下载）
 WEIGHTS_STATUS="跳过（未启用指法服务）"
+WEIGHTS_STATE=""
+WEIGHTS_MANIFEST=""
+WEIGHTS_FOUND_VERSION=""
+WEIGHTS_NEEDS_DOWNLOAD=0
 if [[ "$ENABLE_FINGERING" -eq 1 ]]; then
-  if [[ -f "$MODEL_DIR/onnx/manifest.json" ]]; then
-    WEIGHTS_STATUS="已就绪 ONNX 轻量包 ($MODEL_DIR/onnx/manifest.json)"
-  elif [[ -f "$MODEL_DIR/manifest.json" ]]; then
-    WEIGHTS_STATUS="已就绪 ($MODEL_DIR/manifest.json)"
-  elif [[ "$AUTO_DOWNLOAD_WEIGHTS" -eq 0 ]]; then
-    log_err "缺少指法模型权重 ($MODEL_DIR/manifest.json)，且已设置 --no-download。"
-    log_err "  请手动下载: ${FINGERING_PYTHON:-python3} scripts/fingering/download_weights.py --target-dir \"$MODEL_DIR\""
-    WEIGHTS_STATUS="缺失"
-    PREFLIGHT_ERRORS=$((PREFLIGHT_ERRORS + 1))
-  else
-    if [[ "${FINGERING_WEIGHTS_SOURCE:-auto}" == "huggingface" && -n "$FINGERING_PYTHON" ]] && ! python_has_modules "$FINGERING_PYTHON" "huggingface_hub"; then
-      log_err "缺少模型权重 ($MODEL_DIR/manifest.json)，且指定了 HuggingFace 源但 $FINGERING_PYTHON 未安装 huggingface_hub。"
+  IFS='|' read -r WEIGHTS_STATE WEIGHTS_MANIFEST WEIGHTS_FOUND_VERSION <<< "$(weights_bundle_state "$MODEL_DIR" "$REQUIRED_WEIGHTS_VERSION")"
+  case "$WEIGHTS_STATE" in
+    ready)
+      WEIGHTS_STATUS="已就绪 ONNX 轻量包 ($WEIGHTS_MANIFEST, $WEIGHTS_FOUND_VERSION)"
+      ;;
+    stale)
+      WEIGHTS_STATUS="ONNX 权重版本过旧（当前 ${WEIGHTS_FOUND_VERSION:-未知}，需要 ${REQUIRED_WEIGHTS_VERSION}）"
+      ;;
+    incomplete)
+      WEIGHTS_STATUS="ONNX 权重文件不完整 ($WEIGHTS_MANIFEST)"
+      ;;
+    *)
+      WEIGHTS_STATUS="缺失"
+      ;;
+  esac
+
+  if [[ "$WEIGHTS_STATE" != "ready" ]]; then
+    if [[ "$AUTO_DOWNLOAD_WEIGHTS" -eq 0 ]]; then
+      log_err "指法模型权重不可用：${WEIGHTS_STATUS}，且已设置 --no-download。"
+      log_err "  请手动下载: ${FINGERING_PYTHON:-python3} scripts/fingering/download_weights.py --target-dir \"$MODEL_DIR\""
+      PREFLIGHT_ERRORS=$((PREFLIGHT_ERRORS + 1))
+    elif [[ "${FINGERING_WEIGHTS_SOURCE:-auto}" == "huggingface" && -n "$FINGERING_PYTHON" ]] && ! python_has_modules "$FINGERING_PYTHON" "huggingface_hub"; then
+      log_err "指法模型权重不可用（${WEIGHTS_STATUS}），且指定了 HuggingFace 源但 $FINGERING_PYTHON 未安装 huggingface_hub。"
       log_err "  请运行: $FINGERING_PYTHON -m pip install huggingface_hub"
-      WEIGHTS_STATUS="缺失（无法自动下载）"
+      WEIGHTS_STATUS="${WEIGHTS_STATUS}（无法自动下载）"
       PREFLIGHT_ERRORS=$((PREFLIGHT_ERRORS + 1))
     else
-      WEIGHTS_STATUS="缺失（启动时将自动从 GitHub Release 下载 ONNX 轻量包到 $MODEL_DIR/onnx）"
+      WEIGHTS_NEEDS_DOWNLOAD=1
+      WEIGHTS_STATUS="${WEIGHTS_STATUS}（启动时将自动从 GitHub Release 下载 $REQUIRED_WEIGHTS_VERSION ONNX 轻量包到 $MODEL_DIR/onnx）"
     fi
   fi
 fi
@@ -836,9 +905,19 @@ fi
 # 2. 模型权重下载 & 生产构建（启动子进程前完成）
 # ==============================================================================
 
-if [[ "$ENABLE_FINGERING" -eq 1 && ! -f "$MODEL_DIR/manifest.json" && ! -f "$MODEL_DIR/onnx/manifest.json" ]]; then
-  log_info "未检测到指法权重 ($MODEL_DIR)，正在从 GitHub Release 下载 ONNX 轻量权重包..."
+if [[ "$ENABLE_FINGERING" -eq 1 && "$WEIGHTS_NEEDS_DOWNLOAD" -eq 1 ]]; then
+  if [[ "$WEIGHTS_STATE" == "stale" ]]; then
+    log_info "检测到旧版指法权重（${WEIGHTS_FOUND_VERSION:-未知}），正在从 GitHub Release 下载 $REQUIRED_WEIGHTS_VERSION ONNX 轻量权重包..."
+  else
+    log_info "未检测到可用指法权重 ($MODEL_DIR)，正在从 GitHub Release 下载 $REQUIRED_WEIGHTS_VERSION ONNX 轻量权重包..."
+  fi
   "$FINGERING_PYTHON" "$ROOT_DIR/scripts/fingering/download_weights.py" --target-dir "$MODEL_DIR"
+  IFS='|' read -r WEIGHTS_STATE WEIGHTS_MANIFEST WEIGHTS_FOUND_VERSION <<< "$(weights_bundle_state "$MODEL_DIR" "$REQUIRED_WEIGHTS_VERSION")"
+  if [[ "$WEIGHTS_STATE" != "ready" ]]; then
+    log_err "权重下载完成后仍不可用（状态: ${WEIGHTS_STATE:-unknown}）。"
+    exit 1
+  fi
+  log_info "指法权重已就绪: $WEIGHTS_FOUND_VERSION ($WEIGHTS_MANIFEST)"
 fi
 
 if [[ "$APP_MODE" == "preview" ]]; then

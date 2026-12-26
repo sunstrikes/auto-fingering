@@ -58,14 +58,39 @@ function defaultChunkingWorkerFactory(): ChunkingWorkerLike {
  * Typed RPC client over the dedicated lightweight static-chunking Web Worker.
  * Cancels superseded in-flight requests automatically (latest-wins).
  */
+const CHUNK_WORKER_IDLE_TERMINATE_MS = 1500;
+
 export function createChunkingClient(
   workerFactory: () => ChunkingWorkerLike = defaultChunkingWorkerFactory,
+  options?: { idleTerminateMs?: number },
 ): ChunkingClient {
+  const idleTerminateMs = options?.idleTerminateMs ?? CHUNK_WORKER_IDLE_TERMINATE_MS;
   let worker: ChunkingWorkerLike | null = null;
   let nextRequestId = 1;
   let activeRequest: PendingChunkingRequest | null = null;
+  let idleTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function clearIdleTimer() {
+    if (idleTimer !== null) {
+      clearTimeout(idleTimer);
+      idleTimer = null;
+    }
+  }
+
+  function scheduleIdleTerminate() {
+    clearIdleTimer();
+    if (idleTerminateMs <= 0 || !worker || activeRequest) return;
+    idleTimer = setTimeout(() => {
+      idleTimer = null;
+      if (activeRequest || !worker) return;
+      const w = worker;
+      worker = null;
+      w.terminate();
+    }, idleTerminateMs);
+  }
 
   function ensureWorker(): ChunkingWorkerLike {
+    clearIdleTimer();
     if (!worker) {
       worker = workerFactory();
       worker.onmessage = (event: MessageEvent<ChunkingWorkerResponse>) => {
@@ -75,6 +100,7 @@ export function createChunkingClient(
         }
         const pending = activeRequest;
         activeRequest = null;
+        scheduleIdleTerminate();
         if (resp.ok) {
           pending.resolve(resp.result);
         } else {
@@ -85,6 +111,7 @@ export function createChunkingClient(
         if (activeRequest) {
           const pending = activeRequest;
           activeRequest = null;
+          scheduleIdleTerminate();
           pending.reject(new Error(event.message || "Chunking worker execution error"));
         }
       };
@@ -115,6 +142,7 @@ export function createChunkingClient(
     },
 
     dispose() {
+      clearIdleTimer();
       if (activeRequest) {
         const pending = activeRequest;
         activeRequest = null;

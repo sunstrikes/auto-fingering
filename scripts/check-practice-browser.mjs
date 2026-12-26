@@ -156,9 +156,8 @@ try {
   assert.equal(await byId("score-zoom-label").textContent(), "85%");
   await byId("reading-mode").tap();
   const digits = score.locator(".osmd-fingering");
-  await digits.nth(57).waitFor();
+  await digits.nth(57).waitFor({ state: "attached" });
   assert.equal(await digits.count(), 58);
-  await byId("reading-fingers").tap();
   const noFingerHints = async () => {
     await score.locator('.osmd-fingering[data-scaffolding-opacity="0"]').nth(57).waitFor({ state: "attached" });
     assert.ok(await digits.evaluateAll(nodes => nodes.length === 58 && nodes.every(node => getComputedStyle(node).opacity === "0")));
@@ -171,6 +170,9 @@ try {
   await byId("score-zoom-label").filter({ hasText: "105%" }).waitFor();
   await waitForScore();
   await noFingerHints();
+  await byId("reading-fingers").tap();
+  await score.locator('.osmd-fingering[data-scaffolding-opacity="1"]').nth(57).waitFor();
+  assert.equal(await byId("step-current").locator(".step-note b").count(), 2);
   await page.keyboard.press("Escape");
   await byId("unified-piano-88").waitFor();
   await score.locator('.osmd-fingering[data-scaffolding-opacity="1"]').nth(57).waitFor();
