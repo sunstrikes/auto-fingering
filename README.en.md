@@ -22,7 +22,7 @@ The application separates fingering inference, interactive practice, and 3D phys
 ```mermaid
 flowchart LR
   A[".musicxml / .mxl"] --> B["Score parser<br/>Preserves layout & existing fingerings"]
-  B --> C["Neural prior<br/>Local ONNX V2.9 ensemble or browser model"]
+  B --> C["Neural prior<br/>Local ONNX V4.0 3D-physics ensemble or browser model"]
   C --> D["Constraint solver<br/>S/M/L hand span, held notes & wrist cost"]
   D --> E["Sheet music + 88-key studio<br/>Free Studio / Guided Session"]
   D -. "Read-only key contacts" .-> F["Optional: MuJoCo physics backend<br/>Three.js 3D translucent hand overlay"]
@@ -44,7 +44,7 @@ Switch models under Settings -> Fingering style. When the local high-accuracy se
 
 | Mode | Runtime | Details |
 | --- | --- | --- |
-| High-accuracy service (default) | On-demand local Python subprocess (`/api/fingering`) | V2.9 4-model ensemble (3 BiLSTM + 1 Conformer with 2nd-order CRF); prefers lightweight ONNX Runtime, exits after inference, and caches results on disk |
+| High-accuracy service (default) | On-demand local Python subprocess (`/api/fingering`) | V4.0 (`V4-PureReal4`) 4-model 3D-physics ensemble (2 HierarchicalSliceNoteNet + 1 HybridConformerGraph + 1 PhysicsSliceBiLSTM, embedded 28-DoF MuJoCo 1st/2nd-order physics & 2nd-order CRF, pure-real zero distillation); prefers lightweight ONNX Runtime, exits after inference, and caches results on disk |
 | Sequence model | Browser Web Worker (~164 KiB) | Quantized BiLSTM + CRF; works offline with no backend |
 | Lightweight TCN | Browser Web Worker (~120 KiB) | Temporal convolutional network with a smaller footprint |
 | Lumikey | Browser Web Worker (~790 KiB) | Pretrained Transformer with finger history |
@@ -214,6 +214,8 @@ Host `dist/` on any static server to run the frontend with on-demand browser wei
 | [SPEC.md](SPEC.md) | Product scope, data contracts, algorithms, and acceptance gates |
 | [GLOSSARY.md](GLOSSARY.md) | Bilingual domain glossary (Chinese / English) |
 | [Fingering models, training, and evaluation](docs/practice-and-fingering.md) | Step-practice design, bundled model architecture, holdout benchmarks, and reproduction steps |
+| [Model structure experiments](docs/fingering/model-structure-experiments.md) | Same-onset context branch, gated corpora, and short-run results |
+| [Decoder architecture evaluation](docs/fingering/decoder-architecture.md) | LLM-style decoders, autoregressive baseline, and candidate reranking plan |
 | [Hand simulation and regression data](docs/fingering/README.md) | MuJoCo physics planning, Three.js top-down overlay, and full-score regression results |
 | [Training data provenance](docs/fingering/training-data.md) | Public corpus licenses, source breakdown, deduplication, and dataset rebuild steps |
 | [ADR-0001](docs/adr/0001-dual-hand-88key-timeline-studio.md) / [ADR-0002](docs/adr/0002-interactive-practice-midi-waiting-loop.md) / [ADR-0006](docs/adr/0006-mujoco-backend-and-blender-hand-assets.md) | Architecture decisions for the 88-key studio, interactive practice, and MuJoCo / Blender single-source hand assets |
@@ -233,4 +235,4 @@ Host `dist/` on any static server to run the frontend with on-demand browser wei
 
 Licensed under the [Apache License 2.0](LICENSE). Copyright 2026 sunstrikes; see [NOTICE](NOTICE) for full attributions and dataset terms.
 
-The bundled browser sequence model trains on 34,911 deduplicated printed finger labels from Mutopia, RANOTE, and PDMX (see [training data provenance](docs/fingering/training-data.md)). Optional local V2.9 ensemble weights download on demand via `scripts/fingering/download_weights.py` and are excluded from the repository and static builds. See [NOTICE](NOTICE) for [Lumikey](https://github.com/lumikey/piano-fingering-model), PIG academic provenance notices, and the `VITE_BUNDLE_PRIOR=0` build flag.
+The bundled browser sequence model trains on 34,911 deduplicated printed finger labels from Mutopia, RANOTE, and PDMX (see [training data provenance](docs/fingering/training-data.md)). Optional local V4.0 (`V4-PureReal4`) ensemble weights download on demand via `scripts/fingering/download_weights.py` and are excluded from the repository and static builds. See [NOTICE](NOTICE) for [Lumikey](https://github.com/lumikey/piano-fingering-model), PIG academic provenance notices, and the `VITE_BUNDLE_PRIOR=0` build flag.

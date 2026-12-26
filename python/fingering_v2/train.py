@@ -7,14 +7,13 @@ import json
 import math
 import random
 import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from pathlib import Path
 
 import numpy as np
 import torch
-from torch import nn
-from torch.nn import functional as F
-
 from augment import reverse_onset_groups
 from crf import (
     crf_25_marginals_np,
@@ -26,16 +25,24 @@ from crf import (
     partial_crf_125_loss,
 )
 from features import F_DIM, encode_sequence
+from models.heads import (
+    chord_tuple_loss,
+    collect_batch_chord_meta,
+    compute_pair_rel_features,
+)
+from torch import nn
+from torch.nn import functional as F
+
 from models import (
     MOTOR_STATE_DIM,
     BiGRUConvCRF,
     BiLSTMChordCRF,
     ConformerCRF,
     IterativeMotorRefiner,
+    SliceContextBiLSTMCRF,
     WaveNetSliceCRF,
     compute_motor_state_features,
 )
-from models.heads import chord_tuple_loss, collect_batch_chord_meta, compute_pair_rel_features
 
 DEFAULT_WINDOW = 96
 POS_TIME_COLS = (2, 9, 37, 73, 74, 87, 88, 222, 228)
@@ -57,7 +64,9 @@ def build_model(
     flip_hand_p: float = 0.5,
 ) -> nn.Module:
     resolved_head_norm = (
-        bool(use_head_norm) if use_head_norm is not None else (not (arch == "bilstm" and not use_top_attn))
+        bool(use_head_norm)
+        if use_head_norm is not None
+        else (not (arch in ("bilstm", "slice_bilstm") and not use_top_attn))
     )
     if arch == "bilstm":
         m = BiLSTMChordCRF(
@@ -70,6 +79,18 @@ def build_model(
             local_window=local_window,
             crf_order=crf_order,
             use_top_attn=use_top_attn,
+            use_head_norm=resolved_head_norm,
+        )
+    elif arch == "slice_bilstm":
+        m = SliceContextBiLSTMCRF(
+            in_dim,
+            d_model=d_model,
+            n_layers=n_layers,
+            n_heads=n_heads,
+            dropout=dropout,
+            drop_path=drop_path,
+            local_window=local_window,
+            crf_order=crf_order,
             use_head_norm=resolved_head_norm,
         )
     elif arch == "bigru":
@@ -191,7 +212,9 @@ def collate_windows(items: list[tuple[dict, float, float, float]]) -> dict[str, 
             motor_x[b, :L] = torch.from_numpy(enc["motor_x"])
         if teacher_logits is not None and enc.get("teacher_logits") is not None:
             tl = enc["teacher_logits"]
-            teacher_logits[b, :L] = torch.from_numpy(tl).float()
+            teacher_logits[b, :L] = (
+                tl.float() if isinstance(tl, torch.Tensor) else torch.from_numpy(tl).float()
+            )
             distill_mask[b, :L] = True
         if len(enc["voice_u"]) > 0:
             vu_b.append(torch.full((len(enc["voice_u"]),), b, dtype=torch.long))
@@ -208,6 +231,10 @@ def collate_windows(items: list[tuple[dict, float, float, float]]) -> dict[str, 
         "dur_sec": dur_sec,
         "slice_ids": slice_ids,
         "valid": valid,
+        "lengths": torch.tensor(lengths, dtype=torch.long),
+        "all_valid": bool(min(lengths) == max_t),
+        "has_tempo_jitter": bool((tempo_scales != 1.0).any().item()),
+        "has_labels": bool(((y > 0) & valid).any().item()),
         "weights": weights,
         "noises": noises,
         "tempo_scales": tempo_scales,
@@ -224,6 +251,44 @@ def collate_windows(items: list[tuple[dict, float, float, float]]) -> dict[str, 
     return out
 
 
+def _pin_batch(batch: dict) -> dict:
+    for k, v in batch.items():
+        if k != "lengths" and isinstance(v, torch.Tensor):
+            batch[k] = v.pin_memory()
+    return batch
+
+
+def _iter_prefetched_batches(
+    windows: list[tuple[dict, float, float, float]],
+    batch_size: int,
+    pin_memory: bool = False,
+    num_workers: int = 2,
+):
+    """Overlap CPU collation + pinning with GPU training without fork/pickle overhead."""
+    slices = [windows[i : i + batch_size] for i in range(0, len(windows), batch_size)]
+    if num_workers <= 0 or len(slices) <= 1:
+        for raw_b in slices:
+            b = collate_windows(raw_b)
+            yield _pin_batch(b) if pin_memory else b
+        return
+
+    def _build(raw_b):
+        b = collate_windows(raw_b)
+        return _pin_batch(b) if pin_memory else b
+
+    max_inflight = max(2, num_workers * 2)
+    with ThreadPoolExecutor(max_workers=num_workers) as pool:
+        pending: deque = deque()
+        it = iter(slices)
+        for _ in range(min(max_inflight, len(slices))):
+            pending.append(pool.submit(_build, next(it)))
+        while pending:
+            yield pending.popleft().result()
+            nxt = next(it, None)
+            if nxt is not None:
+                pending.append(pool.submit(_build, nxt))
+
+
 @torch.no_grad()
 def predict_full_sequence(
     model: nn.Module,
@@ -233,12 +298,14 @@ def predict_full_sequence(
     stride: int = 1024,
     tta: bool = True,
     base_logits: np.ndarray | None = None,
-) -> tuple[np.ndarray, np.ndarray]:
+    return_both_tta: bool = False,
+) -> tuple[np.ndarray, np.ndarray] | tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
     Sliding-window overlap-averaged inference for arbitrarily long sequences.
     When `tta=True`, runs exact D4-mirror TTA in a single B=2 batch (col 3 flipped)
     so predictions and pair states are 100% RH/LH mirror invariant.
-    Returns (h_avg [N, repr_dim], centered_crf_logits [N, 25 or 125]).
+    When `return_both_tta=True` (with `tta=True`), returns `(h_avg, lg_tta, lg_raw)`
+    from that single B=2 pass so dev eval avoids a redundant raw forward pass.
     """
     n = len(enc["x"])
     d_model = getattr(model, "repr_dim", model.d_model)
@@ -246,6 +313,7 @@ def predict_full_sequence(
     out_dim = 125 if getattr(model, "crf_order", 1) == 2 else 25
     h_sum = np.zeros((n, d_model), dtype=np.float64)
     l_sum = np.zeros((n, out_dim), dtype=np.float64)
+    l_raw_sum = np.zeros((n, out_dim), dtype=np.float64) if (return_both_tta and tta) else None
     cnt = np.zeros(n, dtype=np.float64)
 
     if n <= window:
@@ -256,6 +324,7 @@ def predict_full_sequence(
             starts.append(n - window)
 
     is_refiner = isinstance(model, IterativeMotorRefiner)
+    is_bilstm = isinstance(model, BiLSTMChordCRF)
     bs_eval = 2 if tta else 1
 
     for st in starts:
@@ -276,6 +345,8 @@ def predict_full_sequence(
             if is_refiner:
                 bmx = torch.from_numpy(enc["motor_x"][st:en]).unsqueeze(0).expand(bs_eval, -1, -1).to(device)
                 h, lg = model(bx, bmx, bpos, bmid, bt, bsl, bval, dur_sec=bdur)
+            elif is_bilstm:
+                h, lg = model(bx, bpos, bmid, bt, bsl, bval, dur_sec=bdur, all_valid=True)
             else:
                 h, lg = model(bx, bpos, bmid, bt, bsl, bval, dur_sec=bdur)
 
@@ -290,22 +361,30 @@ def predict_full_sequence(
         h_np = h[0].float().cpu().numpy() if not tta else 0.5 * (h[0].float() + h[1].float()).cpu().numpy()
         lg_f = lg.float()
         lg_f = lg_f - lg_f.mean(dim=-1, keepdim=True)
-        lg_np = lg_f[0].cpu().numpy() if not tta else 0.5 * (lg_f[0] + lg_f[1]).cpu().numpy()
+        lg_raw_np = lg_f[0].cpu().numpy()
+        lg_np = lg_raw_np if not tta else 0.5 * (lg_raw_np + lg_f[1].cpu().numpy())
 
         h_sum[st:en] += h_np * w[:, None]
         l_sum[st:en] += lg_np * w[:, None]
+        if l_raw_sum is not None:
+            l_raw_sum[st:en] += lg_raw_np * w[:, None]
         cnt[st:en] += w
 
+    def _finalize(acc: np.ndarray) -> np.ndarray:
+        out = (acc / cnt[:, None]).astype(np.float32)
+        if base_logits is not None:
+            if base_logits.shape[-1] == 125 and out.shape[-1] == 25:
+                out = base_logits + lift_25_to_125_np(out)
+            elif base_logits.shape[-1] == 25 and out.shape[-1] == 125:
+                out = lift_25_to_125_np(base_logits) + out
+            else:
+                out = base_logits + out
+        return out - out.mean(axis=-1, keepdims=True)
+
     h_avg = (h_sum / cnt[:, None]).astype(np.float32)
-    l_avg = (l_sum / cnt[:, None]).astype(np.float32)
-    if base_logits is not None:
-        if base_logits.shape[-1] == 125 and l_avg.shape[-1] == 25:
-            l_avg = base_logits + lift_25_to_125_np(l_avg)
-        elif base_logits.shape[-1] == 25 and l_avg.shape[-1] == 125:
-            l_avg = lift_25_to_125_np(base_logits) + l_avg
-        else:
-            l_avg = base_logits + l_avg
-    l_avg = l_avg - l_avg.mean(axis=-1, keepdims=True)
+    l_avg = _finalize(l_sum)
+    if l_raw_sum is not None:
+        return h_avg, l_avg, _finalize(l_raw_sum)
     return h_avg, l_avg
 
 
@@ -341,23 +420,27 @@ def evaluate_dev(
         known = y > 0
         if not known.any():
             continue
-        _, lg_raw = predict_full_sequence(model, enc, device, tta=False, base_logits=bl)
-        lg_tta = predict_full_sequence(model, enc, device, tta=True, base_logits=bl)[1] if tta_eval else lg_raw
+        if tta_eval:
+            _, lg_tta, lg_raw = predict_full_sequence(
+                model, enc, device, tta=True, base_logits=bl, return_both_tta=True
+            )
+        else:
+            _, lg_raw = predict_full_sequence(model, enc, device, tta=False, base_logits=bl)
+            lg_tta = lg_raw
         raw_preds.append((lg_raw, y))
         tta_preds.append((lg_tta, y))
         qr = _decode_marginals(lg_raw)
         vr = _decode_viterbi(lg_raw)
-        vt = _decode_viterbi(lg_tta)
+        vt = _decode_viterbi(lg_tta) if tta_eval else vr
         raw_nll -= float(qr[known, y[known] - 1].sum())
         raw_mh += int((qr.argmax(1)[known] + 1 == y[known]).sum())
         raw_vh += int((vr[known] == y[known]).sum())
         tta_vh += int((vt[known] == y[known]).sum())
         count += int(known.sum())
 
-    best_cal_nll = float("inf")
-    best_temp = 1.0
-    best_tta_mh = 0
-    for temp in (0.75, 0.85, 0.95, 1.0, 1.05, 1.15, 1.25, 1.35, 1.5, 1.7, 2.0):
+    temps = (0.75, 0.85, 0.95, 1.0, 1.05, 1.15, 1.25, 1.35, 1.5, 1.7, 2.0)
+
+    def _eval_temp(temp: float) -> tuple[float, float, int]:
         nll_t = 0.0
         mh_t = 0
         inv_t = 1.0 / temp
@@ -366,10 +449,11 @@ def evaluate_dev(
             known = y > 0
             nll_t -= float(q[known, y[known] - 1].sum())
             mh_t += int((q.argmax(1)[known] + 1 == y[known]).sum())
-        if nll_t < best_cal_nll:
-            best_cal_nll = nll_t
-            best_temp = temp
-            best_tta_mh = mh_t
+        return nll_t, temp, mh_t
+
+    with ThreadPoolExecutor(max_workers=min(6, len(temps))) as pool:
+        temp_results = list(pool.map(_eval_temp, temps))
+    best_cal_nll, best_temp, best_tta_mh = min(temp_results, key=lambda r: r[0])
 
     denom = max(1, count)
     return {
@@ -576,6 +660,7 @@ def _compute_batch_loss(
     logit_l2: float = 5e-5,
     trigram_l2: float = 1e-3,
     flip_hand_p: float = 0.5,
+    drop_other_p: float = 0.0,
     mask_repeat_distill: bool = False,
     base_models: list[tuple[nn.Module, float]] | None = None,
     rng: random.Random | None = None,
@@ -596,9 +681,18 @@ def _compute_batch_loss(
             bx_full = bx_full.clone()
             cloned_bx = True
             bx_full[:, :, 3] = bx_full[:, :, 3] * flip
+        if drop_other_p > 0.0 and bx_full.shape[-1] > 165:
+            drop_m = torch.rand(bx_full.shape[0], 1, 1, device=device) < float(drop_other_p)
+            if not cloned_bx:
+                bx_full = bx_full.clone()
+                cloned_bx = True
+            bx_full[:, :, 158:166] = bx_full[:, :, 158:166].masked_fill(drop_m, 0.0)
         if "tempo_scales" in batch:
-            ts = batch["tempo_scales"].to(device, non_blocking=True)
-            if (ts != 1.0).any():
+            has_ts = batch.get("has_tempo_jitter")
+            if has_ts is None:
+                has_ts = bool((batch["tempo_scales"] != 1.0).any().item())
+            if has_ts:
+                ts = batch["tempo_scales"].to(device, non_blocking=True)
                 if not cloned_bx:
                     bx_full = bx_full.clone()
                     cloned_bx = True
@@ -624,6 +718,8 @@ def _compute_batch_loss(
     bval = batch["valid"].to(device, non_blocking=True)
     bw = batch["weights"].to(device, non_blocking=True)
     bns = batch["noises"].to(device, non_blocking=True)
+    all_valid = bool(batch.get("all_valid", False))
+    lengths_cpu = batch.get("lengths")
 
     base_pair_fn = None
     if isinstance(model, IterativeMotorRefiner):
@@ -639,6 +735,19 @@ def _compute_batch_loss(
         elif base_logits.shape[-1] == 25 and res_f.shape[-1] == 125:
             base_logits = base_logits.view(bx.shape[0], bx.shape[1], 1, 5, 5).expand(-1, -1, 5, -1, -1).reshape(bx.shape[0], bx.shape[1], 125)
         crf_logits = base_logits + res_f
+    elif isinstance(model, BiLSTMChordCRF):
+        with torch.amp.autocast(device.type, dtype=torch.bfloat16, enabled=use_amp):
+            h, crf_logits = model(
+                bx,
+                bpos,
+                bmid,
+                bt,
+                bsl,
+                bval,
+                dur_sec=bdur,
+                lengths=lengths_cpu,
+                all_valid=all_valid,
+            )
     else:
         with torch.amp.autocast(device.type, dtype=torch.bfloat16, enabled=use_amp):
             h, crf_logits = model(bx, bpos, bmid, bt, bsl, bval, dur_sec=bdur)
@@ -646,21 +755,30 @@ def _compute_batch_loss(
     crf_f = crf_logits.float()
 
     # 1. Exact primary unified 25-dim or 125-dim trigram CRF loss
-    if ((by > 0) & bval).any():
+    has_labels = batch.get("has_labels")
+    if has_labels is None:
+        has_labels = bool(((by > 0) & bval).any().item())
+    if has_labels:
         if crf_f.shape[-1] == 125:
-            loss_crf = partial_crf_125_loss(crf_f, by, bval, noise=bns, sample_weights=bw)
+            loss_crf = partial_crf_125_loss(
+                crf_f, by, bval, noise=bns, sample_weights=bw, all_valid=all_valid
+            )
         else:
-            loss_crf = partial_crf_25_loss(crf_f, by, bval, noise=bns, sample_weights=bw)
+            loss_crf = partial_crf_25_loss(
+                crf_f, by, bval, noise=bns, sample_weights=bw, all_valid=all_valid
+            )
     else:
         loss_crf = crf_f.sum() * 0.0
 
-    # 2. Detached auxiliary pairwise & chord-tuple heads (zero interference with CRF backbone)
+    # 2. Detached auxiliary pairwise & chord-tuple heads (skip if heads.pair is frozen)
+    pair_trainable = any(p.requires_grad for p in model.heads.pair.parameters())
+    run_aux = aux_pair_weight > 0 and pair_trainable
     black = bx[:, :, 1]
     vu_b = batch["vu_b"].to(device, non_blocking=True)
     vu_i = batch["vu_i"].to(device, non_blocking=True)
     vv_i = batch["vv_i"].to(device, non_blocking=True)
     loss_pair = crf_f.sum() * 0.0
-    if aux_pair_weight > 0 and len(vu_b) > 0:
+    if run_aux and len(vu_b) > 0:
         rel = compute_pair_rel_features(
             bpos[vu_b, vu_i],
             bpos[vu_b, vv_i],
@@ -693,7 +811,7 @@ def _compute_batch_loss(
             loss_pair = (ce_p * pw).sum() / pw.sum().clamp_min(1.0)
 
     loss_chord = crf_f.sum() * 0.0
-    if aux_pair_weight > 0:
+    if run_aux:
         loss_chord = chord_tuple_loss(
             crf_f,
             h,
@@ -796,10 +914,19 @@ def train_model(args: argparse.Namespace) -> None:
     max_hands_per_source = _parse_source_caps(args.max_hands_per_source) if args.max_hands_per_source else {}
     all_active_srcs = set(source_weights) | set(final_weights)
 
-    if args.encoded_cache is not None:
-        cache = torch.load(args.encoded_cache, map_location="cpu", weights_only=False)
-        train_all = cache["train"]
-        dev_all = cache["dev"]
+    if args.encoded_cache:
+        train_all = []
+        dev_all = None
+        for cpath in args.encoded_cache:
+            cache = torch.load(cpath, map_location="cpu", weights_only=False)
+            train_all.extend(cache["train"])
+            if dev_all is None:
+                dev_all = cache["dev"]
+        assert dev_all is not None
+        if args.dev_json is not None:
+            dev_encoded = [encode_sequence(r) for r in json.loads(args.dev_json.read_bytes())]
+        else:
+            dev_encoded = [it["orig"] for it in dev_all]
         if all_active_srcs:
             train_items = [
                 it for it in train_all
@@ -810,7 +937,6 @@ def train_model(args: argparse.Namespace) -> None:
         else:
             train_items = train_all
             base_sw = {it["meta"].get("source", "unknown"): 1.0 for it in train_items}
-        dev_encoded = [it["orig"] for it in dev_all]
         is_cached = True
         lbl_cnt = sum(int((it["orig"]["y"] > 0).sum()) for it in train_items)
         srcs_str = sorted({it["meta"].get("source") for it in train_items})
@@ -838,19 +964,40 @@ def train_model(args: argparse.Namespace) -> None:
 
     teacher_dict = None
     if args.teacher_logits_pt:
-        teacher_dict = torch.load(args.teacher_logits_pt, map_location="cpu", weights_only=False)
-        print(f"Loaded {len(teacher_dict)} teacher logit tensors from {args.teacher_logits_pt}", flush=True)
+        teacher_dict = {}
+        for tp in args.teacher_logits_pt:
+            part = torch.load(tp, map_location="cpu", weights_only=False)
+            teacher_dict.update(part)
+            print(f"Loaded {len(part)} teacher logit tensors from {tp}", flush=True)
 
     if args.init_checkpoint:
         init_ckpt = torch.load(args.init_checkpoint, map_location=device, weights_only=False)
         cfg0 = init_ckpt["config"]
-        args.arch = cfg0["arch"]
+        requested_arch = args.arch
+        source_arch = cfg0["arch"]
+        source_flip = float(cfg0.get("flip_hand_p", 0.5))
+        if args.flip_hand_p is None:
+            args.flip_hand_p = source_flip
+        if getattr(args, "freeze_backbone", False) and source_flip <= 0.25 and args.flip_hand_p > 0.25:
+            raise ValueError(
+                f"Cannot use --flip-hand-p {args.flip_hand_p} with --freeze-backbone on a "
+                f"non-mirrored checkpoint (source flip_hand_p={source_flip})."
+            )
+        # ``slice_bilstm`` deliberately shares the plain BiLSTM backbone.  An
+        # explicit request upgrades that backbone and leaves the new context
+        # branch initialised at exact identity.
+        upgrading_slice_context = requested_arch == "slice_bilstm" and source_arch == "bilstm"
+        args.arch = requested_arch if upgrading_slice_context else source_arch
         args.d_model = cfg0["d_model"]
         args.n_layers = cfg0["n_layers"]
         args.n_heads = cfg0["n_heads"]
         args.in_dim = cfg0.get("in_dim", F_DIM)
         args.crf_order = cfg0.get("crf_order", 1)
-        args.use_top_attn = bool(cfg0.get("use_top_attn", init_ckpt.get("version") == "v2.3"))
+        args.use_top_attn = (
+            False
+            if upgrading_slice_context
+            else bool(cfg0.get("use_top_attn", init_ckpt.get("version") == "v2.3"))
+        )
         init_head_norm = bool(cfg0.get("use_head_norm", True))
         args.drop_path = cfg0.get("drop_path", args.drop_path)
         args.local_window = cfg0.get("local_window", args.local_window)
@@ -868,9 +1015,11 @@ def train_model(args: argparse.Namespace) -> None:
             use_head_norm=init_head_norm,
             flip_hand_p=args.flip_hand_p,
         ).to(device)
-        model.load_state_dict(init_ckpt["state_dict"])
+        model.load_state_dict(init_ckpt["state_dict"], strict=not upgrading_slice_context)
         model.train()
     else:
+        if args.flip_hand_p is None:
+            args.flip_hand_p = 0.50
         model = build_model(
             args.arch,
             args.d_model,
@@ -889,16 +1038,43 @@ def train_model(args: argparse.Namespace) -> None:
     print(
         f"[V2.4.1 {args.arch} in={args.in_dim} o={args.crf_order} d={args.d_model} L={args.n_layers} "
         f"attn={args.use_top_attn} hnorm={model.use_head_norm} flip={args.flip_hand_p:.2f} "
-        f"seed={args.seed} gpu={args.gpu}] hands={len(train_items)}, labels={lbl_cnt}, "
-        f"dev={len(dev_encoded)}, sources={srcs_str}, cache={is_cached}",
+        f"drop_other={args.drop_other_p:.2f} seed={args.seed} gpu={args.gpu}] hands={len(train_items)}, "
+        f"labels={lbl_cnt}, dev={len(dev_encoded)}, sources={srcs_str}, cache={is_cached}",
         flush=True,
     )
+
+    if getattr(args, "freeze_backbone", False):
+        if not isinstance(model, SliceContextBiLSTMCRF):
+            raise ValueError("--freeze-backbone is currently supported only for --arch slice_bilstm")
+        unfreeze_heads = bool(getattr(args, "unfreeze_heads", False))
+        for name, param in model.named_parameters():
+            keep = name.startswith("slice_context.") or (unfreeze_heads and name.startswith("heads.crf"))
+            param.requires_grad_(keep)
+        trainable = [name for name, param in model.named_parameters() if param.requires_grad]
+        print(f"Freezing backbone; trainable parameters: {trainable}", flush=True)
 
     ema = deepcopy(model).eval()
     for p in ema.parameters():
         p.requires_grad_(False)
 
-    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    backbone_lr_mult = float(getattr(args, "backbone_lr_mult", 1.0))
+    param_groups = []
+    buckets: dict[tuple[float, float], list[nn.Parameter]] = {}
+    for name, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        is_adapter_or_head = name.startswith("slice_context.") or name.startswith("heads.")
+        lr_scale = 1.0 if is_adapter_or_head else backbone_lr_mult
+        wd = args.weight_decay if param.ndim >= 2 else 0.0
+        buckets.setdefault((lr_scale, wd), []).append(param)
+    for (lr_scale, wd), params in sorted(buckets.items()):
+        param_groups.append({"params": params, "lr": args.lr * lr_scale, "lr_scale": lr_scale, "weight_decay": wd})
+    opt = torch.optim.AdamW(param_groups)
+    trainable_pairs = [
+        (pe, pm)
+        for pe, pm in zip(ema.parameters(), model.parameters())
+        if pm.requires_grad
+    ]
 
     base_models: list[tuple[nn.Module, float]] = []
     base_dev_potentials = None
@@ -964,7 +1140,17 @@ def train_model(args: argparse.Namespace) -> None:
 
         total_loss = 0.0
         steps = 0
-        for i in range(0, len(windows), args.batch_size):
+        dl_workers = (
+            int(args.num_workers)
+            if (device.type == "cuda" and len(windows) >= args.batch_size * 2)
+            else 0
+        )
+        for batch in _iter_prefetched_batches(
+            windows,
+            args.batch_size,
+            pin_memory=(device.type == "cuda"),
+            num_workers=dl_workers,
+        ):
             if global_step < warmup_steps and warmup_steps > 0:
                 lr_mult = (global_step + 1) / float(warmup_steps)
             else:
@@ -972,9 +1158,8 @@ def train_model(args: argparse.Namespace) -> None:
                 prog = min(1.0, max(0.0, (global_step - warmup_steps) / float(denom)))
                 lr_mult = 0.04 + 0.96 * 0.5 * (1.0 + math.cos(math.pi * prog))
             for pg in opt.param_groups:
-                pg["lr"] = args.lr * lr_mult
+                pg["lr"] = args.lr * float(pg.get("lr_scale", 1.0)) * lr_mult
 
-            batch = collate_windows(windows[i : i + args.batch_size])
             loss = _compute_batch_loss(
                 model,
                 batch,
@@ -985,17 +1170,20 @@ def train_model(args: argparse.Namespace) -> None:
                 logit_l2=args.logit_l2,
                 trigram_l2=args.trigram_l2,
                 flip_hand_p=args.flip_hand_p,
+                drop_other_p=args.drop_other_p,
                 mask_repeat_distill=args.mask_repeat_distill,
                 base_models=base_models if args.arch == "refiner" else None,
                 rng=rng,
             )
             opt.zero_grad(set_to_none=True)
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.5)
+            torch.nn.utils.clip_grad_norm_(
+                [p for p in model.parameters() if p.requires_grad], 1.5
+            )
             opt.step()
             global_step += 1
             with torch.no_grad():
-                for pe, pm in zip(ema.parameters(), model.parameters()):
+                for pe, pm in trainable_pairs:
                     pe.lerp_(pm, args.ema_alpha)
             total_loss += float(loss.item())
             steps += 1
@@ -1033,6 +1221,7 @@ def train_model(args: argparse.Namespace) -> None:
                 "use_top_attn": args.use_top_attn,
                 "use_head_norm": bool(getattr(model, "use_head_norm", True)),
                 "flip_hand_p": float(args.flip_hand_p),
+                "freeze_backbone": bool(getattr(args, "freeze_backbone", False)),
             },
             "state_dict": best_state,
             "temperature": best_temp,
@@ -1050,9 +1239,13 @@ def parse_args() -> argparse.Namespace:
     cli.add_argument("--train-json", type=Path, default=None)
     cli.add_argument("--extra-train-json", type=Path, nargs="*", default=[])
     cli.add_argument("--dev-json", type=Path, default=None)
-    cli.add_argument("--encoded-cache", type=Path, default=None)
+    cli.add_argument("--encoded-cache", type=Path, nargs="*", default=[])
     cli.add_argument("--output", type=Path, required=True)
-    cli.add_argument("--arch", choices=("bilstm", "bigru", "conformer", "wavenet", "refiner"), default="bilstm")
+    cli.add_argument(
+        "--arch",
+        choices=("bilstm", "slice_bilstm", "bigru", "conformer", "wavenet", "refiner"),
+        default="bilstm",
+    )
     cli.add_argument("--in-dim", type=int, default=F_DIM)
     cli.add_argument("--crf-order", type=int, choices=(1, 2), default=1)
     cli.add_argument("--use-top-attn", action="store_true")
@@ -1074,14 +1267,19 @@ def parse_args() -> argparse.Namespace:
     cli.add_argument("--trigram-l2", type=float, default=1e-3)
     cli.add_argument("--aux-pair-weight", type=float, default=0.12)
     cli.add_argument("--tempo-jitter", type=float, default=0.30)
-    cli.add_argument("--flip-hand-p", type=float, default=0.50)
+    cli.add_argument("--flip-hand-p", type=float, default=None)
+    cli.add_argument("--drop-other-p", type=float, default=0.0)
+    cli.add_argument("--num-workers", type=int, default=4)
     cli.add_argument("--ema-alpha", type=float, default=0.03)
     cli.add_argument("--no-reverse", action="store_true")
     cli.add_argument("--seed", type=int, default=42)
     cli.add_argument("--gpu", type=int, default=0)
     cli.add_argument("--init-checkpoint", type=Path, default=None)
+    cli.add_argument("--freeze-backbone", action="store_true")
+    cli.add_argument("--unfreeze-heads", action="store_true")
+    cli.add_argument("--backbone-lr-mult", type=float, default=1.0)
     cli.add_argument("--base-checkpoints", type=Path, nargs="*", default=[])
-    cli.add_argument("--teacher-logits-pt", type=Path, default=None)
+    cli.add_argument("--teacher-logits-pt", type=Path, nargs="*", default=[])
     cli.add_argument("--distill-weight", type=float, default=0.0)
     cli.add_argument("--mask-repeat-distill", action="store_true")
     cli.add_argument("--mask-noisy-repeats", action="store_true")

@@ -169,12 +169,35 @@ node scripts/fingering/evaluate.mjs "$work" --set text --compare --baseline "$wo
 
 | 资料 | 提供的标注 | 本次取舍 |
 | --- | --- | --- |
-| [ThumbSet](https://zenodo.org/records/6433702) | 2,523 份部分标指乐谱，[论文表 1](https://eita-nakamura.github.io/articles/Ramoneda_PianoFingeringFromPartiallyAnnotatedScores_2022.pdf#page=3)统计为 178,737 个窗口 | 需申请，限非营利学术研究。窗口有重叠，无法按窗口长度推算独立标注数。与 PDMX 同样来自 MuseScore，需跨库去重。 |
+| [ThumbSet](https://zenodo.org/records/6433702) | 2,523 份部分标指乐谱，[论文表 1](https://eita-nakamura.github.io/articles/Ramoneda_PianoFingeringFromPartiallyAnnotatedScores_2022.pdf#page=3)统计为 178,737 个窗口 | 已接入本地受限归档的导入器。默认按作品和手别均匀抽取每作 16 个窗口，再经过评估集重叠、重复动机和质量筛选。仅限非营利学术研究，窗口有重叠且标注噪声较高，不进入发布权重。 |
 | [PIG](https://beam.kisarazu.ac.jp/research/PianoFingeringDataset/index.html) | 150 首、309 套完整指法 | 限非营利学术用途。多套指法适合比较不同演奏者的选择。 |
 | [PianoVid-R](https://huggingface.co/datasets/Timbermorph/PianoVid-R) | 80 位演奏者，39.6 小时、814,554 次 MIDI 起音，约 98% 带从视频提取的指法 | CC BY-NC 4.0，需申请。适合研究实际触键，视频识别有误差。 |
 | [PianoVAM v1.2](https://huggingface.co/datasets/PianoVAM/PianoVAM_v1) | 106 份录像带预测指法，其中 11 份有人工标注 | CC BY-NC 4.0。人工与自动标注需分别评估。 |
-| [SKY-Piano](https://joonhyungbae.github.io/skypiano/) | 35 首，19 位演奏者。指法由动作捕捉和 MIDI 推断。[论文第 5 节](https://arxiv.org/html/2607.27296v1#S5)报告专业组有 113,023 个 MIDI 音，另对其中 2,269 个音做人工复核 | [申请访问](https://huggingface.co/datasets/SKY-Piano/SKY-Piano)，CC BY-NC-ND 4.0，有额外研究许可。适合研究手型与实际落键。 |
+| [SKY-Piano](https://joonhyungbae.github.io/skypiano/) | 35 首，19 位演奏者。指法由动作捕捉和 MIDI 推断。[论文第 5 节](https://arxiv.org/html/2607.27296v1#S5)报告专业组有 113,023 个 MIDI 音，另对其中 2,269 个音做人工复核 | 已支持从获批后的 Hugging Face 目录读取 `fingering.csv.gz` 和三份 `fingering_human.csv.gz`。CC BY-NC-ND 4.0，有额外研究许可。适合研究手型与实际落键，发布前仍需单独处理非商业限制。 |
 | [APFD](https://arxiv.org/pdf/2303.03745#page=4) | 90 首，155,107 个音，指法概率由视频自动提取 | 未核实逐音文件的公开下载位置和使用条款。作者的 [piano-hands](https://github.com/AmitMY/piano-hands) 提供图像中左右手的定位，不能直接当作逐音指号。 |
 | [PiAnnotate 与 FürElise](https://arxiv.org/html/2605.23982v1#S4) | 153 场演奏的初始和人工复核指法 | 作者在数据说明中只开放工具和分析代码，未发布人工修订的指法。 |
+
+### 导入本地 ThumbSet 归档
+
+Zenodo 的 ThumbSet 文件受访问控制。取得研究许可后，把 `ThumbSet_v1.0.zip` 或解压目录传给构建脚本。归档只保留 PIG 编码窗口，导入器从 `windows_metadata.json` 读取起音、时值、MIDI 音高和部分指号，不会尝试恢复原谱。
+
+```sh
+python3 scripts/fingering/v2/build_corpus_v2.py "$work" \
+  --thumbset-dir /path/to/ThumbSet_v1.0.zip \
+  --thumbset-max-windows-per-score 32 \
+  --thumbset-min-labels 2
+```
+
+只想生成附加语料而不重建其他来源时，可以运行 `scripts/fingering/v2/import_gated.py`，并把 `dev_v2.json` 和 `test_v2.json` 传给 `--eval-json`。该命令会输出经过重叠遮盖和清洁筛选的独立 JSON。
+
+```sh
+python3 scripts/fingering/v2/import_gated.py \
+  --output "$work/v2/train_gated.json" \
+  --eval-json "$work/v2/dev_v2.json" "$work/v2/test_v2.json" \
+  --thumbset-dir /path/to/ThumbSet_v1.0.zip \
+  --skypiano-dir "$work/skypiano"
+```
+
+`--thumbset-max-windows-per-score 32` 表示左右手合计最多 32 个窗口，设为 `0` 才保留全部窗口。每个窗口使用独立 `piece_id`，`source_piece_id` 保留作品级来源，避免把重叠窗口误当成一条完整乐曲。当前导入器把来源标为 `thumbset_v1`、`tier=2`，并在清洁筛选前执行与留出集的动机遮盖。SKY-Piano 仍需先在 Hugging Face 通过访问审核，未获得本地文件时构建会跳过它。
 
 如果取得相应许可，优先用 ThumbSet 扩展谱面指法，用 PIG 检验多种合理解。视频数据适合作为另一项任务单独评估。演奏者可能漏音、加音、重复或临时换手，需要先做演奏与谱面的对齐，并按作品和演奏者隔离评测集。

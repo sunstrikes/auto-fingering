@@ -17,9 +17,11 @@ import type {
 import type { MxlContainer } from "../musicxml/mxl";
 import { parseMusicXml } from "../musicxml/parser";
 import {
-  applyAllScoreRepairsToXml,
+  applyAllScoreRepairsStepped,
   applyScoreRepairToXml,
+  type BatchScoreRepairProgress,
   type BatchScoreRepairSelection,
+  type ScoreRepairBatchMode,
 } from "../musicxml/repairWriter";
 import type { ExportFormat } from "../musicxml/scoreSession";
 import { remapAnchorState, type AnchorState } from "../persistence/anchorDrafts";
@@ -46,8 +48,11 @@ export function useStudioScoreController({
   const [priorProgress, setPriorProgress] = useState<PriorLoadProgress | null>(null);
   const [priorFallbackReason, setPriorFallbackReason] = useState<string | null>(null);
   const modelRequest = useRef(0);
+  const repairRunIdRef = useRef(0);
+  const repairAbortRef = useRef<AbortController | null>(null);
   const [repairPanelOpen, setRepairPanelOpen] = useState<boolean>(false);
   const [isApplyingRepair, setIsApplyingRepair] = useState<boolean>(false);
+  const [repairProgress, setRepairProgress] = useState<BatchScoreRepairProgress | null>(null);
   const [dismissedRepairIds, setDismissedRepairIds] = useState<Set<string>>(() => new Set());
 
   const rawXmlText = useStudioStore((s) => s.rawXmlText);
@@ -73,6 +78,23 @@ export function useStudioScoreController({
   useEffect(() => {
     setDismissedRepairIds(new Set());
   }, [rawXmlText]);
+
+  useEffect(() => {
+    // Cancel any in-flight stepped batch repair if score or solver inputs change.
+    repairRunIdRef.current += 1;
+    repairAbortRef.current?.abort();
+    repairAbortRef.current = null;
+    setRepairProgress(null);
+    setIsApplyingRepair(false);
+  }, [rawXmlText, scoreDoc, handSpanProfile, isSingleStaff, singleStaffHand]);
+
+  useEffect(() => {
+    return () => {
+      repairRunIdRef.current += 1;
+      repairAbortRef.current?.abort();
+      repairAbortRef.current = null;
+    };
+  }, []);
 
   const solveScore = async (
     score: ScoreDocument,
@@ -437,9 +459,13 @@ export function useStudioScoreController({
     nextRawXml: string,
     nextDoc: ScoreDocument,
     repairSummary: string,
+    expectedRunId?: number,
+    expectedStartRawXml?: string,
   ) => {
     const store = useStudioStore.getState();
     if (!solverClientRef.current || !store.scoreDoc) return;
+    if (expectedRunId !== undefined && expectedRunId !== repairRunIdRef.current) return;
+    if (expectedStartRawXml !== undefined && store.rawXmlText !== expectedStartRawXml) return;
 
     const remapped = remapAnchorState(store.scoreDoc, nextDoc, store);
     const nextResult = await solveScore(
@@ -448,13 +474,25 @@ export function useStudioScoreController({
       store.ignoreExistingFingerings,
       remapped,
     );
-    store.applyScoreRepair({
+    const latest = useStudioStore.getState();
+    if (expectedRunId !== undefined && expectedRunId !== repairRunIdRef.current) return;
+    if (expectedStartRawXml !== undefined && latest.rawXmlText !== expectedStartRawXml) return;
+
+    latest.applyScoreRepair({
       rawXmlText: nextRawXml,
       scoreDoc: nextDoc,
       solveResult: nextResult,
       ...remapped,
       repairSummary,
     });
+  };
+
+  const handleCancelRepair = () => {
+    repairRunIdRef.current += 1;
+    repairAbortRef.current?.abort();
+    repairAbortRef.current = null;
+    setRepairProgress(null);
+    setIsApplyingRepair(false);
   };
 
   const handleApplyRepairOption = async (
@@ -464,52 +502,117 @@ export function useStudioScoreController({
     const store = useStudioStore.getState();
     if (!store.rawXmlText || !store.scoreDoc || !solverClientRef.current) return;
 
+    repairAbortRef.current?.abort();
+    repairAbortRef.current = null;
+    const runId = ++repairRunIdRef.current;
+    const startRawXml = store.rawXmlText;
+
     playbackEngineRef.current?.stop();
+    setRepairProgress(null);
     setIsApplyingRepair(true);
     try {
-      const nextRawXml = applyScoreRepairToXml(store.rawXmlText, store.scoreDoc, option);
+      const nextRawXml = applyScoreRepairToXml(startRawXml, store.scoreDoc, option);
+      if (nextRawXml === startRawXml) return;
       const nextDoc = parseMusicXml(
         nextRawXml,
         store.isSingleStaff ? { singleStaffHandOverride: store.singleStaffHand } : undefined,
       );
-      await commitRepairedScore(nextRawXml, nextDoc, suggestion.summary);
+      await commitRepairedScore(nextRawXml, nextDoc, suggestion.summary, runId, startRawXml);
     } catch (err) {
-      if (!(err instanceof SolverCancelledError)) {
+      if (!(err instanceof SolverCancelledError) && runId === repairRunIdRef.current) {
         store.setErrorMsg(err instanceof Error ? err.message : String(err));
       }
     } finally {
-      setIsApplyingRepair(false);
+      if (runId === repairRunIdRef.current) {
+        setIsApplyingRepair(false);
+      }
     }
   };
 
-  const handleApplyAllRepairs = async (items: BatchScoreRepairSelection[]) => {
+  const runBatchRepairs = async (
+    items: BatchScoreRepairSelection[],
+    mode: ScoreRepairBatchMode,
+  ) => {
     const store = useStudioStore.getState();
     if (!store.rawXmlText || !store.scoreDoc || !solverClientRef.current || items.length === 0) {
       return;
     }
 
+    repairAbortRef.current?.abort();
+    const abortController = new AbortController();
+    repairAbortRef.current = abortController;
+    const runId = ++repairRunIdRef.current;
+
+    const startRawXml = store.rawXmlText;
+    const startScoreDoc = store.scoreDoc;
+    const startProfile = store.handSpanProfile;
+    const startIsSingleStaff = store.isSingleStaff;
+    const startSingleStaffHand = store.singleStaffHand;
+
     playbackEngineRef.current?.stop();
     setIsApplyingRepair(true);
+    setRepairProgress({ mode, appliedCount: 0, remainingCount: items.length });
     try {
-      const { rawXmlText: nextRawXml, scoreDoc: nextDoc, appliedCount } =
-        applyAllScoreRepairsToXml(
-          store.rawXmlText,
-          store.scoreDoc,
-          items,
-          store.handSpanProfile,
-          dismissedRepairIds,
-          store.solveResult?.repairSuggestions,
-        );
-      if (appliedCount > 0) {
-        await commitRepairedScore(nextRawXml, nextDoc, `一键修复 ${appliedCount} 处`);
+      const result = await applyAllScoreRepairsStepped({
+        rawXmlText: startRawXml,
+        scoreDoc: startScoreDoc,
+        selections: items,
+        profile: startProfile,
+        mode,
+        dismissedRepairIds,
+        allInitialSuggestions: store.solveResult?.repairSuggestions,
+        signal: abortController.signal,
+        onProgress: (prog) => {
+          if (runId === repairRunIdRef.current && !abortController.signal.aborted) {
+            setRepairProgress(prog);
+          }
+        },
+      });
+
+      const latest = useStudioStore.getState();
+      if (
+        result.cancelled ||
+        abortController.signal.aborted ||
+        runId !== repairRunIdRef.current ||
+        latest.rawXmlText !== startRawXml ||
+        latest.scoreDoc !== startScoreDoc ||
+        latest.handSpanProfile !== startProfile ||
+        latest.isSingleStaff !== startIsSingleStaff ||
+        latest.singleStaffHand !== startSingleStaffHand
+      ) {
+        return;
+      }
+
+      if (result.appliedCount > 0) {
+        const label =
+          mode === "force-cascade"
+            ? `强制连锁修复 ${result.appliedCount} 处`
+            : `一键修复 ${result.appliedCount} 处`;
+        await commitRepairedScore(result.rawXmlText, result.scoreDoc, label, runId, startRawXml);
       }
     } catch (err) {
-      if (!(err instanceof SolverCancelledError)) {
-        store.setErrorMsg(err instanceof Error ? err.message : String(err));
+      if (
+        !(err instanceof SolverCancelledError) &&
+        !abortController.signal.aborted &&
+        runId === repairRunIdRef.current
+      ) {
+        useStudioStore.getState().setErrorMsg(err instanceof Error ? err.message : String(err));
       }
     } finally {
-      setIsApplyingRepair(false);
+      if (runId === repairRunIdRef.current) {
+        repairAbortRef.current = null;
+        setRepairProgress(null);
+        setIsApplyingRepair(false);
+      }
     }
+  };
+
+  const handleApplyAllRepairs = async (items: BatchScoreRepairSelection[]) => {
+    await runBatchRepairs(items, "safe");
+  };
+
+  const handleForceCascadeRepairs = async (items: BatchScoreRepairSelection[]) => {
+    await runBatchRepairs(items, "force-cascade");
   };
 
   const handleSelectWarning = (cue: TransitionCue) => {
@@ -526,6 +629,7 @@ export function useStudioScoreController({
     repairPanelOpen,
     setRepairPanelOpen,
     isApplyingRepair,
+    repairProgress,
     visibleRepairSuggestions,
     hasHighRiskRepair,
     onsetSlices,
@@ -548,6 +652,8 @@ export function useStudioScoreController({
     handleDismissRepair,
     handleApplyRepairOption,
     handleApplyAllRepairs,
+    handleForceCascadeRepairs,
+    handleCancelRepair,
     handleSelectWarning,
   };
 }

@@ -415,3 +415,35 @@ def crf_viterbi_np(
         cur = int(bp[t, cur])
         path[t - 1] = cur + 1
     return path
+
+
+def extract_held_edges_np(
+    t_sec: np.ndarray,
+    dur_sec: np.ndarray,
+    slice_ids: np.ndarray,
+    max_held_per_note: int = 4,
+    min_overlap_sec: float = 0.015,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Pure-NumPy extraction of directed active held-overlap edges `(held_u -> new_v)`."""
+    n = len(t_sec)
+    if n <= 1:
+        return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
+    end_sec = np.asarray(t_sec, dtype=np.float32) + np.asarray(dur_sec, dtype=np.float32)
+    _, starts = np.unique(slice_ids, return_index=True)
+    ends = np.append(starts[1:], n)
+
+    hu: list[int] = []
+    hv: list[int] = []
+    active: list[tuple[float, int]] = []
+    for st, en in zip(starts, ends):
+        tk = float(t_sec[st])
+        active = [(et, idx) for et, idx in active if et > tk + min_overlap_sec]
+        if active:
+            cur = active[-max_held_per_note:]
+            for v in range(int(st), int(en)):
+                for _, u in cur:
+                    hu.append(u)
+                    hv.append(v)
+        for idx in range(int(st), int(en)):
+            active.append((float(end_sec[idx]), idx))
+    return np.asarray(hu, dtype=np.int64), np.asarray(hv, dtype=np.int64)

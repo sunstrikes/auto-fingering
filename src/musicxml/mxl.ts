@@ -1,5 +1,6 @@
 import type JSZip from "jszip";
 import type { XmlDomDeps } from "./parser";
+import { disposeXmlDocument, findDirectChild, findXmlParserError } from "./xmlHelpers";
 
 let jszipPromise: Promise<typeof JSZip> | null = null;
 function loadJSZip(): Promise<typeof JSZip> {
@@ -48,12 +49,18 @@ export async function readMxlContainer(
   const containerXml = await containerEntry.async("string");
   const parser = new ParserCtor();
   const containerDoc = parser.parseFromString(containerXml, "application/xml");
-  if (containerDoc.querySelector("parsererror")) {
-    throw new Error("Invalid .mxl archive: malformed META-INF/container.xml.");
+  let rawPath: string | undefined;
+  try {
+    if (findXmlParserError(containerDoc)) {
+      throw new Error("Invalid .mxl archive: malformed META-INF/container.xml.");
+    }
+    const containerRoot = containerDoc.documentElement;
+    const rootfilesEl = containerRoot ? findDirectChild(containerRoot, "rootfiles") : null;
+    const rootfile = rootfilesEl ? findDirectChild(rootfilesEl, "rootfile") : null;
+    rawPath = rootfile?.getAttribute("full-path")?.trim();
+  } finally {
+    disposeXmlDocument(containerDoc);
   }
-
-  const rootfile = containerDoc.querySelector("container > rootfiles > rootfile");
-  const rawPath = rootfile?.getAttribute("full-path")?.trim();
   if (!rawPath) {
     throw new Error(
       "Invalid .mxl archive: META-INF/container.xml has no <rootfile full-path>."

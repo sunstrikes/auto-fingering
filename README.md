@@ -22,7 +22,7 @@
 ```mermaid
 flowchart LR
   A[".musicxml / .mxl"] --> B["乐谱解析<br/>保留原谱排版与已有指号"]
-  B --> C["神经先验<br/>本地 ONNX V2.9 集成或浏览器内置模型"]
+  B --> C["神经先验<br/>本地 ONNX V4.0 3D 物理集成或浏览器内置模型"]
   C --> D["约束求解器<br/>S/M/L 手型、持音与移腕代价"]
   D --> E["五线谱渲染 + 88 键练琴<br/>自由练琴 / 科学练琴"]
   D -. "只读触键协议" .-> F["可选: MuJoCo 物理后端<br/>Three.js 3D 半透明手模"]
@@ -44,7 +44,7 @@ flowchart LR
 
 | 指法风格 | 运行位置 | 说明 |
 | --- | --- | --- |
-| 高精度服务（默认） | 本地 Python 按需子进程（`/api/fingering`） | V2.9 四模型集成（3 个 BiLSTM + 1 个 Conformer，带二阶 CRF），优先使用轻量 ONNX Runtime，推理完即退出并写入磁盘缓存 |
+| 高精度服务（默认） | 本地 Python 按需子进程（`/api/fingering`） | V4.0 (`V4-PureReal4`) 四模型 3D 物理集成（2 个层次化 Slice-Note + 1 个 HybridConformerGraph + 1 个 PhysicsSliceBiLSTM，内置 28-DoF MuJoCo 1/2 阶物理与二阶 CRF，零旧教师蒸馏），优先使用轻量 ONNX Runtime，推理完即退出并写入磁盘缓存 |
 | 乐句模型 | 浏览器 Web Worker（约 164 KiB） | 量化双向 LSTM + CRF，无需后端即可离线运行 |
 | 轻量网络 | 浏览器 Web Worker（约 120 KiB） | 时序卷积网络（TCN），体积更小 |
 | Lumikey | 浏览器 Web Worker（约 790 KiB） | 带指法历史的预训练 Transformer |
@@ -214,6 +214,8 @@ docs/              # 架构决策、模型评测、手部模拟与部署文档
 | [SPEC.md](SPEC.md) | 产品规格、数据契约、算法与验收门禁 |
 | [GLOSSARY.md](GLOSSARY.md) | 领域术语表（中英对照） |
 | [指法模型、训练与评测](docs/practice-and-fingering.md) | 逐步练习设计、内置模型结构、留出集评测与复现步骤 |
+| [模型结构实验记录](docs/fingering/model-structure-experiments.md) | 同起音上下文分支、新增受限语料与短跑结果 |
+| [Decoder 架构评估](docs/fingering/decoder-architecture.md) | LLM 风格 decoder、因果解码基线与候选路径重排方案 |
 | [手部模拟与回归数据](docs/fingering/README.md) | MuJoCo 物理规划、Three.js 俯视叠层与基准回归结果 |
 | [训练数据来源](docs/fingering/training-data.md) | 公开语料许可、来源对照、去重与重建方法 |
 | [ADR-0001](docs/adr/0001-dual-hand-88key-timeline-studio.md) / [ADR-0002](docs/adr/0002-interactive-practice-midi-waiting-loop.md) / [ADR-0006](docs/adr/0006-mujoco-backend-and-blender-hand-assets.md) | 88 键时间轴、交互练琴与 MuJoCo / Blender 单源手型架构决策 |
@@ -233,4 +235,4 @@ docs/              # 架构决策、模型评测、手部模拟与部署文档
 
 本项目基于 [Apache License 2.0](LICENSE) 发布，版权归 sunstrikes 所有，完整第三方署名与数据声明见 [NOTICE](NOTICE)。
 
-浏览器内置乐句模型使用 Mutopia、RANOTE 与 PDMX 去重后的 34,911 个公开谱面指号训练（见 [训练数据来源](docs/fingering/training-data.md)）；可选的本地 V2.9 集成权重通过 `scripts/fingering/download_weights.py` 按需下载，不随仓库和静态构建分发；可选的 [Lumikey](https://github.com/lumikey/piano-fingering-model) 与 V2.9 权重涉及的 PIG 数据学术来源说明及 `VITE_BUNDLE_PRIOR=0` 构建开关详见 [NOTICE](NOTICE)。
+浏览器内置乐句模型使用 Mutopia、RANOTE 与 PDMX 去重后的 34,911 个公开谱面指号训练（见 [训练数据来源](docs/fingering/training-data.md)）；可选的本地 V4.0 (`V4-PureReal4`) 集成权重通过 `scripts/fingering/download_weights.py` 按需下载，不随仓库和静态构建分发；可选的 [Lumikey](https://github.com/lumikey/piano-fingering-model) 与 V2.9 权重涉及的 PIG 数据学术来源说明及 `VITE_BUNDLE_PRIOR=0` 构建开关详见 [NOTICE](NOTICE)。

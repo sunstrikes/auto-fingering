@@ -6,12 +6,19 @@ import type {
   ScoreRepairSuggestion,
 } from "../domain/types";
 import { analyzeScoreRepairSuggestions } from "../solver/scoreRepair";
-import { parseMusicXml, type XmlDomDeps } from "./parser";
-import { serializeScoreDocument } from "./writer";
+import {
+  disposeXmlDocument,
+  parseMusicXml,
+  parseMusicXmlFromDoc,
+  releaseScoreXmlDom,
+  type XmlDomDeps,
+} from "./parser";
+import { serializeScoreDocument, serializeXmlDom } from "./writer";
 import {
   createNsElement,
   findDirectChild,
   findDirectChildren,
+  findXmlParserError,
   textOfDirectChild,
 } from "./xmlHelpers";
 
@@ -127,8 +134,7 @@ function insertChildInOrder(
   orderMap: Map<string, number>
 ): void {
   const targetRank = orderMap.get(child.localName) ?? 999;
-  for (let i = 0; i < parent.children.length; i++) {
-    const existing = parent.children[i];
+  for (let existing = parent.firstElementChild; existing; existing = existing.nextElementSibling) {
     const rank = orderMap.get(existing.localName) ?? 999;
     if (rank > targetRank) {
       parent.insertBefore(child, existing);
@@ -211,11 +217,13 @@ function setNoteDurationAndType(
   }
 }
 
-function stripTieMarks(noteEl: Element, mode: "all" | "start" | "stop"): void {
+function stripTieMarks(noteEl: Element, mode: "all" | "start" | "stop"): boolean {
+  let changed = false;
   for (const tieEl of findDirectChildren(noteEl, "tie")) {
     const type = tieEl.getAttribute("type");
     if (mode === "all" || type === mode) {
       tieEl.parentNode?.removeChild(tieEl);
+      changed = true;
     }
   }
   for (const notations of findDirectChildren(noteEl, "notations")) {
@@ -223,15 +231,18 @@ function stripTieMarks(noteEl: Element, mode: "all" | "start" | "stop"): void {
       const type = tiedEl.getAttribute("type");
       if (mode === "all" || type === mode) {
         tiedEl.parentNode?.removeChild(tiedEl);
+        changed = true;
       } else if (type === "continue") {
         // A notation-only continuation encodes both halves of the tie.
         tiedEl.setAttribute("type", mode === "start" ? "stop" : "start");
+        changed = true;
       }
     }
-    if (notations.children.length === 0) {
+    if (!notations.firstElementChild) {
       notations.parentNode?.removeChild(notations);
     }
   }
+  return changed;
 }
 
 function removePrimaryFingering(noteEl: Element): void {
@@ -244,10 +255,10 @@ function removePrimaryFingering(noteEl: Element): void {
       technical.removeChild(f);
     }
   }
-  if (technical.children.length === 0) {
+  if (!technical.firstElementChild) {
     notations.removeChild(technical);
   }
-  if (notations.children.length === 0) {
+  if (!notations.firstElementChild) {
     noteEl.removeChild(notations);
   }
 }
@@ -456,19 +467,43 @@ function applyPitchToNoteEl(
   }
 }
 
-function pickSafeVoiceForPart(partEl: Element): string {
-  const usedVoices = new Set<string>();
+/**
+ * Picks a voice number (>= 3) unused in the current measure and never used on
+ * a different staff of the same part, avoiding both measure collisions and the
+ * parser's 70% cross-staff dominant-hand voice heuristic (with no 99 ceiling).
+ */
+function pickSafeVoice(
+  partEl: Element,
+  measureEl: Element,
+  targetStaff: number | null
+): string {
+  const measureUsedVoices = new Set<string>();
+  for (const noteEl of findDirectChildren(measureEl, "note")) {
+    const v = textOfDirectChild(noteEl, "voice");
+    if (v) measureUsedVoices.add(v);
+  }
+
+  const forbiddenPartVoices = new Set<string>();
   for (const measure of findDirectChildren(partEl, "measure")) {
     for (const noteEl of findDirectChildren(measure, "note")) {
       const v = textOfDirectChild(noteEl, "voice");
-      if (v) usedVoices.add(v);
+      if (!v) continue;
+      if (targetStaff === null) {
+        forbiddenPartVoices.add(v);
+      } else {
+        const staffText = textOfDirectChild(noteEl, "staff");
+        const noteStaff = staffText ? Number.parseInt(staffText, 10) : null;
+        if (noteStaff !== null && noteStaff !== targetStaff) {
+          forbiddenPartVoices.add(v);
+        }
+      }
     }
   }
-  for (let candidate = 3; candidate <= 99; candidate++) {
+
+  for (let candidate = 3; ; candidate++) {
     const v = String(candidate);
-    if (!usedVoices.has(v)) return v;
+    if (!measureUsedVoices.has(v) && !forbiddenPartVoices.has(v)) return v;
   }
-  return "99";
 }
 
 function multiplyMeasureDivisions(
@@ -492,8 +527,7 @@ function multiplyMeasureDivisions(
   }
   divEl.textContent = String(nextDivisions);
 
-  for (let i = 0; i < measureEl.children.length; i++) {
-    const child = measureEl.children[i];
+  for (let child = measureEl.firstElementChild; child; child = child.nextElementSibling) {
     if (child.localName === "note" || child.localName === "backup" || child.localName === "forward") {
       const durEl = findDirectChild(child, "duration");
       if (durEl) {
@@ -561,32 +595,28 @@ function buildMeasureContexts(xmlDoc: Document): Map<Element, MeasureContext> {
   return contexts;
 }
 
-/**
- * Losslessly applies a user-confirmed `ScoreRepairOption` to a fresh copy of `rawXmlText`
- * following MusicXML 4.0 XSD child ordering, namespace integrity, and strict tick conservation.
- */
-export function applyScoreRepairToXml(
-  rawXmlText: string,
-  scoreDoc: ScoreDocument,
-  option: ScoreRepairOption,
-  deps?: XmlDomDeps
-): string {
-  const freshDoc = parseMusicXml(rawXmlText, {
-    ...deps,
-    retainXmlDom: true,
-    ...(scoreDoc.isSingleStaff ? { singleStaffHandOverride: scoreDoc.singleStaffHand ?? scoreDoc.defaultSingleStaffHand } : {}),
-  });
-  const { xmlDoc } = freshDoc;
-  const noteByUid = new Map<string, NoteEvent>();
-  for (const ev of freshDoc.noteEvents) {
-    noteByUid.set(ev.noteUid, ev);
+function buildNoteByUid(noteEvents: readonly NoteEvent[]): Map<string, NoteEvent> {
+  const map = new Map<string, NoteEvent>();
+  for (const ev of noteEvents) {
+    map.set(ev.noteUid, ev);
   }
+  return map;
+}
 
-  const measureCtxMap = buildMeasureContexts(xmlDoc);
+function buildUidByElement(
+  noteElementsByUid: ReadonlyMap<string, Element>
+): WeakMap<Element, string> {
+  const map = new WeakMap<Element, string>();
+  for (const [uid, el] of noteElementsByUid.entries()) {
+    map.set(el, uid);
+  }
+  return map;
+}
+
+function computeMaxSinglePartStaff(xmlDoc: Document): number {
   const parts = findDirectChildren(xmlDoc.documentElement, "part");
-  const partCount = parts.length;
   let maxSinglePartStaff = 2;
-  if (partCount === 1) {
+  if (parts.length === 1) {
     for (const measureEl of findDirectChildren(parts[0], "measure")) {
       for (const attrsEl of findDirectChildren(measureEl, "attributes")) {
         const parsed = Number.parseInt(textOfDirectChild(attrsEl, "staves") ?? "", 10);
@@ -602,10 +632,26 @@ export function applyScoreRepairToXml(
       }
     }
   }
+  return maxSinglePartStaff;
+}
+
+function applyRepairEditsToDom(
+  freshDoc: ScoreDocument,
+  noteByUid: ReadonlyMap<string, NoteEvent>,
+  option: ScoreRepairOption,
+  precomputedMaxSinglePartStaff?: number
+): boolean {
+  const { xmlDoc } = freshDoc;
+  const measureCtxMap = buildMeasureContexts(xmlDoc);
+  const parts = findDirectChildren(xmlDoc.documentElement, "part");
+  const partCount = parts.length;
+  const maxSinglePartStaff =
+    precomputedMaxSinglePartStaff ?? computeMaxSinglePartStaff(xmlDoc);
   const pathBInsertedByBeat = new Map<
     string,
     { lastNoteEl: Element; voice: string; staff: number }
   >();
+  let mutated = false;
 
   for (const edit of option.edits) {
     const noteEl = freshDoc.noteElementsByUid.get(edit.noteUid);
@@ -613,18 +659,22 @@ export function applyScoreRepairToXml(
     if (!noteEl || !event) continue;
 
     if (edit.kind === "add-arpeggiate") {
-      const notationsEl = ensureNotationsEl(xmlDoc, noteEl);
-      if (!findDirectChild(notationsEl, "arpeggiate")) {
+      const existingNotations = findDirectChild(noteEl, "notations");
+      if (!existingNotations || !findDirectChild(existingNotations, "arpeggiate")) {
+        const notationsEl = ensureNotationsEl(xmlDoc, noteEl);
         insertChildInOrder(
           notationsEl,
           createNsElement(xmlDoc, "arpeggiate"),
           NOTATIONS_ORDER_MAP
         );
+        mutated = true;
       }
     } else if (edit.kind === "change-pitch") {
+      if (!findDirectChild(noteEl, "pitch")) continue;
       const measureEl = noteEl.parentElement;
       const fifths = measureEl ? measureCtxMap.get(measureEl)?.fifths ?? 0 : 0;
       applyPitchToNoteEl(xmlDoc, noteEl, edit.newMidi, edit.oldMidi, fifths);
+      mutated = true;
       if (event.isTieStart) {
         for (const cont of freshDoc.noteEvents) {
           if (cont.tieChainRootUid === event.noteUid) {
@@ -640,7 +690,10 @@ export function applyScoreRepairToXml(
         }
       }
     } else if (edit.kind === "remove-note") {
-      removeNoteSafely(xmlDoc, noteEl, event, freshDoc, true);
+      if (noteEl.parentNode) {
+        removeNoteSafely(xmlDoc, noteEl, event, freshDoc, true);
+        mutated = true;
+      }
     } else if (edit.kind === "reassign-hand") {
       if (freshDoc.isSingleStaff) continue;
       const targetStaff = edit.targetHand === "LH" ? maxSinglePartStaff : 1;
@@ -686,6 +739,7 @@ export function applyScoreRepairToXml(
         const chordTail = findChordTail(targetAnchorEl);
         const targetParent = chordTail.parentElement!;
         insertAfter(targetParent, cloned, chordTail);
+        mutated = true;
       } else if (partCount === 1 && noteEl.parentElement) {
         const measureEl = noteEl.parentElement;
         const partEl = measureEl.parentElement;
@@ -717,7 +771,7 @@ export function applyScoreRepairToXml(
           insertAfter(measureEl, cloned, existingGroup.lastNoteEl);
           existingGroup.lastNoteEl = cloned;
         } else {
-          const safeVoice = pickSafeVoiceForPart(partEl);
+          const safeVoice = pickSafeVoice(partEl, measureEl, targetStaff);
           ensureDirectTextChild(xmlDoc, cloned, "voice", safeVoice, NOTE_ORDER_MAP);
           ensureDirectTextChild(xmlDoc, cloned, "staff", String(targetStaff), NOTE_ORDER_MAP);
           const insertion = advance > 0
@@ -733,6 +787,7 @@ export function applyScoreRepairToXml(
             staff: targetStaff,
           });
         }
+        mutated = true;
       }
     } else if (edit.kind === "clip-duration") {
       const chain: NoteEvent[] = [
@@ -756,7 +811,9 @@ export function applyScoreRepairToXml(
 
         if (segEnd <= clipEndTick) {
           if (segEnd === clipEndTick && seg.isTieStart) {
-            stripTieMarks(segEl, "start");
+            if (stripTieMarks(segEl, "start")) {
+              mutated = true;
+            }
           }
           continue;
         }
@@ -764,6 +821,7 @@ export function applyScoreRepairToXml(
         if (segStart >= clipEndTick) {
           stripTieMarks(segEl, "all");
           removeNoteSafely(xmlDoc, segEl, seg, freshDoc, false);
+          mutated = true;
           continue;
         }
 
@@ -805,51 +863,305 @@ export function applyScoreRepairToXml(
             if (oldChord) segEl.removeChild(oldChord);
           }
 
-          const safeVoice = pickSafeVoiceForPart(ctx.partEl);
+          const safeVoice = pickSafeVoice(ctx.partEl, measureEl, staffVal);
           ensureDirectTextChild(xmlDoc, segEl, "voice", safeVoice, NOTE_ORDER_MAP);
           setNoteDurationAndType(xmlDoc, segEl, keepXmlDur, ctx.divisions);
 
-          const restEl = buildRestNoteEl(xmlDoc, advance - keepXmlDur, ctx.divisions, safeVoice, staffVal);
           const backupEl = insertTimeShiftAfter(xmlDoc, measureEl, insertion, "backup", advance);
           insertAfter(measureEl, segEl, backupEl);
-          insertAfter(measureEl, restEl, segEl);
+          const chordRestDur = advance - keepXmlDur;
+          if (chordRestDur > 0) {
+            const restEl = buildRestNoteEl(xmlDoc, chordRestDur, ctx.divisions, safeVoice, staffVal);
+            insertAfter(measureEl, restEl, segEl);
+          }
         }
+        mutated = true;
       }
     }
   }
 
-  return serializeScoreDocument(freshDoc, deps);
+  return mutated;
 }
+
+/**
+ * Losslessly applies a user-confirmed `ScoreRepairOption` to a fresh copy of `rawXmlText`
+ * following MusicXML 4.0 XSD child ordering, namespace integrity, and strict tick conservation.
+ */
+export function applyScoreRepairToXml(
+  rawXmlText: string,
+  scoreDoc: ScoreDocument,
+  option: ScoreRepairOption,
+  deps?: XmlDomDeps
+): string {
+  const freshDoc = parseMusicXml(rawXmlText, {
+    ...deps,
+    retainXmlDom: true,
+    ...(scoreDoc.isSingleStaff
+      ? { singleStaffHandOverride: scoreDoc.singleStaffHand ?? scoreDoc.defaultSingleStaffHand }
+      : {}),
+  });
+  try {
+    const mutated = applyRepairEditsToDom(freshDoc, buildNoteByUid(freshDoc.noteEvents), option);
+    if (!mutated) return rawXmlText;
+    return serializeScoreDocument(freshDoc, deps);
+  } finally {
+    releaseScoreXmlDom(freshDoc);
+  }
+}
+
+export type ScoreRepairBatchMode = "safe" | "force-cascade";
 
 export interface BatchScoreRepairSelection {
   suggestion: ScoreRepairSuggestion;
   option: ScoreRepairOption;
 }
 
+export interface BatchScoreRepairProgress {
+  mode: ScoreRepairBatchMode;
+  appliedCount: number;
+  remainingCount: number;
+}
+
 export interface BatchScoreRepairResult {
   rawXmlText: string;
   scoreDoc: ScoreDocument;
   appliedCount: number;
+  remainingCount: number;
+  cancelled?: boolean;
 }
 
-function getSuggestionKey(s: ScoreRepairSuggestion): string {
-  return `${s.measureIndex}:${s.onsetTick}:${s.hand}:${s.issueKind}`;
+export interface SteppedScoreRepairOptions {
+  rawXmlText: string;
+  scoreDoc: ScoreDocument;
+  selections: BatchScoreRepairSelection[];
+  profile: HandSpanProfile;
+  mode?: ScoreRepairBatchMode;
+  dismissedRepairIds?: ReadonlySet<string>;
+  dismissedSuggestionKeys?: ReadonlySet<string>;
+  allInitialSuggestions?: ScoreRepairSuggestion[];
+  deps?: XmlDomDeps;
+  signal?: AbortSignal;
+  yieldToMain?: () => Promise<void>;
+  timeSliceMs?: number;
+  onProgress?: (progress: BatchScoreRepairProgress) => void;
+}
+
+export function getScoreRepairSuggestionKey(s: ScoreRepairSuggestion): string {
+  let key = `${s.measureIndex}:${s.onsetTick}:${s.hand}:${s.issueKind}`;
+  if (s.isGrace) {
+    key += `:g${s.graceOrder ?? 0}`;
+  }
+  if (s.issueKind === "held-over-octave" && s.heldTarget) {
+    key += `:h${s.heldTarget.midi}:${s.heldTarget.onsetTick}:${s.heldTarget.endTick}`;
+  }
+  return key;
+}
+
+function countSuggestionKeys(
+  suggestions: readonly ScoreRepairSuggestion[]
+): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const s of suggestions) {
+    const key = getScoreRepairSuggestionKey(s);
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  return counts;
+}
+
+function buildSuggestionSignature(suggestions: readonly ScoreRepairSuggestion[]): string {
+  const counts = countSuggestionKeys(suggestions);
+  return Array.from(counts.entries())
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([k, c]) => `${k}=${c}`)
+    .join("|");
+}
+
+function filterActiveSuggestions(
+  suggestions: readonly ScoreRepairSuggestion[],
+  dismissedKeys: ReadonlySet<string>
+): ScoreRepairSuggestion[] {
+  if (dismissedKeys.size === 0) return [...suggestions];
+  return suggestions.filter((s) => !dismissedKeys.has(getScoreRepairSuggestionKey(s)));
+}
+
+function orderOptionsForSuggestion(
+  sug: ScoreRepairSuggestion,
+  selectedOptionByKey: ReadonlyMap<string, ScoreRepairOption>
+): ScoreRepairOption[] {
+  const ordered = [...sug.options];
+  const preferred = selectedOptionByKey.get(getScoreRepairSuggestionKey(sug));
+  if (preferred) {
+    const idx = ordered.findIndex(
+      (o) => o.strategy === preferred.strategy && o.label === preferred.label
+    );
+    const alt = idx >= 0 ? idx : ordered.findIndex((o) => o.strategy === preferred.strategy);
+    if (alt > 0) ordered.unshift(...ordered.splice(alt, 1));
+  }
+  return ordered;
 }
 
 export interface RepairVerification {
-  /** Original issue is gone after applying the option. */
+  /** Original issue is gone (or its multiplicity strictly decreased) after applying the option. */
   resolved: boolean;
-  /** Keys of suggestions that did not exist before (regressions). */
+  /** Keys of suggestions whose count increased after applying the option (regressions). */
   introduced: string[];
   /** Resulting score text/doc when the option applies cleanly. */
   rawXmlText: string;
   scoreDoc: ScoreDocument;
+  /** Post-repair suggestions (avoids duplicate analysis in batch loops). */
+  afterSuggestions: ScoreRepairSuggestion[];
+  /** Post-repair key multiplicity map. */
+  afterCounts: Map<string, number>;
+}
+
+function parseRawXmlDoc(rawXmlText: string, deps?: XmlDomDeps): Document {
+  const ParserCtor = deps?.DOMParser ?? globalThis.DOMParser;
+  if (!ParserCtor) {
+    throw new Error("DOMParser is not available in this environment.");
+  }
+  const xmlDoc = new ParserCtor().parseFromString(rawXmlText, "application/xml");
+  const parserError = findXmlParserError(xmlDoc);
+  if (parserError) {
+    const msg = parserError.textContent?.trim() ?? "XML parse error";
+    disposeXmlDocument(xmlDoc);
+    throw new Error(`Invalid MusicXML: ${msg}`);
+  }
+  return xmlDoc;
+}
+
+interface MeasureSnapshot {
+  parent: Element;
+  original: Element;
+  backup: Element;
+  uidPairs: Array<[string, Element]>;
+}
+
+function collectTouchedMeasures(
+  workingDoc: ScoreDocument,
+  noteByUid: ReadonlyMap<string, NoteEvent>,
+  option: ScoreRepairOption
+): Element[] {
+  const touched = new Set<Element>();
+  const addMeasure = (el: Element | null | undefined, includeNext = false) => {
+    if (!el || el.localName !== "measure" || !el.parentElement) return;
+    touched.add(el);
+    if (includeNext) {
+      const next = el.nextElementSibling;
+      if (next && next.localName === "measure" && next.parentElement) {
+        touched.add(next);
+      }
+    }
+  };
+
+  for (const edit of option.edits) {
+    const noteEl = workingDoc.noteElementsByUid.get(edit.noteUid);
+    const event = noteByUid.get(edit.noteUid);
+    if (!noteEl || !event) continue;
+
+    if (edit.kind === "clip-duration") {
+      addMeasure(noteEl.parentElement, true);
+      for (const cont of workingDoc.noteEvents) {
+        if (cont.tieChainRootUid === event.noteUid) {
+          addMeasure(workingDoc.noteElementsByUid.get(cont.noteUid)?.parentElement, true);
+        }
+      }
+    } else if (edit.kind === "change-pitch" || edit.kind === "remove-note") {
+      addMeasure(noteEl.parentElement);
+      if (event.isTieStart) {
+        for (const cont of workingDoc.noteEvents) {
+          if (cont.tieChainRootUid === event.noteUid) {
+            addMeasure(workingDoc.noteElementsByUid.get(cont.noteUid)?.parentElement);
+          }
+        }
+      }
+    } else if (edit.kind === "reassign-hand") {
+      addMeasure(noteEl.parentElement);
+      const targetAnchorEvent = workingDoc.noteEvents.find(
+        (n) =>
+          n.measureIndex === event.measureIndex &&
+          n.onsetTick === event.onsetTick &&
+          n.hand === edit.targetHand &&
+          !n.isGrace &&
+          !n.isTieStop &&
+          n.durationTick === event.durationTick
+      );
+      if (targetAnchorEvent) {
+        addMeasure(workingDoc.noteElementsByUid.get(targetAnchorEvent.noteUid)?.parentElement);
+      }
+    } else {
+      addMeasure(noteEl.parentElement);
+    }
+  }
+  return Array.from(touched);
+}
+
+function snapshotMeasures(
+  measures: readonly Element[],
+  uidByElement: WeakMap<Element, string>
+): MeasureSnapshot[] {
+  const snaps: MeasureSnapshot[] = [];
+  for (const original of measures) {
+    const parent = original.parentElement;
+    if (!parent) continue;
+    const backup = original.cloneNode(true) as Element;
+    const uidPairs: Array<[string, Element]> = [];
+    let origChild = original.firstElementChild;
+    let backupChild = backup.firstElementChild;
+    while (origChild && backupChild) {
+      if (origChild.localName === "note") {
+        const uid = uidByElement.get(origChild);
+        if (uid) {
+          uidPairs.push([uid, backupChild]);
+        }
+      }
+      origChild = origChild.nextElementSibling;
+      backupChild = backupChild.nextElementSibling;
+    }
+    snaps.push({ parent, original, backup, uidPairs });
+  }
+  return snaps;
+}
+
+function rollbackMeasures(
+  snaps: readonly MeasureSnapshot[],
+  noteElementsByUid: Map<string, Element>,
+  uidByElement: WeakMap<Element, string>
+): void {
+  for (const snap of snaps) {
+    if (snap.original.parentElement === snap.parent) {
+      snap.parent.replaceChild(snap.backup, snap.original);
+    }
+    for (const [uid, backupEl] of snap.uidPairs) {
+      noteElementsByUid.set(uid, backupEl);
+      uidByElement.set(backupEl, uid);
+    }
+  }
+}
+
+function evaluateCountDelta(
+  beforeCounts: ReadonlyMap<string, number>,
+  afterCounts: ReadonlyMap<string, number>,
+  targetKey: string
+): { resolved: boolean; introduced: string[] } {
+  const beforeTarget = beforeCounts.get(targetKey) ?? 0;
+  const afterTarget = afterCounts.get(targetKey) ?? 0;
+  const introduced: string[] = [];
+  for (const [key, count] of afterCounts.entries()) {
+    const delta = count - (beforeCounts.get(key) ?? 0);
+    for (let i = 0; i < delta; i++) {
+      introduced.push(key);
+    }
+  }
+  return {
+    resolved: beforeTarget > 0 ? afterTarget < beforeTarget : afterTarget === 0,
+    introduced,
+  };
 }
 
 /**
- * Closed-loop check: applies the option to a copy of the score, re-parses and
- * re-analyzes it. An option is only trustworthy if it resolves the targeted
- * issue without creating any new repair suggestion.
+ * Closed-loop check: applies the option to a single parsed DOM copy, extracts
+ * updated slices directly from that DOM (avoiding a second DOMParser pass), and
+ * compares multiset key counts. Disposes its temporary XML DOM immediately.
  */
 export function verifyScoreRepairOption(
   rawXmlText: string,
@@ -857,41 +1169,611 @@ export function verifyScoreRepairOption(
   suggestion: ScoreRepairSuggestion,
   option: ScoreRepairOption,
   profile: HandSpanProfile,
-  deps?: XmlDomDeps
+  deps?: XmlDomDeps,
+  precomputedBeforeCounts?: ReadonlyMap<string, number>
 ): RepairVerification | null {
-  let nextXml: string;
-  let nextDoc: ScoreDocument;
+  const singleStaffOpts = scoreDoc.isSingleStaff
+    ? { singleStaffHandOverride: scoreDoc.singleStaffHand ?? scoreDoc.defaultSingleStaffHand }
+    : undefined;
+
+  let freshDoc: ScoreDocument | null = null;
   try {
-    nextXml = applyScoreRepairToXml(rawXmlText, scoreDoc, option, deps);
-    if (nextXml === rawXmlText) return null;
-    nextDoc = parseMusicXml(nextXml, {
+    freshDoc = parseMusicXml(rawXmlText, {
       ...deps,
-      ...(scoreDoc.isSingleStaff
-        ? { singleStaffHandOverride: scoreDoc.singleStaffHand ?? scoreDoc.defaultSingleStaffHand }
-        : {}),
+      ...singleStaffOpts,
+      retainXmlDom: true,
     });
+    const mutated = applyRepairEditsToDom(freshDoc, buildNoteByUid(freshDoc.noteEvents), option);
+    if (!mutated) return null;
+
+    const nextXml = serializeScoreDocument(freshDoc, deps);
+    if (nextXml === rawXmlText) return null;
+
+    const nextDoc = parseMusicXmlFromDoc(freshDoc.xmlDoc, nextXml, {
+      ...deps,
+      ...singleStaffOpts,
+      retainXmlDom: false,
+      ownsXmlDoc: false,
+    });
+    const beforeCounts =
+      precomputedBeforeCounts ??
+      countSuggestionKeys(analyzeScoreRepairSuggestions(scoreDoc.onsetSlices, profile));
+    const afterSuggestions = analyzeScoreRepairSuggestions(nextDoc.onsetSlices, profile);
+    const afterCounts = countSuggestionKeys(afterSuggestions);
+    const { resolved, introduced } = evaluateCountDelta(
+      beforeCounts,
+      afterCounts,
+      getScoreRepairSuggestionKey(suggestion)
+    );
+    return {
+      resolved,
+      introduced,
+      rawXmlText: nextXml,
+      scoreDoc: nextDoc,
+      afterSuggestions,
+      afterCounts,
+    };
   } catch {
     return null;
+  } finally {
+    if (freshDoc) {
+      releaseScoreXmlDom(freshDoc);
+    }
   }
-  const before = new Set(
-    analyzeScoreRepairSuggestions(scoreDoc.onsetSlices, profile).map(getSuggestionKey)
-  );
-  const after = analyzeScoreRepairSuggestions(nextDoc.onsetSlices, profile).map(
-    getSuggestionKey
-  );
-  const targetKey = getSuggestionKey(suggestion);
-  return {
-    resolved: !after.includes(targetKey),
-    introduced: after.filter((k) => !before.has(k)),
-    rawXmlText: nextXml,
-    scoreDoc: nextDoc,
+}
+
+interface ForcedCandidate {
+  key: string;
+  option: ScoreRepairOption;
+  optionIndex: number;
+  nextActiveCount: number;
+  introducedCount: number;
+  nextSig: string;
+}
+
+function isBetterForcedCandidate(a: ForcedCandidate, b: ForcedCandidate): boolean {
+  if (a.nextActiveCount !== b.nextActiveCount) {
+    return a.nextActiveCount < b.nextActiveCount;
+  }
+  if (a.introducedCount !== b.introducedCount) {
+    return a.introducedCount < b.introducedCount;
+  }
+  if (a.option.fidelityScore !== b.option.fidelityScore) {
+    return a.option.fidelityScore > b.option.fidelityScore;
+  }
+  return a.optionIndex < b.optionIndex;
+}
+
+interface BatchScoreRepairRunner {
+  step: () => boolean;
+  finish: () => BatchScoreRepairResult;
+  dispose: () => void;
+}
+
+function createBatchScoreRepairRunner(
+  options: Omit<SteppedScoreRepairOptions, "signal" | "yieldToMain" | "timeSliceMs">
+): BatchScoreRepairRunner {
+  const {
+    rawXmlText,
+    scoreDoc,
+    selections,
+    profile,
+    mode = "safe",
+    dismissedRepairIds,
+    dismissedSuggestionKeys,
+    allInitialSuggestions,
+    deps,
+    onProgress,
+  } = options;
+
+  const singleStaffOpts = scoreDoc.isSingleStaff
+    ? { singleStaffHandOverride: scoreDoc.singleStaffHand ?? scoreDoc.defaultSingleStaffHand }
+    : undefined;
+  const xmlDeclaration = scoreDoc.xmlDeclaration || '<?xml version="1.0" encoding="UTF-8"?>';
+
+  let currentSuggestions = analyzeScoreRepairSuggestions(scoreDoc.onsetSlices, profile);
+  let currentCounts = countSuggestionKeys(currentSuggestions);
+
+  const dismissedKeys = new Set<string>(dismissedSuggestionKeys ?? []);
+  if (dismissedRepairIds && dismissedRepairIds.size > 0) {
+    const sourceForDismissal = allInitialSuggestions ?? currentSuggestions;
+    for (const s of sourceForDismissal) {
+      if (dismissedRepairIds.has(s.repairId)) {
+        dismissedKeys.add(getScoreRepairSuggestionKey(s));
+      }
+    }
+  }
+
+  let activeSuggestions = filterActiveSuggestions(currentSuggestions, dismissedKeys);
+
+  const selectedOptionByKey = new Map<string, ScoreRepairOption>();
+  for (const { suggestion, option } of selections) {
+    selectedOptionByKey.set(getScoreRepairSuggestionKey(suggestion), option);
+  }
+
+  let appliedCount = 0;
+  let bestAppliedCount = 0;
+  let bestRemainingCount = activeSuggestions.length;
+  let bestXmlSnapshot: string | null = rawXmlText;
+  let bestScoreDocSnapshot: ScoreDocument | null = scoreDoc;
+  let workingMatchesBest = true;
+
+  onProgress?.({ mode, appliedCount: 0, remainingCount: activeSuggestions.length });
+
+  let done = selections.length === 0 || activeSuggestions.length === 0;
+  const visitedSigs = new Set<string>([buildSuggestionSignature(activeSuggestions)]);
+  const tempSkippedKeys = new Set<string>();
+  const attemptsByKey = new Map<string, number>();
+
+  const maxAppliedSteps =
+    mode === "force-cascade"
+      ? Math.max(activeSuggestions.length * 4 + 20, 60)
+      : Math.max(activeSuggestions.length * 2 + 10, 30);
+  const maxAttemptsPerKey = mode === "force-cascade" ? 6 : 3;
+  const maxNonImprovingSteps = 6;
+  let stepsSinceImprovement = 0;
+  let appliedInSweep = 0;
+
+  // Single working XML DOM reused across all trial verifications and commits.
+  let workingXmlDoc: Document | null = null;
+  let workingDoc: ScoreDocument | null = null;
+  let workingNoteByUid = new Map<string, NoteEvent>();
+  let workingUidByElement = new WeakMap<Element, string>();
+  let maxSinglePartStaff = 2;
+
+  const ensureWorkingDom = (): boolean => {
+    if (workingXmlDoc && workingDoc) return true;
+    try {
+      workingXmlDoc = parseRawXmlDoc(rawXmlText, deps);
+      workingDoc = parseMusicXmlFromDoc(workingXmlDoc, rawXmlText, {
+        ...deps,
+        ...singleStaffOpts,
+        retainXmlDom: true,
+        ownsXmlDoc: false,
+      });
+      workingNoteByUid = buildNoteByUid(workingDoc.noteEvents);
+      workingUidByElement = buildUidByElement(workingDoc.noteElementsByUid);
+      maxSinglePartStaff = computeMaxSinglePartStaff(workingXmlDoc);
+      return true;
+    } catch {
+      dispose();
+      done = true;
+      return false;
+    }
   };
+
+  const dispose = (): void => {
+    if (workingDoc) {
+      releaseScoreXmlDom(workingDoc);
+      workingDoc = null;
+    }
+    if (workingXmlDoc) {
+      disposeXmlDocument(workingXmlDoc);
+      workingXmlDoc = null;
+    }
+    workingNoteByUid.clear();
+  };
+
+  let scanIdx = 0;
+  let optIdx = 0;
+  let currentOrderedOptions: ScoreRepairOption[] | null = null;
+  let bestForced: ForcedCandidate | null = null;
+
+  const captureBestCheckpointIfNeeded = () => {
+    if (!workingMatchesBest || !workingXmlDoc || !workingDoc) return;
+    if (bestAppliedCount === 0) {
+      bestXmlSnapshot = rawXmlText;
+      bestScoreDocSnapshot = scoreDoc;
+      return;
+    }
+    const serialized = serializeXmlDom(workingXmlDoc, xmlDeclaration, deps);
+    bestXmlSnapshot = serialized;
+    bestScoreDocSnapshot = parseMusicXmlFromDoc(workingXmlDoc, serialized, {
+      ...deps,
+      ...singleStaffOpts,
+      retainXmlDom: false,
+      ownsXmlDoc: false,
+    });
+  };
+
+  const acceptWorkingMutation = (
+    key: string,
+    nextDoc: ScoreDocument,
+    afterSuggestions: ScoreRepairSuggestion[],
+    afterCounts: Map<string, number>,
+    nextActive: ScoreRepairSuggestion[],
+    nextSig: string,
+    clearTempSkips: boolean,
+    incrementAttempt: boolean
+  ) => {
+    if (workingDoc) {
+      releaseScoreXmlDom(workingDoc);
+    }
+    workingDoc = nextDoc;
+    workingNoteByUid = buildNoteByUid(nextDoc.noteEvents);
+    workingUidByElement = buildUidByElement(nextDoc.noteElementsByUid);
+    currentSuggestions = afterSuggestions;
+    currentCounts = afterCounts;
+    activeSuggestions = nextActive;
+    appliedCount++;
+    if (incrementAttempt) {
+      attemptsByKey.set(key, (attemptsByKey.get(key) ?? 0) + 1);
+    }
+    visitedSigs.add(nextSig);
+    if (clearTempSkips) {
+      tempSkippedKeys.clear();
+    }
+    scanIdx = 0;
+    optIdx = 0;
+    currentOrderedOptions = null;
+    bestForced = null;
+
+    if (nextActive.length < bestRemainingCount) {
+      bestAppliedCount = appliedCount;
+      bestRemainingCount = nextActive.length;
+      bestXmlSnapshot = null;
+      bestScoreDocSnapshot = null;
+      workingMatchesBest = true;
+      stepsSinceImprovement = 0;
+    } else {
+      workingMatchesBest = false;
+      stepsSinceImprovement++;
+    }
+
+    onProgress?.({ mode, appliedCount, remainingCount: nextActive.length });
+    if (activeSuggestions.length === 0 || appliedCount >= maxAppliedSteps) {
+      done = true;
+    }
+  };
+
+  const evaluateCandidateOnWorkingDom = (
+    sug: ScoreRepairSuggestion,
+    candidate: ScoreRepairOption,
+    commitIfZeroRegression: boolean
+  ): {
+    resolved: boolean;
+    introduced: string[];
+    nextDoc: ScoreDocument;
+    afterSuggestions: ScoreRepairSuggestion[];
+    afterCounts: Map<string, number>;
+    committed: boolean;
+  } | null => {
+    if (!workingXmlDoc || !workingDoc) return null;
+    const touched = collectTouchedMeasures(workingDoc, workingNoteByUid, candidate);
+    const snapshots = snapshotMeasures(touched, workingUidByElement);
+
+    let mutated = false;
+    try {
+      mutated = applyRepairEditsToDom(
+        workingDoc,
+        workingNoteByUid,
+        candidate,
+        maxSinglePartStaff
+      );
+    } catch {
+      rollbackMeasures(snapshots, workingDoc.noteElementsByUid, workingUidByElement);
+      return null;
+    }
+    if (!mutated) return null;
+
+    let nextDoc: ScoreDocument;
+    try {
+      nextDoc = parseMusicXmlFromDoc(workingXmlDoc, xmlDeclaration, {
+        ...deps,
+        ...singleStaffOpts,
+        retainXmlDom: true,
+        ownsXmlDoc: false,
+      });
+    } catch {
+      rollbackMeasures(snapshots, workingDoc.noteElementsByUid, workingUidByElement);
+      return null;
+    }
+
+    const afterSuggestions = analyzeScoreRepairSuggestions(nextDoc.onsetSlices, profile);
+    const afterCounts = countSuggestionKeys(afterSuggestions);
+    const { resolved, introduced } = evaluateCountDelta(
+      currentCounts,
+      afterCounts,
+      getScoreRepairSuggestionKey(sug)
+    );
+
+    if (commitIfZeroRegression && resolved && introduced.length === 0) {
+      const nextActive = filterActiveSuggestions(afterSuggestions, dismissedKeys);
+      const nextSig = buildSuggestionSignature(nextActive);
+      if (!visitedSigs.has(nextSig)) {
+        return {
+          resolved,
+          introduced,
+          nextDoc,
+          afterSuggestions,
+          afterCounts,
+          committed: true,
+        };
+      }
+    }
+
+    // Roll back the 1-3 mutated measures immediately in O(1) without touching the rest of the DOM.
+    releaseScoreXmlDom(nextDoc);
+    rollbackMeasures(snapshots, workingDoc.noteElementsByUid, workingUidByElement);
+    return {
+      resolved,
+      introduced,
+      nextDoc,
+      afterSuggestions,
+      afterCounts,
+      committed: false,
+    };
+  };
+
+  const step = (): boolean => {
+    if (done) return false;
+    if (activeSuggestions.length === 0 || appliedCount >= maxAppliedSteps) {
+      done = true;
+      return false;
+    }
+    if (!ensureWorkingDom()) return false;
+
+    while (scanIdx < activeSuggestions.length) {
+      const candidateKey = getScoreRepairSuggestionKey(activeSuggestions[scanIdx]);
+      if (
+        tempSkippedKeys.has(candidateKey) ||
+        (attemptsByKey.get(candidateKey) ?? 0) >= maxAttemptsPerKey
+      ) {
+        scanIdx++;
+        optIdx = 0;
+        currentOrderedOptions = null;
+        continue;
+      }
+      break;
+    }
+
+    if (scanIdx >= activeSuggestions.length) {
+      // If we made zero-regression progress in this sweep, retry temporarily skipped items once.
+      if (appliedInSweep > 0) {
+        appliedInSweep = 0;
+        tempSkippedKeys.clear();
+        scanIdx = 0;
+        optIdx = 0;
+        currentOrderedOptions = null;
+        bestForced = null;
+        return true;
+      }
+
+      if (mode === "safe" || !bestForced || stepsSinceImprovement >= maxNonImprovingSteps) {
+        done = true;
+        return false;
+      }
+
+      const chosen = bestForced;
+      if (chosen.nextActiveCount >= bestRemainingCount) {
+        captureBestCheckpointIfNeeded();
+      }
+      if (!workingXmlDoc || !workingDoc) {
+        done = true;
+        return false;
+      }
+      const touched = collectTouchedMeasures(workingDoc, workingNoteByUid, chosen.option);
+      const snapshots = snapshotMeasures(touched, workingUidByElement);
+      let mutated = false;
+      try {
+        mutated = applyRepairEditsToDom(
+          workingDoc,
+          workingNoteByUid,
+          chosen.option,
+          maxSinglePartStaff
+        );
+      } catch {
+        rollbackMeasures(snapshots, workingDoc.noteElementsByUid, workingUidByElement);
+        done = true;
+        return false;
+      }
+      if (!mutated) {
+        done = true;
+        return false;
+      }
+      let nextDoc: ScoreDocument;
+      try {
+        nextDoc = parseMusicXmlFromDoc(workingXmlDoc, xmlDeclaration, {
+          ...deps,
+          ...singleStaffOpts,
+          retainXmlDom: true,
+          ownsXmlDoc: false,
+        });
+      } catch {
+        rollbackMeasures(snapshots, workingDoc.noteElementsByUid, workingUidByElement);
+        done = true;
+        return false;
+      }
+      const afterSuggestions = analyzeScoreRepairSuggestions(nextDoc.onsetSlices, profile);
+      const afterCounts = countSuggestionKeys(afterSuggestions);
+      const nextActive = filterActiveSuggestions(afterSuggestions, dismissedKeys);
+      const nextSig = buildSuggestionSignature(nextActive);
+      appliedInSweep = 0;
+      acceptWorkingMutation(
+        chosen.key,
+        nextDoc,
+        afterSuggestions,
+        afterCounts,
+        nextActive,
+        nextSig,
+        true,
+        false
+      );
+      return !done;
+    }
+
+    const sug = activeSuggestions[scanIdx];
+    const key = getScoreRepairSuggestionKey(sug);
+    if (!currentOrderedOptions) {
+      currentOrderedOptions = orderOptionsForSuggestion(sug, selectedOptionByKey);
+      optIdx = 0;
+    }
+
+    if (optIdx >= currentOrderedOptions.length) {
+      tempSkippedKeys.add(key);
+      attemptsByKey.set(key, (attemptsByKey.get(key) ?? 0) + 1);
+      scanIdx++;
+      optIdx = 0;
+      currentOrderedOptions = null;
+      return true;
+    }
+
+    const currentOptIndex = optIdx++;
+    const candidate = currentOrderedOptions[currentOptIndex];
+    const trial = evaluateCandidateOnWorkingDom(sug, candidate, true);
+
+    if (trial && trial.resolved) {
+      const nextActive = filterActiveSuggestions(trial.afterSuggestions, dismissedKeys);
+      const nextSig = buildSuggestionSignature(nextActive);
+      if (trial.committed) {
+        appliedInSweep++;
+        acceptWorkingMutation(
+          key,
+          trial.nextDoc,
+          trial.afterSuggestions,
+          trial.afterCounts,
+          nextActive,
+          nextSig,
+          false,
+          true
+        );
+        return !done;
+      }
+      if (mode === "force-cascade" && !visitedSigs.has(nextSig)) {
+        const forced: ForcedCandidate = {
+          key,
+          option: candidate,
+          optionIndex: currentOptIndex,
+          nextActiveCount: nextActive.length,
+          introducedCount: trial.introduced.length,
+          nextSig,
+        };
+        if (!bestForced || isBetterForcedCandidate(forced, bestForced)) {
+          bestForced = forced;
+        }
+      }
+    }
+
+    return true;
+  };
+
+  const finish = (): BatchScoreRepairResult => {
+    try {
+      let result: BatchScoreRepairResult;
+      if (bestAppliedCount === 0) {
+        result = {
+          rawXmlText,
+          scoreDoc,
+          appliedCount: 0,
+          remainingCount: bestRemainingCount,
+        };
+      } else if (workingMatchesBest && workingXmlDoc && workingDoc) {
+        const finalXml = serializeXmlDom(workingXmlDoc, xmlDeclaration, deps);
+        workingDoc.rawXmlText = finalXml;
+        const finalDoc = workingDoc;
+        releaseScoreXmlDom(finalDoc);
+        workingDoc = null;
+        result = {
+          rawXmlText: finalXml,
+          scoreDoc: finalDoc,
+          appliedCount: bestAppliedCount,
+          remainingCount: bestRemainingCount,
+        };
+      } else {
+        result = {
+          rawXmlText: bestXmlSnapshot ?? rawXmlText,
+          scoreDoc: bestScoreDocSnapshot ?? scoreDoc,
+          appliedCount: bestAppliedCount,
+          remainingCount: bestRemainingCount,
+        };
+      }
+      onProgress?.({
+        mode,
+        appliedCount: result.appliedCount,
+        remainingCount: result.remainingCount,
+      });
+      return result;
+    } finally {
+      dispose();
+    }
+  };
+
+  return { step, finish, dispose };
+}
+
+function defaultYieldToMain(): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, 0);
+  });
 }
 
 /**
- * Applies all selected (non-dismissed) repair suggestions sequentially, re-parsing and
- * re-analyzing after each mutation so note UIDs, measure divisions, and cross-hand
- * interactions remain consistent across multiple repairs.
+ * Applies repair suggestions asynchronously in non-blocking time slices, supporting
+ * both zero-regression ("safe") and controlled minimal-risk cascading ("force-cascade")
+ * modes with progress updates, cycle prevention, best-so-far rollback, and cancellation.
+ */
+export async function applyAllScoreRepairsStepped(
+  options: SteppedScoreRepairOptions
+): Promise<BatchScoreRepairResult> {
+  const {
+    signal,
+    yieldToMain = defaultYieldToMain,
+    timeSliceMs = 16,
+    ...runnerOptions
+  } = options;
+
+  if (signal?.aborted) {
+    return {
+      rawXmlText: options.rawXmlText,
+      scoreDoc: options.scoreDoc,
+      appliedCount: 0,
+      remainingCount: options.selections.length,
+      cancelled: true,
+    };
+  }
+
+  const runner = createBatchScoreRepairRunner(runnerOptions);
+  const now = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
+  let sliceStart = now();
+
+  try {
+    while (runner.step()) {
+      if (signal?.aborted) {
+        runner.dispose();
+        return {
+          rawXmlText: options.rawXmlText,
+          scoreDoc: options.scoreDoc,
+          appliedCount: 0,
+          remainingCount: options.selections.length,
+          cancelled: true,
+        };
+      }
+      if (now() - sliceStart >= timeSliceMs) {
+        await yieldToMain();
+        if (signal?.aborted) {
+          runner.dispose();
+          return {
+            rawXmlText: options.rawXmlText,
+            scoreDoc: options.scoreDoc,
+            appliedCount: 0,
+            remainingCount: options.selections.length,
+            cancelled: true,
+          };
+        }
+        sliceStart = now();
+      }
+    }
+
+    return runner.finish();
+  } catch (err) {
+    runner.dispose();
+    throw err;
+  }
+}
+
+/**
+ * Applies all selected (non-dismissed) repair suggestions sequentially, reusing a single
+ * working XML DOM with measure-level transactional rollback and serializing once at the end.
  */
 export function applyAllScoreRepairsToXml(
   rawXmlText: string,
@@ -900,76 +1782,26 @@ export function applyAllScoreRepairsToXml(
   profile: HandSpanProfile,
   dismissedRepairIds?: ReadonlySet<string>,
   allInitialSuggestions?: ScoreRepairSuggestion[],
-  deps?: XmlDomDeps
+  deps?: XmlDomDeps,
+  mode: ScoreRepairBatchMode = "safe"
 ): BatchScoreRepairResult {
-  if (selections.length === 0) {
-    return { rawXmlText, scoreDoc, appliedCount: 0 };
+  const runner = createBatchScoreRepairRunner({
+    rawXmlText,
+    scoreDoc,
+    selections,
+    profile,
+    mode,
+    dismissedRepairIds,
+    allInitialSuggestions,
+    deps,
+  });
+  try {
+    while (runner.step()) {
+      // Run synchronously to completion.
+    }
+    return runner.finish();
+  } catch (err) {
+    runner.dispose();
+    throw err;
   }
-
-  const selectedOptionByKey = new Map<string, ScoreRepairOption>();
-  for (const { suggestion, option } of selections) {
-    selectedOptionByKey.set(getSuggestionKey(suggestion), option);
-  }
-
-  const skippedKeys = new Set<string>();
-  if (dismissedRepairIds && allInitialSuggestions) {
-    for (const s of allInitialSuggestions) {
-      if (dismissedRepairIds.has(s.repairId)) {
-        skippedKeys.add(getSuggestionKey(s));
-      }
-    }
-  }
-
-  let currentXml = rawXmlText;
-  let currentDoc = scoreDoc;
-  let appliedCount = 0;
-  const attemptsByKey = new Map<string, number>();
-  const maxIterations = Math.max(selections.length * 2 + 5, 20);
-
-  for (let iter = 0; iter < maxIterations; iter++) {
-    const freshSuggestions = analyzeScoreRepairSuggestions(currentDoc.onsetSlices, profile);
-    const nextSug = freshSuggestions.find(
-      (s) => !skippedKeys.has(getSuggestionKey(s)) && !dismissedRepairIds?.has(s.repairId)
-    );
-    if (!nextSug) break;
-
-    const key = getSuggestionKey(nextSug);
-    const attempts = attemptsByKey.get(key) ?? 0;
-    if (attempts >= 2) {
-      skippedKeys.add(key);
-      continue;
-    }
-    attemptsByKey.set(key, attempts + 1);
-
-    const preferred = selectedOptionByKey.get(key);
-    const ordered = [...nextSug.options];
-    if (preferred) {
-      const idx = ordered.findIndex(
-        (o) => o.strategy === preferred.strategy && o.label === preferred.label
-      );
-      const alt = idx >= 0 ? idx : ordered.findIndex((o) => o.strategy === preferred.strategy);
-      if (alt > 0) ordered.unshift(...ordered.splice(alt, 1));
-    }
-
-    // Closed loop: pick the first option that resolves the issue without regressions.
-    let verified: RepairVerification | null = null;
-    for (const candidate of ordered) {
-      const v = verifyScoreRepairOption(currentXml, currentDoc, nextSug, candidate, profile, deps);
-      if (v && v.resolved && v.introduced.length === 0) {
-        verified = v;
-        break;
-      }
-    }
-    if (!verified) {
-      skippedKeys.add(key);
-      continue;
-    }
-    const nextXml = verified.rawXmlText;
-
-    currentXml = nextXml;
-    currentDoc = verified.scoreDoc;
-    appliedCount++;
-  }
-
-  return { rawXmlText: currentXml, scoreDoc: currentDoc, appliedCount };
 }

@@ -207,3 +207,25 @@ _Avoid_: AI Chatbot, Technique Critic, Fingering Tutor
 **Eye-Hand Span Overlay**:
 An opt-in dynamic lookahead masking mode for steady-tempo `Guided Session` continuous play (`L1+`) that progressively fades already-passed notes on the score while spotlighting upcoming beats ahead to train sight-reading lookahead without obstructing staves or barlines.
 _Avoid_: Blind Score, Blur Curtain, Disappearing Mode
+
+## Fingering Model Evaluation
+
+**Fingering Candidate Path**:
+A contiguous sequence of **Finger Assignments** across ordered **Onset Slices** for one hand, preserving **Finger Anchor**, **Held Finger**, and **Key Contact** constraints.
+_Avoid_: Beam sample, decoder trace, random fingering
+
+**Decoder-Ranked Candidate Path**:
+A **Fingering Candidate Path** selected from CRF-generated candidates by decoder score after hard structural constraints and runtime checks pass.
+_Avoid_: Decoder trace, sampled path, unconstrained fingering
+
+**CRF Fallback Path**:
+The CRF-selected fingering path returned when a **Decoder-Ranked Candidate Path** is unavailable, invalid, below its confidence threshold, or exceeds the inference budget.
+_Avoid_: Error path, emergency fingering, heuristic fallback
+
+**Ergonomic Surrogate**:
+A normalized, differentiable estimate of how comfortably a **Fingering Candidate Path** uses **Hand Position**, spans, posture, and movement over time. It supports model training and candidate comparison without claiming to be a physical simulation.
+_Avoid_: Physical score, hand-size truth, ergonomics label
+
+**Physical Contact Report**:
+An offline report from the hand simulator that checks a candidate's **Key Contact** sequence against simulated key travel, contact force, timing, collisions, and re-attack continuity.
+_Avoid_: Ergonomic Surrogate, hand posture label, performance grade

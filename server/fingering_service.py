@@ -44,6 +44,7 @@ from crf_np import (  # noqa: E402
     crf_25_transition_matrices_np,
     crf_125_marginals_np,
     crf_125_transition_matrices_np,
+    extract_held_edges_np,
     lift_25_to_125_np,
     to_pmi_matrix_np,
 )
@@ -381,6 +382,24 @@ def _precompute_pair_rel_np(enc: dict[str, np.ndarray]) -> tuple[np.ndarray, np.
     return v_rel, i_rel
 
 
+def _slice_edges_for_window(
+    eu: np.ndarray,
+    ev: np.ndarray,
+    st: int,
+    en: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    if len(eu) > 0:
+        mask = (eu >= st) & (eu < en) & (ev >= st) & (ev < en)
+        su = (eu[mask] - st).astype(np.int64, copy=False)
+        sv = (ev[mask] - st).astype(np.int64, copy=False)
+    else:
+        su = np.zeros(0, dtype=np.int64)
+        sv = np.zeros(0, dtype=np.int64)
+    if len(su) == 0:
+        return np.zeros(1, dtype=np.int64), np.zeros(1, dtype=np.int64), np.zeros(1, dtype=np.float32)
+    return np.ascontiguousarray(su), np.ascontiguousarray(sv), np.ones(len(su), dtype=np.float32)
+
+
 def _predict_full_sequence_onnx(
     sess: Any,
     entry: dict[str, Any],
@@ -389,12 +408,21 @@ def _predict_full_sequence_onnx(
     window: int = DEFAULT_WINDOW,
     stride: int = DEFAULT_STRIDE,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Sliding-window overlap-averaged ONNX inference matching `train.predict_full_sequence`."""
+    """Sliding-window overlap-averaged ONNX inference matching PyTorch V2/V4 sequence inference."""
     n = len(enc["x"])
     in_dim = int(entry["in_dim"])
     repr_dim = int(entry["repr_dim"])
     out_dim = 125 if int(entry.get("crf_order", 1)) == 2 else 25
     input_names: list[str] = list(entry.get("inputs", ["x"]))
+    is_v4_inputs = "hand_role_id" in input_names
+
+    if is_v4_inputs:
+        window = 1024
+        overlap = 160
+        stride = window - 2 * overlap
+        tta = False
+    else:
+        overlap = 64
 
     if n <= window:
         starts = [0]
@@ -406,6 +434,13 @@ def _predict_full_sequence_onnx(
     h_sum = np.zeros((n, repr_dim), dtype=np.float64)
     l_sum = np.zeros((n, out_dim), dtype=np.float64)
     cnt = np.zeros(n, dtype=np.float64)
+
+    hs_orig = 1 if int(enc.get("hand_sign", 1)) >= 0 else -1
+    rid_arr = np.array([1 if hs_orig < 0 else 0], dtype=np.int64)
+    if is_v4_inputs and "held_u" not in enc:
+        hu_e, hv_e = extract_held_edges_np(enc["t_sec"], enc["dur_sec"], enc["slice_ids"])
+    else:
+        hu_e, hv_e = enc.get("held_u", np.zeros(0, dtype=np.int64)), enc.get("held_v", np.zeros(0, dtype=np.int64))
 
     for st in starts:
         en = min(n, st + window)
@@ -421,11 +456,23 @@ def _predict_full_sequence_onnx(
         feeds: dict[str, np.ndarray] = {"x": x_in}
         if "pos" in input_names:
             feeds["pos"] = np.ascontiguousarray(enc["pos"][st:en], dtype=np.float32)[None, :]
+        if "midis" in input_names:
+            feeds["midis"] = np.ascontiguousarray(enc["midis"][st:en], dtype=np.int64)[None, :]
         if "t_sec" in input_names:
             feeds["t_sec"] = np.ascontiguousarray(enc["t_sec"][st:en], dtype=np.float32)[None, :]
+        if "dur_sec" in input_names:
+            feeds["dur_sec"] = np.ascontiguousarray(enc["dur_sec"][st:en], dtype=np.float32)[None, :]
         if "slice_ids" in input_names:
             sl_slice = enc["slice_ids"][st:en] - enc["slice_ids"][st]
             feeds["slice_ids"] = np.ascontiguousarray(sl_slice, dtype=np.int64)[None, :]
+        if "hand_role_id" in input_names:
+            feeds["hand_role_id"] = rid_arr
+        if "voice_u" in input_names:
+            vu_s, vv_s, vw_s = _slice_edges_for_window(enc["voice_u"], enc["voice_v"], st, en)
+            feeds["voice_u"], feeds["voice_v"], feeds["voice_w"] = vu_s, vv_s, vw_s
+        if "held_u" in input_names:
+            hu_s, hv_s, hw_s = _slice_edges_for_window(hu_e, hv_e, st, en)
+            feeds["held_u"], feeds["held_v"], feeds["held_w"] = hu_s, hv_s, hw_s
 
         h_out, lg_out = sess.run(None, feeds)
 
@@ -439,11 +486,12 @@ def _predict_full_sequence_onnx(
             return h_np.astype(np.float32, copy=False), lg_np.astype(np.float32, copy=False)
 
         w = np.ones(L, dtype=np.float64)
-        fade = min(64, L // 4)
+        fade = min(overlap, L) if is_v4_inputs else min(64, L // 4)
+        lo_w = 0.05 if is_v4_inputs else 0.2
         if st > 0 and fade > 0:
-            w[:fade] = np.linspace(0.2, 1.0, fade)
+            w[:fade] = np.linspace(lo_w, 1.0, fade)
         if en < n and fade > 0:
-            w[-fade:] = np.linspace(1.0, 0.2, fade)
+            w[-fade:] = np.linspace(1.0, lo_w, fade)
 
         h_sum[st:en] += h_np * w[:, None]
         l_sum[st:en] += lg_np * w[:, None]
@@ -458,19 +506,50 @@ def _predict_full_sequence_onnx(
 def _score_pairs_onnx(
     pair_sess: Any,
     h_np: np.ndarray,
-    voice_u: np.ndarray,
-    voice_v: np.ndarray,
+    enc: dict[str, np.ndarray],
     v_rel: np.ndarray,
-    intra_u: np.ndarray,
-    intra_v: np.ndarray,
     i_rel: np.ndarray,
     temp: float,
+    pair_mode: str = "v2",
 ) -> tuple[np.ndarray | None, np.ndarray | None]:
-    """Score voice and intra-chord pairs in a single batched ONNX Runtime call."""
+    """Score voice and intra-chord pairs using legacy V2 or V4 physics pair ONNX graphs."""
+    voice_u, voice_v = enc["voice_u"], enc["voice_v"]
+    intra_u, intra_v = enc["intra_u"], enc["intra_v"]
     nv = len(voice_u)
     ni = len(intra_u)
     if nv == 0 and ni == 0:
         return None, None
+
+    if pair_mode == "v4_physics":
+        pos = np.asarray(enc["pos"], dtype=np.float32)
+        midis = np.asarray(enc["midis"], dtype=np.int64)
+        blk = np.asarray(enc["x"][:, 1], dtype=np.float32)
+        t_sec = np.asarray(enc["t_sec"], dtype=np.float32)
+        dur_sec = np.asarray(enc["dur_sec"], dtype=np.float32)
+
+        def _run_v4_edges(eu: np.ndarray, ev: np.ndarray, rel: np.ndarray, is_intra_val: float) -> np.ndarray:
+            lg = pair_sess.run(
+                None,
+                {
+                    "h_u": np.ascontiguousarray(h_np[eu], dtype=np.float32),
+                    "h_v": np.ascontiguousarray(h_np[ev], dtype=np.float32),
+                    "rel": np.ascontiguousarray(rel, dtype=np.float32),
+                    "pos_u": np.ascontiguousarray(pos[eu], dtype=np.float32),
+                    "pos_v": np.ascontiguousarray(pos[ev], dtype=np.float32),
+                    "midi_u": np.ascontiguousarray(midis[eu], dtype=np.int64),
+                    "midi_v": np.ascontiguousarray(midis[ev], dtype=np.int64),
+                    "blk_u": np.ascontiguousarray(blk[eu], dtype=np.float32),
+                    "blk_v": np.ascontiguousarray(blk[ev], dtype=np.float32),
+                    "t_u": np.ascontiguousarray(t_sec[eu], dtype=np.float32),
+                    "t_v": np.ascontiguousarray(t_sec[ev], dtype=np.float32),
+                    "is_intra": np.array([is_intra_val], dtype=np.float32),
+                },
+            )[0]
+            return to_pmi_matrix_np(lg) / float(temp)
+
+        vp = _run_v4_edges(voice_u, voice_v, v_rel, 0.0) if nv > 0 else None
+        ip = _run_v4_edges(intra_u, intra_v, i_rel, 1.0) if ni > 0 else None
+        return vp, ip
 
     if nv > 0 and ni > 0:
         all_u = np.concatenate([voice_u, intra_u])
@@ -581,6 +660,9 @@ class OnnxEnsembleServiceState:
                 "other_hand_notes": hand_req.other_hand_notes,
             }
             base_enc = encode_sequence(ex)
+            hu_e, hv_e = extract_held_edges_np(base_enc["t_sec"], base_enc["dur_sec"], base_enc["slice_ids"])
+            base_enc["held_u"] = hu_e
+            base_enc["held_v"] = hv_e
             with self._lock:
                 self._feat_cache[score_key] = base_enc
                 if len(self._feat_cache) > CACHE_CAPACITY:
@@ -628,7 +710,8 @@ class OnnxEnsembleServiceState:
                 scaled = lift_25_to_125_np(scaled)
             lg_total += wn * scaled
             if pr_sess is not None:
-                vp, ip = _score_pairs_onnx(pr_sess, h_np, voice_u, voice_v, v_rel, intra_u, intra_v, i_rel, temp)
+                pmode = str(entry.get("pair_mode", "v2"))
+                vp, ip = _score_pairs_onnx(pr_sess, h_np, enc, v_rel, i_rel, temp, pair_mode=pmode)
                 if vp is not None:
                     vp_total += wn * vp
                 if ip is not None:
@@ -739,18 +822,17 @@ class OnnxEnsembleServiceState:
                     pr_sess = self._open_session(self.onnx_dir / pr_file)
                     t_load_total += time.perf_counter() - tl1
 
+                    pmode = str(entry.get("pair_mode", "v2"))
                     for h_item, h_np in zip(active_hands, hs_per_hand):
                         enc = h_item["enc"]
                         vp, ip = _score_pairs_onnx(
                             pr_sess,
                             h_np,
-                            enc["voice_u"],
-                            enc["voice_v"],
+                            enc,
                             h_item["v_rel"],
-                            enc["intra_u"],
-                            enc["intra_v"],
                             h_item["i_rel"],
                             temp,
+                            pair_mode=pmode,
                         )
                         if vp is not None:
                             h_item["vp_total"] += wn * vp
@@ -864,6 +946,9 @@ class EnsembleServiceState:
                 "other_hand_notes": hand_req.other_hand_notes,
             }
             base_enc = encode_sequence(ex)
+            hu_e, hv_e = extract_held_edges_np(base_enc["t_sec"], base_enc["dur_sec"], base_enc["slice_ids"])
+            base_enc["held_u"] = hu_e
+            base_enc["held_v"] = hv_e
             with self._lock:
                 self._feat_cache[score_key] = base_enc
                 if len(self._feat_cache) > CACHE_CAPACITY:
@@ -884,8 +969,11 @@ class EnsembleServiceState:
 
         import torch
         from models import compute_motor_state_features
+        from models.v4_architectures import V4FingeringBase
         from predict_eval import blend_ar_marginals_np
+        from predict_eval_v4 import _score_v4_edges
         from train import predict_full_sequence
+        from train_v4 import predict_v4_sequence
 
         score_key, enc, anc_ord = self._get_or_encode(hand_req)
         anc_key = _sha_json(hand_req.anchors or [])
@@ -912,10 +1000,29 @@ class EnsembleServiceState:
             vv_t = torch.from_numpy(voice_v).to(self.device) if len(voice_u) > 0 else None
             iu_t = torch.from_numpy(intra_u).to(self.device) if len(intra_u) > 0 else None
             iv_t = torch.from_numpy(intra_v).to(self.device) if len(intra_u) > 0 else None
+            v4_style_id = int(self.manifest.get("style_id", 0))
+            has_v4 = any(isinstance(m, V4FingeringBase) for m, _, _ in self.base_models)
+            if has_v4:
+                black_t = torch.from_numpy(enc["x"][:, 1]).to(self.device)
+                bpos_t = torch.from_numpy(enc["pos"]).to(self.device)
+                bmid_t = torch.from_numpy(enc["midis"]).to(self.device)
+                bt_t = torch.from_numpy(enc["t_sec"]).to(self.device)
+                bdur_t = torch.from_numpy(enc["dur_sec"]).to(self.device)
+                if "held_u" not in enc:
+                    hu_e, hv_e = extract_held_edges_np(enc["t_sec"], enc["dur_sec"], enc["slice_ids"])
+                    enc = {**enc, "held_u": hu_e, "held_v": hv_e}
 
             def add_pair_scores(model: Any, h_np: np.ndarray, weight: float, temp: float) -> None:
                 nonlocal vp_total, ip_total
                 h_t = torch.from_numpy(h_np).to(self.device)
+                if isinstance(model, V4FingeringBase):
+                    if len(voice_u) > 0:
+                        vp = _score_v4_edges(model, model.voice_pair_head, h_t, bpos_t, bmid_t, bt_t, bdur_t, black_t, voice_u, voice_v, False, False, self.device)
+                        vp_total += weight * (to_pmi_matrix_np(vp) / temp)
+                    if len(intra_u) > 0:
+                        ip = _score_v4_edges(model, model.intra_pair_head, h_t, bpos_t, bmid_t, bt_t, bdur_t, black_t, intra_u, intra_v, True, False, self.device)
+                        ip_total += weight * (to_pmi_matrix_np(ip) / temp)
+                    return
                 if vu_t is not None and vv_t is not None and v_rel_t is not None:
                     vp = model.heads.score_pairs(h_t[vu_t], h_t[vv_t], v_rel_t).float().cpu().numpy()
                     vp_total += weight * (to_pmi_matrix_np(vp) / temp)
@@ -926,8 +1033,17 @@ class EnsembleServiceState:
             w_sum = sum(w for _, w, _ in self.base_models)
             for model, w, temp in self.base_models:
                 wn = w / w_sum
-                m_tta = self.use_tta and getattr(model, "use_tta_default", True)
-                h_np, lg_np = predict_full_sequence(model, enc, self.device, tta=m_tta)
+                if isinstance(model, V4FingeringBase):
+                    v4_out = predict_v4_sequence(
+                        model, enc, self.device,
+                        style_id=v4_style_id,
+                        disentangle_hand_role=bool(getattr(model, "use_hand_role", True)),
+                        tta_weight=0.0,
+                    )
+                    h_np, lg_np = v4_out["h"], v4_out["crf_logits"]
+                else:
+                    m_tta = self.use_tta and getattr(model, "use_tta_default", True)
+                    h_np, lg_np = predict_full_sequence(model, enc, self.device, tta=m_tta)
                 scaled = lg_np / temp
                 if ens_order == 2 and scaled.shape[-1] == 25:
                     scaled = lift_25_to_125_np(scaled)

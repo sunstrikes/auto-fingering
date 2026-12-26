@@ -1,5 +1,6 @@
 import type { Finger, NoteEvent, ScoreDocument } from "../domain/types";
 import {
+  disposeXmlDocument,
   hasMaterializedXmlDom,
   parseMusicXmlDomIndex,
   type XmlDomDeps,
@@ -9,8 +10,7 @@ import { createNsElement, findDirectChild } from "./xmlHelpers";
 const POST_NOTATIONS_TAGS = new Set(["lyric", "play", "listen"]);
 
 function findPrimaryFingering(technicalEl: Element): Element | null {
-  for (let i = 0; i < technicalEl.children.length; i++) {
-    const child = technicalEl.children[i];
+  for (let child = technicalEl.firstElementChild; child; child = child.nextElementSibling) {
     if (child.localName !== "fingering" && child.tagName !== "fingering") {
       continue;
     }
@@ -33,8 +33,7 @@ function insertNotationsInXsdOrder(xmlDoc: Document, noteEl: Element): Element {
 
   const notationsEl = createNsElement(xmlDoc, "notations");
   let insertBeforeEl: Element | null = null;
-  for (let i = 0; i < noteEl.children.length; i++) {
-    const child = noteEl.children[i];
+  for (let child = noteEl.firstElementChild; child; child = child.nextElementSibling) {
     if (POST_NOTATIONS_TAGS.has(child.localName)) {
       insertBeforeEl = child;
       break;
@@ -135,7 +134,7 @@ function applyFingeringsToDom(
   }
 }
 
-function serializeXmlDom(xmlDoc: Document, xmlDeclaration: string, deps?: XmlDomDeps): string {
+export function serializeXmlDom(xmlDoc: Document, xmlDeclaration: string, deps?: XmlDomDeps): string {
   const SerializerCtor = deps?.XMLSerializer ?? globalThis.XMLSerializer;
   if (!SerializerCtor) {
     throw new Error("XMLSerializer is not available in this environment.");
@@ -194,15 +193,21 @@ export function writeFingeringsToXml(
       scoreDoc.rawXmlText,
       deps
     );
-    applyFingeringsToDom(
-      xmlDoc,
-      noteElementsByUid,
-      originalFingeringByUid,
-      scoreDoc.noteEvents,
-      fingerByNoteUid,
-      options
-    );
-    return serializeXmlDom(xmlDoc, scoreDoc.xmlDeclaration, deps);
+    try {
+      applyFingeringsToDom(
+        xmlDoc,
+        noteElementsByUid,
+        originalFingeringByUid,
+        scoreDoc.noteEvents,
+        fingerByNoteUid,
+        options
+      );
+      return serializeXmlDom(xmlDoc, scoreDoc.xmlDeclaration, deps);
+    } finally {
+      noteElementsByUid.clear();
+      originalFingeringByUid.clear();
+      disposeXmlDocument(xmlDoc);
+    }
   }
 
   writeFingeringsToScore(scoreDoc, fingerByNoteUid, options);

@@ -870,9 +870,12 @@ export default function App({
               repairPanelOpen={scoreCtrl.repairPanelOpen}
               setRepairPanelOpen={scoreCtrl.setRepairPanelOpen}
               isApplyingRepair={scoreCtrl.isApplyingRepair}
+              repairProgress={scoreCtrl.repairProgress}
               onLocateRepairSuggestion={scoreCtrl.handleLocateRepairSuggestion}
               onApplyRepairOption={(s, opt) => void scoreCtrl.handleApplyRepairOption(s, opt)}
               onApplyAllRepairs={(items) => void scoreCtrl.handleApplyAllRepairs(items)}
+              onForceCascadeRepairs={(items) => void scoreCtrl.handleForceCascadeRepairs(items)}
+              onCancelRepair={scoreCtrl.handleCancelRepair}
               onDismissRepair={scoreCtrl.handleDismissRepair}
               isFreeMode={guided.studioMode === "free"}
               freeAcousticState={playback.freeAcousticState}

@@ -17,10 +17,14 @@ import { computeSourceFingeringHash } from "./sourceFingeringHash";
 import { computeMeasureHashes } from "../domain/measureHashes";
 import { makeScoreCoord } from "../domain/scoreCoord";
 import {
+  disposeXmlDocument,
   findDirectChild as firstDirectChild,
   findDirectChildren as directChildrenByTag,
+  findXmlParserError,
   textOfDirectChild as textOfChild,
 } from "./xmlHelpers";
+
+export { disposeXmlDocument };
 
 export interface XmlDomDeps {
   DOMParser?: typeof DOMParser;
@@ -35,6 +39,11 @@ export interface ParseMusicXmlOptions extends XmlDomDeps {
    * accessing `scoreDoc.xmlDoc` or `scoreDoc.noteElementsByUid` lazily re-parses from `rawXmlText`.
    */
   retainXmlDom?: boolean;
+  /**
+   * Internal flag indicating whether the returned ScoreDocument owns `xmlDoc` and may
+   * dispose it when `retainXmlDom` is false or `releaseScoreXmlDom` is called.
+   */
+  ownsXmlDoc?: boolean;
 }
 
 export interface ScoreXmlDomIndex {
@@ -79,12 +88,15 @@ export function parseMusicXmlDomIndex(xmlText: string, deps?: XmlDomDeps): Score
   }
   const parser = new ParserCtor();
   const xmlDoc = parser.parseFromString(xmlText, "application/xml");
-  const parserError = xmlDoc.querySelector("parsererror");
+  const parserError = findXmlParserError(xmlDoc);
   if (parserError) {
-    throw new Error(`Invalid MusicXML: ${parserError.textContent?.trim() ?? "XML parse error"}`);
+    const msg = parserError.textContent?.trim() ?? "XML parse error";
+    disposeXmlDocument(xmlDoc);
+    throw new Error(`Invalid MusicXML: ${msg}`);
   }
   const root = xmlDoc.documentElement;
   if (!root || root.localName !== "score-partwise") {
+    disposeXmlDocument(xmlDoc);
     throw new Error("Only <score-partwise> MusicXML documents are supported.");
   }
 
@@ -97,8 +109,7 @@ export function parseMusicXmlDomIndex(xmlText: string, deps?: XmlDomDeps): Score
     const partId = part.getAttribute("id") ?? `P${partIndex + 1}`;
     const measures = directChildrenByTag(part, "measure");
     measures.forEach((measure, measureIndex) => {
-      for (let i = 0; i < measure.children.length; i++) {
-        const child = measure.children[i];
+      for (let child = measure.firstElementChild; child; child = child.nextElementSibling) {
         if (child.localName !== "note") continue;
         if (firstDirectChild(child, "rest") !== null) continue;
         if (firstDirectChild(child, "pitch") === null) continue;
@@ -495,11 +506,31 @@ export function parseMusicXml(xmlText: string, deps?: ParseMusicXmlOptions): Sco
     throw new Error("DOMParser is not available in this environment.");
   }
 
-  const xmlDeclaration = extractXmlDeclaration(xmlText);
   const parser = new ParserCtor();
   const xmlDoc = parser.parseFromString(xmlText, "application/xml");
+  try {
+    return parseMusicXmlFromDoc(xmlDoc, xmlText, {
+      ...deps,
+      ownsXmlDoc: true,
+    });
+  } catch (err) {
+    disposeXmlDocument(xmlDoc);
+    throw err;
+  }
+}
 
-  const parserError = xmlDoc.querySelector("parsererror");
+/**
+ * Extracts a ScoreDocument directly from an already-parsed XML Document without
+ * running DOMParser again. Callers that own `xmlDoc` keep `ownsXmlDoc` false (default)
+ * so this function does not dispose their working DOM.
+ */
+export function parseMusicXmlFromDoc(
+  xmlDoc: Document,
+  xmlText: string,
+  deps?: ParseMusicXmlOptions
+): ScoreDocument {
+  const xmlDeclaration = extractXmlDeclaration(xmlText);
+  const parserError = findXmlParserError(xmlDoc);
   if (parserError) {
     throw new Error(`Invalid MusicXML: ${parserError.textContent?.trim() ?? "XML parse error"}`);
   }
@@ -557,7 +588,10 @@ export function parseMusicXml(xmlText: string, deps?: ParseMusicXmlOptions): Sco
 
   const isSingleStaff = totalStaves === 1;
   const globalLcm = computeDivisionsLcm(parts);
-  const titleEl = root.querySelector("work > work-title") ?? root.querySelector("movement-title");
+  const workEl = firstDirectChild(root, "work");
+  const titleEl =
+    (workEl ? firstDirectChild(workEl, "work-title") : null) ??
+    firstDirectChild(root, "movement-title");
   const title = titleEl?.textContent?.trim() || "Untitled Score";
 
   let defaultSingleStaffHand: Hand = "RH";
@@ -645,8 +679,7 @@ export function parseMusicXml(xmlText: string, deps?: ParseMusicXmlOptions): Sco
       let lastGraceOrder = 0;
       const restEndByVoice = new Map<string, number>();
 
-      for (let i = 0; i < measure.children.length; i++) {
-        const child = measure.children[i];
+      for (let child = measure.firstElementChild; child; child = child.nextElementSibling) {
         const tag = child.localName;
 
         if (tag === "attributes") {
@@ -712,7 +745,13 @@ export function parseMusicXml(xmlText: string, deps?: ParseMusicXmlOptions): Sco
             }
           }
         } else if (tag === "direction") {
-          const sound = child.querySelector("sound[tempo]");
+          let sound: Element | null = null;
+          for (let dChild = child.firstElementChild; dChild; dChild = dChild.nextElementSibling) {
+            if (dChild.localName === "sound" && dChild.hasAttribute("tempo")) {
+              sound = dChild;
+              break;
+            }
+          }
           if (sound) {
             const tempoAttr = sound.getAttribute("tempo");
             const parsedTempo = tempoAttr ? Number.parseFloat(tempoAttr) : NaN;
@@ -1230,19 +1269,31 @@ export function parseMusicXml(xmlText: string, deps?: ParseMusicXmlOptions): Sco
     DOMParser: deps?.DOMParser,
     XMLSerializer: deps?.XMLSerializer,
   };
+  const ownsXmlDoc = Boolean(deps?.ownsXmlDoc);
+  let cacheOwned = ownsXmlDoc;
   const slot: LazyXmlDomSlot = {
     cache: deps?.retainXmlDom
       ? { xmlDoc, noteElementsByUid, originalFingeringByUid }
       : null,
     release: () => {
-      slot.cache = null;
+      if (slot.cache) {
+        const cachedDoc = slot.cache.xmlDoc;
+        slot.cache.noteElementsByUid.clear();
+        slot.cache.originalFingeringByUid.clear();
+        slot.cache = null;
+        if (cacheOwned) {
+          disposeXmlDocument(cachedDoc);
+        }
+      }
+      cacheOwned = false;
     },
   };
   lazyXmlDomSlots.set(score, slot);
 
   const ensureDom = (): ScoreXmlDomIndex => {
     if (!slot.cache) {
-      slot.cache = parseMusicXmlDomIndex(xmlText, domDeps);
+      slot.cache = parseMusicXmlDomIndex(score.rawXmlText ?? xmlText, domDeps);
+      cacheOwned = true;
     }
     return slot.cache;
   };
@@ -1278,5 +1329,13 @@ export function parseMusicXml(xmlText: string, deps?: ParseMusicXmlOptions): Sco
     measureStructuralMeta[i].measureHash = hash;
   });
   score.sourceFingeringHash = computeSourceFingeringHash(score, allFingeringsByUid);
+  allFingeringsByUid.clear();
+  if (!deps?.retainXmlDom) {
+    noteElementsByUid.clear();
+    originalFingeringByUid.clear();
+    if (ownsXmlDoc) {
+      disposeXmlDocument(xmlDoc);
+    }
+  }
   return score;
 }

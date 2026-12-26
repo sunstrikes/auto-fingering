@@ -166,13 +166,22 @@ export interface ScoreRepairOption {
   edits: ScoreRepairNoteEdit[];
 }
 
+export interface ScoreRepairHeldTarget {
+  midi: number;
+  onsetTick: number;
+  endTick: number;
+}
+
 export interface ScoreRepairSuggestion {
   repairId: string;
   measureIndex: number;
   sliceId: string;
   hand: Hand;
   onsetTick: number;
+  isGrace?: boolean;
+  graceOrder?: number;
   issueKind: ScoreRepairIssueKind;
+  heldTarget?: ScoreRepairHeldTarget;
   summary: string;
   maxSemitones: number;
   options: ScoreRepairOption[];

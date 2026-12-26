@@ -40,6 +40,7 @@ def partial_crf_25_loss(
     valid_mask: torch.Tensor,
     noise: torch.Tensor | float = 0.003,
     sample_weights: torch.Tensor | None = None,
+    all_valid: bool = False,
 ) -> torch.Tensor:
     """
     Unified V2.3 partial-label linear-chain CRF NLL in FP32 using parallel tree-reduction.
@@ -62,7 +63,7 @@ def partial_crf_25_loss(
 
     scores = logits - logits.detach().amax(-1, keepdim=True)
     v = scores.exp().reshape(B, T, 5, 5)
-    if (~valid_mask).any():
+    if not all_valid:
         eye = torch.eye(5, device=v.device, dtype=v.dtype).view(1, 1, 5, 5)
         v = torch.where((~valid_mask).unsqueeze(-1).unsqueeze(-1), eye, v)
 
@@ -76,11 +77,12 @@ def partial_crf_25_loss(
     log_scale = factors.new_zeros(2 * B)
     while factors.shape[1] > 1:
         factors = factors[:, ::2] @ factors[:, 1::2]
-        scale = factors.sum((-2, -1)).clamp_min(1e-30)
+        scale = factors.sum((-2, -1)).detach().clamp_min(1e-30)
         log_scale = log_scale + scale.log().sum(1)
         factors = factors / scale[..., None, None]
 
-    total_z, obs_z = log_scale.chunk(2)
+    final_sum = factors[:, 0].sum((-2, -1)).clamp_min(1e-30)
+    total_z, obs_z = (log_scale + final_sum.log()).chunk(2)
     per_ex_loss = total_z - obs_z
     per_ex_cnt = torch.count_nonzero((y > 0) & valid_mask, dim=1).float()
     if sample_weights is not None:
@@ -90,17 +92,15 @@ def partial_crf_25_loss(
     return per_ex_loss[per_ex_cnt > 0].sum() / denom
 
 
-def partial_crf_125_loss(
+def _partial_crf_125_loss_logspace(
     logits: torch.Tensor,
     y: torch.Tensor,
     valid_mask: torch.Tensor,
     noise: torch.Tensor | float = 0.003,
     sample_weights: torch.Tensor | None = None,
+    all_valid: bool = False,
 ) -> torch.Tensor:
-    """
-    Exact 2nd-order 125-dim trigram partial-label CRF NLL in FP32.
-    logits: (B, T, 125) reshaped as (B, T, 5, 5, 5) indexing [f_{t-2}, f_{t-1}, f_t].
-    """
+    """Reference serial log-space 2nd-order 125-dim trigram partial-label CRF NLL in FP32."""
     logits = logits.float()
     B, T, _ = logits.shape
 
@@ -126,12 +126,76 @@ def partial_crf_125_loss(
     for t in range(1, T):
         cand = alpha.unsqueeze(-1) + s2[:, t]
         nxt = torch.logsumexp(cand, dim=1) + lo2[:, t].unsqueeze(1)
-        if not val2[:, t].all():
-            alpha = torch.where(val2[:, t].view(2 * B, 1, 1), nxt, alpha)
-        else:
-            alpha = nxt
+        alpha = nxt if all_valid else torch.where(val2[:, t].view(2 * B, 1, 1), nxt, alpha)
 
     log_z_both = torch.logsumexp(alpha, dim=(1, 2))
+    total_z, obs_z = log_z_both.chunk(2)
+    per_ex_loss = total_z - obs_z
+    per_ex_cnt = torch.count_nonzero((y > 0) & valid_mask, dim=1).float()
+    if sample_weights is not None:
+        w = sample_weights.float().view(B) * (per_ex_cnt > 0).float()
+        return (per_ex_loss * w).sum() / (per_ex_cnt * w).sum().clamp_min(1.0)
+    denom = per_ex_cnt.sum().clamp_min(1.0)
+    return per_ex_loss[per_ex_cnt > 0].sum() / denom
+
+
+def partial_crf_125_loss(
+    logits: torch.Tensor,
+    y: torch.Tensor,
+    valid_mask: torch.Tensor,
+    noise: torch.Tensor | float = 0.003,
+    sample_weights: torch.Tensor | None = None,
+    all_valid: bool = False,
+) -> torch.Tensor:
+    """
+    Exact 2nd-order 125-dim trigram partial-label CRF NLL in FP32 using O(log T)
+    parallel 25x25 tree-reduction (zero per-step CUDA syncs).
+    logits: (B, T, 125) reshaped as (B, T, 5, 5, 5) indexing [f_{t-2}, f_{t-1}, f_t].
+    """
+    logits = logits.float()
+    B, T, _ = logits.shape
+
+    obs = F.one_hot(y.clamp(0, 5), num_classes=6)[:, :, 1:].float()
+    if isinstance(noise, torch.Tensor):
+        eps = noise.float().view(B, 1, 1)
+    else:
+        eps = float(noise)
+    unlabeled_or_pad = ((y == 0) | (~valid_mask)).unsqueeze(-1)
+    obs_prob = torch.where(unlabeled_or_pad, 1.0, eps + (1.0 - eps) * obs)
+
+    scores = logits - logits.detach().amax(dim=-1, keepdim=True)
+    v = scores.exp().reshape(B, T, 5, 5, 5)
+    v_obs = v * obs_prob[:, :, None, None, :]
+    v2 = torch.cat([v, v_obs], dim=0)  # (2B, T, 5, 5, 5)
+
+    if T == 1:
+        log_z_both = v2[:, 0].sum(dim=(1, 2, 3)).clamp_min(1e-30).log()
+    else:
+        tm = T - 1
+        eye25 = torch.eye(25, device=logits.device, dtype=torch.float32)
+        M = logits.new_zeros((2 * B, tm, 5, 5, 5, 5))
+        b_idx = torch.arange(5, device=logits.device)
+        M[:, :, :, b_idx, b_idx, :] = v2[:, 1:]
+        M = M.reshape(2 * B, tm, 25, 25)
+        if not all_valid:
+            val2 = torch.cat([valid_mask[:, 1:], valid_mask[:, 1:]], dim=0)
+            M = torch.where(val2[:, :, None, None], M, eye25.view(1, 1, 25, 25))
+
+        padded = 1 << max(0, (tm - 1).bit_length())
+        if padded > tm:
+            M = torch.cat([M, eye25.expand(2 * B, padded - tm, 25, 25)], dim=1)
+
+        log_scale = logits.new_zeros(2 * B)
+        while M.shape[1] > 1:
+            M = M[:, ::2] @ M[:, 1::2]
+            scale = M.amax(dim=(-2, -1)).detach().clamp_min(1e-30)
+            log_scale = log_scale + scale.log().sum(1)
+            M = M / scale[..., None, None]
+
+        alpha0 = v2[:, 0].sum(dim=1).reshape(2 * B, 1, 25)
+        final = (alpha0 @ M[:, 0]).sum(dim=(-2, -1)).clamp_min(1e-30)
+        log_z_both = log_scale + final.log()
+
     total_z, obs_z = log_z_both.chunk(2)
     per_ex_loss = total_z - obs_z
     per_ex_cnt = torch.count_nonzero((y > 0) & valid_mask, dim=1).float()

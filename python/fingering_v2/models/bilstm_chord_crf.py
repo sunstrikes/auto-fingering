@@ -152,9 +152,13 @@ class BiLSTMChordCRF(nn.Module):
         pos: torch.Tensor,
         slice_ids: torch.Tensor,
         valid_mask: torch.Tensor,
+        lengths: torch.Tensor | None = None,
+        all_valid: bool | None = None,
     ) -> torch.Tensor:
-        all_valid = bool(valid_mask.all().item())
-        lengths = None if all_valid else valid_mask.sum(dim=1).clamp_min(1).cpu()
+        if all_valid is None:
+            all_valid = bool(valid_mask.all().item())
+        if not all_valid and lengths is None:
+            lengths = valid_mask.sum(dim=1).clamp_min(1).cpu()
         if self.use_top_attn:
             h = self.in_proj(x)
             for blk in self.blocks:
@@ -185,7 +189,116 @@ class BiLSTMChordCRF(nn.Module):
         slice_ids: torch.Tensor,
         valid_mask: torch.Tensor,
         dur_sec: torch.Tensor | None = None,
+        lengths: torch.Tensor | None = None,
+        all_valid: bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        h = self.encode(x, pos, slice_ids, valid_mask)
+        h = self.encode(x, pos, slice_ids, valid_mask, lengths=lengths, all_valid=all_valid)
         crf_logits = self.heads.forward_crf(h)
         return h, crf_logits
+
+
+class SliceContextGate(nn.Module):
+    """Inject a chord-only leave-one-out same-onset context residual.
+
+    Notes in one onset slice are contiguous by construction.  Leave-one-out
+    segment aggregation gives every chord note the mean of its *partner* notes
+    without materialising a ``T x T`` attention matrix.  Single-note slices
+    (``count == 1``) are strictly masked to zero so monophonic passages remain
+    exact-invariant, and zero-initialising the output projection guarantees an
+    exact identity at step 0 while providing full-strength step-1 gradients.
+    """
+
+    def __init__(self, repr_dim: int, dropout: float = 0.25):
+        super().__init__()
+        self.repr_dim = int(repr_dim)
+        self.norm_h = nn.LayerNorm(self.repr_dim)
+        self.norm_other = nn.LayerNorm(self.repr_dim)
+        mid = max(64, self.repr_dim // 4)
+        self.mlp = nn.Sequential(
+            nn.Linear(self.repr_dim * 3, mid),
+            nn.SiLU(),
+            nn.Dropout(min(0.25, float(dropout))),
+            nn.Linear(mid, self.repr_dim),
+        )
+        # Exact identity at construction without a zero-scalar gradient saddle.
+        nn.init.zeros_(self.mlp[-1].weight)
+        nn.init.zeros_(self.mlp[-1].bias)
+
+    @staticmethod
+    def _segment_other_mean(
+        h: torch.Tensor, slice_ids: torch.Tensor, valid_mask: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return (leave-one-out partner mean [B, T, D], is_chord_mask [B, T, 1])."""
+        B, T, D = h.shape
+        sid = (slice_ids - slice_ids[:, :1]).clamp_min(0).clamp_max(T - 1)
+        batch_offsets = torch.arange(B, device=h.device, dtype=torch.long)[:, None] * T
+        flat_idx = (sid + batch_offsets).reshape(-1)
+        flat_valid = valid_mask.reshape(-1)
+        flat_valid_f = flat_valid.to(h.dtype)
+        flat_h = h.reshape(B * T, D)
+        masked_h = flat_h * flat_valid_f[:, None]
+
+        sums = h.new_zeros((B * T, D))
+        sums.scatter_add_(0, flat_idx.unsqueeze(-1).expand(-1, D), masked_h)
+        counts = h.new_zeros(B * T)
+        counts.scatter_add_(0, flat_idx, flat_valid_f)
+
+        c_note = counts.index_select(0, flat_idx)
+        s_note = sums.index_select(0, flat_idx)
+        is_chord = ((c_note > 1.5) & flat_valid).to(h.dtype).view(B, T, 1)
+        other_mean = ((s_note - masked_h) / (c_note - 1.0).clamp_min(1.0)[:, None]).view(B, T, D)
+        return other_mean, is_chord
+
+    def forward(self, h: torch.Tensor, slice_ids: torch.Tensor, valid_mask: torch.Tensor) -> torch.Tensor:
+        other_mean, is_chord = self._segment_other_mean(h, slice_ids, valid_mask)
+        h_n = self.norm_h(h)
+        o_n = self.norm_other(other_mean)
+        feat = torch.cat([h_n, o_n, h_n - o_n], dim=-1)
+        return self.mlp(feat) * is_chord
+
+
+class SliceContextBiLSTMCRF(BiLSTMChordCRF):
+    """BiLSTM CRF with an explicit chord-only same-onset context residual.
+
+    This is a separate adapter so existing ``bilstm`` checkpoints and their
+    ONNX export path remain unchanged.  It uses the same forward interface and
+    can be trained or fine-tuned through the regular model factory.
+    """
+
+    def __init__(
+        self,
+        in_dim: int,
+        d_model: int = 128,
+        n_layers: int = 2,
+        n_heads: int = 8,
+        dropout: float = 0.35,
+        drop_path: float = 0.08,
+        local_window: int = 32,
+        crf_order: int = 1,
+        use_head_norm: bool = True,
+    ):
+        super().__init__(
+            in_dim=in_dim,
+            d_model=d_model,
+            n_layers=n_layers,
+            n_heads=n_heads,
+            dropout=dropout,
+            drop_path=drop_path,
+            local_window=local_window,
+            crf_order=crf_order,
+            use_top_attn=False,
+            use_head_norm=use_head_norm,
+        )
+        self.slice_context = SliceContextGate(self.repr_dim, dropout=dropout)
+
+    def encode(
+        self,
+        x: torch.Tensor,
+        pos: torch.Tensor,
+        slice_ids: torch.Tensor,
+        valid_mask: torch.Tensor,
+        lengths: torch.Tensor | None = None,
+        all_valid: bool | None = None,
+    ) -> torch.Tensor:
+        h = super().encode(x, pos, slice_ids, valid_mask, lengths=lengths, all_valid=all_valid)
+        return h + self.slice_context(h, slice_ids, valid_mask)

@@ -9,7 +9,10 @@ import type {
   TransitionCue,
 } from "../domain/types";
 import type { FreeAcousticState } from "../hooks/usePlaybackAndMidi";
-import type { BatchScoreRepairSelection } from "../musicxml/repairWriter";
+import type {
+  BatchScoreRepairProgress,
+  BatchScoreRepairSelection,
+} from "../musicxml/repairWriter";
 import type {
   PracticeAnalyticsState,
   PracticeProgressionEvaluation,
@@ -35,9 +38,12 @@ export interface StudioStatusBarProps {
   repairPanelOpen: boolean;
   setRepairPanelOpen: React.Dispatch<React.SetStateAction<boolean>>;
   isApplyingRepair: boolean;
+  repairProgress?: BatchScoreRepairProgress | null;
   onLocateRepairSuggestion: (suggestion: ScoreRepairSuggestion) => void;
   onApplyRepairOption: (suggestion: ScoreRepairSuggestion, option: ScoreRepairOption) => void;
   onApplyAllRepairs: (items: BatchScoreRepairSelection[]) => void;
+  onForceCascadeRepairs?: (items: BatchScoreRepairSelection[]) => void;
+  onCancelRepair?: () => void;
   onDismissRepair: (repairId: string) => void;
   isFreeMode: boolean;
   freeAcousticState: FreeAcousticState | null;
@@ -81,9 +87,12 @@ export function StudioStatusBar({
   repairPanelOpen,
   setRepairPanelOpen,
   isApplyingRepair,
+  repairProgress = null,
   onLocateRepairSuggestion,
   onApplyRepairOption,
   onApplyAllRepairs,
+  onForceCascadeRepairs,
+  onCancelRepair,
   onDismissRepair,
   isFreeMode,
   freeAcousticState,
@@ -231,15 +240,20 @@ export function StudioStatusBar({
                   hasHighRiskRepair ? "bg-red-500" : "bg-amber-500"
                 }`}
               />
-              乐谱修复建议 {visibleRepairSuggestions.length}
+              {isApplyingRepair && repairProgress
+                ? `已应用 ${repairProgress.appliedCount} 项，剩余约 ${repairProgress.remainingCount} 项`
+                : `乐谱修复建议 ${visibleRepairSuggestions.length}`}
             </button>
             {repairPanelOpen && (
               <ScoreRepairPanel
                 suggestions={visibleRepairSuggestions}
                 isApplying={isApplyingRepair}
+                repairProgress={repairProgress}
                 onLocateSuggestion={onLocateRepairSuggestion}
                 onApplyOption={onApplyRepairOption}
                 onApplyAll={onApplyAllRepairs}
+                onForceCascade={onForceCascadeRepairs}
+                onCancelRepair={onCancelRepair}
                 onDismissSuggestion={onDismissRepair}
                 onClose={() => setRepairPanelOpen(false)}
               />

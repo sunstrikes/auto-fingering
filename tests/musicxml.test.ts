@@ -4,8 +4,10 @@ import { resolve } from "node:path";
 import { JSDOM } from "jsdom";
 import { readMxlContainer } from "../src/musicxml/mxl";
 import {
+  disposeXmlDocument,
   hasMaterializedXmlDom,
   parseMusicXml,
+  parseMusicXmlFromDoc,
   releaseScoreXmlDom,
 } from "../src/musicxml/parser";
 import {
@@ -845,5 +847,55 @@ describe("musicxml pipeline seam: parseMusicXml", () => {
     const v5Notes = m1.filter((n) => n.voice === "5");
     expect(v5Notes).toHaveLength(2);
     expect(v5Notes.every((n) => n.hand === "RH")).toBe(true);
+  });
+
+  it("disposes owned XML DOM trees on release and preserves caller-owned Documents in parseMusicXmlFromDoc", () => {
+    const { DOMParser, XMLSerializer } = createJsdomDom();
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="4.0">
+  <part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes><divisions>1</divisions><clef><sign>G</sign><line>2</line></clef></attributes>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice></note>
+    </measure>
+  </part>
+</score-partwise>`;
+
+    // 1. Retained owned doc detaches root children on releaseScoreXmlDom so jsdom can GC the tree
+    const ownedDoc = parseMusicXml(xml, { DOMParser, retainXmlDom: true });
+    expect(hasMaterializedXmlDom(ownedDoc)).toBe(true);
+    const ownedXmlDoc = ownedDoc.xmlDoc;
+    expect(ownedXmlDoc.documentElement).not.toBeNull();
+    releaseScoreXmlDom(ownedDoc);
+    expect(hasMaterializedXmlDom(ownedDoc)).toBe(false);
+    expect(ownedXmlDoc.documentElement).toBeNull();
+
+    // 2. Caller-owned Document passed to parseMusicXmlFromDoc is NOT disposed on releaseScoreXmlDom
+    const rawDoc = new DOMParser().parseFromString(xml, "application/xml");
+    const borrowed = parseMusicXmlFromDoc(rawDoc, xml, {
+      DOMParser,
+      XMLSerializer,
+      retainXmlDom: true,
+      ownsXmlDoc: false,
+    });
+    expect(borrowed.noteEvents).toHaveLength(1);
+    releaseScoreXmlDom(borrowed);
+    expect(hasMaterializedXmlDom(borrowed)).toBe(false);
+    expect(rawDoc.documentElement).not.toBeNull();
+    disposeXmlDocument(rawDoc);
+    expect(rawDoc.documentElement).toBeNull();
+
+    // 3. Default parseMusicXml + writeFingeringsToXml does not retain a persistent DOM
+    const lightDoc = parseMusicXml(xml, { DOMParser, XMLSerializer });
+    expect(hasMaterializedXmlDom(lightDoc)).toBe(false);
+    const exported = writeFingeringsToXml(
+      lightDoc,
+      { [lightDoc.noteEvents[0].noteUid]: 1 },
+      undefined,
+      { DOMParser, XMLSerializer }
+    );
+    expect(exported).toContain('<fingering placement="above">1</fingering>');
+    expect(hasMaterializedXmlDom(lightDoc)).toBe(false);
   });
 });

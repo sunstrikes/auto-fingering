@@ -27,6 +27,11 @@ from train_ar import load_ar_checkpoint_model
 
 def load_any_checkpoint(ckpt_path: Path, device: torch.device) -> tuple[torch.nn.Module, dict]:
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    if str(ckpt.get("version", "")).startswith("v4"):
+        from predict_eval_v4 import load_v4_or_legacy
+
+        model, ckpt_v4, _ = load_v4_or_legacy(ckpt_path, device)
+        return model, ckpt_v4
     if ckpt.get("config", {}).get("arch") == "armotor":
         return load_ar_checkpoint_model(ckpt_path, device)
     return load_checkpoint_model(ckpt_path, device)

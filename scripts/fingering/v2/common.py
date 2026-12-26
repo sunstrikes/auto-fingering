@@ -42,6 +42,64 @@ def normalize_notes(raw_notes: list[tuple[int, int, int, int]]) -> tuple[list[li
     return notes, labels
 
 
+def cluster_hand_onsets(
+    rows: list[tuple[float, float, int, int]],
+    tick_hz: int = 200,
+    chord_cluster_sec: float = 0.025,
+) -> list[tuple[int, int, int, int]]:
+    """Cluster near-simultaneous performance chord attacks onto a common onset tick."""
+    if not rows:
+        return []
+    clusters: list[list[tuple[float, float, int, int]]] = []
+    for item in sorted(rows, key=lambda r: (r[0], r[2])):
+        onset, _offset, midi, _finger = item
+        if clusters:
+            cur = clusters[-1]
+            c_onset = cur[0][0]
+            c_pitches = {x[2] for x in cur}
+            c_min_off = min(x[1] for x in cur)
+            if (
+                onset - c_onset <= chord_cluster_sec
+                and midi not in c_pitches
+                and onset < c_min_off
+            ):
+                cur.append(item)
+                continue
+        clusters.append([item])
+
+    out: list[tuple[int, int, int, int]] = []
+    for cl in clusters:
+        base_tick = max(0, round(cl[0][0] * tick_hz))
+        for _, offset, midi, finger in cl:
+            dur_tick = max(1, round((offset - cl[0][0]) * tick_hz))
+            out.append((base_tick, dur_tick, midi, finger))
+    return out
+
+
+def mask_nonmonotonic_chords(
+    notes: list[list[int]], labels: list[int], hand: str, tier: int
+) -> list[int]:
+    """For Tier >= 2 motion/video labels, mask chords violating thumb->pinky monotonicity."""
+    if tier <= 1:
+        return labels
+    cleaned = list(labels)
+    i = 0
+    while i < len(notes):
+        j = i + 1
+        while j < len(notes) and notes[j][0] == notes[i][0]:
+            j += 1
+        if j - i >= 2:
+            slice_idxs = list(range(i, j))
+            if hand == "LH":
+                slice_idxs.reverse()
+            assigned = [cleaned[k] for k in slice_idxs if cleaned[k] > 0]
+            if any(b < a for a, b in zip(assigned, assigned[1:])):
+                for k in range(i, j):
+                    cleaned[k] = 0
+        i = j
+    return cleaned
+
+
 def validate_sequence(row: dict) -> None:
     name, hand = row["name"], row["hand"]
     notes, labels = row["notes"], row["labels"]

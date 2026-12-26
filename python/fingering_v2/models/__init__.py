@@ -2,7 +2,7 @@
 
 from .ar_motor_net import AR_MOTOR_DIM, ArMotorNet, beam_search_ar_marginals, compute_exact_ar_motor_features
 from .bigru_conv_crf import BiGRUConvCRF
-from .bilstm_chord_crf import BiLSTMChordCRF
+from .bilstm_chord_crf import BiLSTMChordCRF, SliceContextBiLSTMCRF, SliceContextGate
 from .conformer_crf import ConformerCRF
 from .iterative_refiner import MOTOR_STATE_DIM, IterativeMotorRefiner, compute_motor_state_features
 from .wavenet_crf import WaveNetSliceCRF
@@ -12,6 +12,8 @@ __all__ = [
     "ArMotorNet",
     "BiGRUConvCRF",
     "BiLSTMChordCRF",
+    "SliceContextBiLSTMCRF",
+    "SliceContextGate",
     "ConformerCRF",
     "IterativeMotorRefiner",
     "MOTOR_STATE_DIM",

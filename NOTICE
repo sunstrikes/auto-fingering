@@ -128,3 +128,20 @@ corpus incorporates public note-level and fingered editions from:
    restricted to nonprofit/academic research use. Only trained PyTorch ensemble weights
    and `manifest.json` are hosted in `strike333/auto-fingering-v2`; no raw score
    files, PIG data files, audio, or video are bundled or redistributed.
+
+5. ThumbSet research-only source:
+   ThumbSet, Ramoneda, Jeong, Nakamura, Serra and Miron, "Automatic Piano Fingering
+   from Partially Annotated Scores using Autoregressive Neural Networks", ACM MM 2022.
+   https://zenodo.org/records/6433702
+   ThumbSet is access-restricted and available for nonprofit and academic research.
+   The optional local importer reads the supplied PIG-encoded windows and does not
+   redistribute the archive or derive release weights from it. Its use is gated by
+   the dataset's access and license terms. See `docs/fingering/training-data.md`.
+
+6. SKY-Piano research-only source:
+   SKY-Piano, Bae et al., "SKY-Piano: A Multimodal Piano Performance Dataset",
+   ISMIR 2026. https://huggingface.co/datasets/SKY-Piano/SKY-Piano
+   The dataset is CC BY-NC-ND 4.0 with an additional permission for bona fide
+   research use. The optional importer reads local fingering CSV files after
+   Hugging Face access approval. Raw audio, video and motion files are not
+   redistributed by this repository.

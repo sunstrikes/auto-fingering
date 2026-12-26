@@ -162,7 +162,19 @@ def main() -> None:
     cli.add_argument("--workers", type=int, default=12)
     cli.add_argument("--pig-dir", type=Path, default=None)
     cli.add_argument("--thumbset-dir", type=Path, default=None)
+    cli.add_argument(
+        "--thumbset-max-windows-per-score",
+        type=int,
+        default=32,
+        help="Evenly sampled ThumbSet windows per source score (0 keeps all windows).",
+    )
+    cli.add_argument("--thumbset-min-labels", type=int, default=2)
     cli.add_argument("--skypiano-dir", type=Path, default=None)
+    cli.add_argument(
+        "--skypiano-include-motion-tier-c",
+        action="store_true",
+        help="Keep SKY-Piano motion-derived Tier C labels as noisy supervision.",
+    )
     cli.add_argument("--skip-ranote-extra", action="store_true")
     cli.add_argument("--skip-pdmx", action="store_true")
     cli.add_argument(
@@ -250,8 +262,16 @@ def main() -> None:
     # Gated plug-and-play sources
     candidates.extend(import_pig(args.pig_dir))
     check_pianovidr_access()
-    candidates.extend(import_thumbset(args.thumbset_dir))
-    candidates.extend(import_skypiano(args.skypiano_dir))
+    candidates.extend(
+        import_thumbset(
+            args.thumbset_dir,
+            max_windows_per_score=args.thumbset_max_windows_per_score,
+            min_labels=args.thumbset_min_labels,
+        )
+    )
+    candidates.extend(
+        import_skypiano(args.skypiano_dir, include_motion_tier_c=args.skypiano_include_motion_tier_c)
+    )
 
     # 3. Strict deduplication + eval motif masking + zero-leakage assertion
     final_train, dedup_stats = filter_and_dedup_against_eval(candidates, eval_rows)
