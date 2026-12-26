@@ -50,6 +50,24 @@ flowchart LR
 | Lumikey | 浏览器 Web Worker（约 790 KiB） | 带指法历史的预训练 Transformer |
 | 经典 | 浏览器 Web Worker（零权重） | 纯人体工学代价、重复音型与约束搜索 |
 
+#### V4.0 (`V4-PureReal4`) 性能与物理一致性提升
+
+相比 V2.9 线上四模型集成，V4.0 采用 100% 物理清洗后的真实钢琴家标注（540,836 条标注、95.2 万条显式持音重叠边，零伪标签、零旧教师蒸馏），在二阶 CRF 内原生嵌入离线 28-DoF MuJoCo 3D 手部图谱与 2 阶 Minimum-Jerk 腕部加速度先验，并以无损 FP32 ONNX 打包发布（[GitHub Release `weights-v4.0-onnx`](https://github.com/sunstrikes/auto-fingering/releases/tag/weights-v4.0-onnx) / [HuggingFace `strike333/auto-fingering-v2`](https://huggingface.co/strike333/auto-fingering-v2)）。在相同 TypeScript 求解器权重与固定零域探测配置（`style_id=0`）下，未碰留出集与真实 MuJoCo 闭环实测对比如下：
+
+| 评测基准（标注量） | V2.9 线上集成 | V4.0 (`V4-PureReal4`) | 变化 |
+| --- | ---: | ---: | ---: |
+| `dev_v2` 校准 NLL / 边缘 / Viterbi（8,697） | 0.7937 / 69.96% / 68.39% | **0.7656 / 70.33% / 69.68%** | **-0.0281 NLL / +1.29 pp vit** |
+| `gated31` 跨源留出集 准确率 / 持音撞指（18,944） | 74.86% / 5.11% | **76.06% / 3.82%** | **+1.20 pp / 撞指 -25%** |
+| 未碰 `test_v2` 校准 NLL / 求解器（7,994） | 0.7534 / 71.80% | **0.7289 / 71.98%** | **-0.0245 NLL / +0.18 pp** |
+| 未碰 `test_v2` 细分：跨持音 / 左手 / 5 指 | 63.87% / 74.69% / 78.49% | **65.83% / 75.63% / 80.42%** | **+1.96 / +0.94 / +1.93 pp** |
+| 未碰 `test_v2 --locks` 锁指重算 求解器 / 整手全对（6,038） | 78.68% / 7 | **79.10% / 9** | **+0.42 pp / +2 手** |
+| 未碰 `chopin` 肖邦练习曲 求解器（2,254） | 75.42% | **79.10%** | **+3.68 pp** |
+| 未碰 `mut` 车尔尼/布格缪勒 求解器 / 整手全对（2,047） | 77.09% / 5 | **78.16% / 7** | **+1.07 pp / +2 手** |
+| 未碰 `abc` 留出集 求解器 / 快重指（8,757） | 84.14% / 62 | **86.66% / 31** | **+2.52 pp / 快重指 -50%** |
+| 真实 28-DoF MuJoCo《武昌》3D 穿透碰撞 `Overlap>5mm`（118,377 步） | 8 步 | **0 步** | **3D 碰撞清零** |
+
+推理效率方面，V4.0 去除双倍 TTA 并采用流式零 PyTorch ONNX Runtime，在 4 线程 CPU 上完成 1,224 音《武昌》双手推理仅需 **`1.61s`**（含冷启动加载全流程 `3.13s`，较 CPU PyTorch `6.03s` 快近 2 倍）。
+
 各模型的训练数据来源与留出集评测见 [指法模型、训练与评测](docs/practice-and-fingering.md)。
 
 ### 3D 物理手部模拟（可选）
@@ -235,4 +253,4 @@ docs/              # 架构决策、模型评测、手部模拟与部署文档
 
 本项目基于 [Apache License 2.0](LICENSE) 发布，版权归 sunstrikes 所有，完整第三方署名与数据声明见 [NOTICE](NOTICE)。
 
-浏览器内置乐句模型使用 Mutopia、RANOTE 与 PDMX 去重后的 34,911 个公开谱面指号训练（见 [训练数据来源](docs/fingering/training-data.md)）；可选的本地 V4.0 (`V4-PureReal4`) 集成权重通过 `scripts/fingering/download_weights.py` 按需下载，不随仓库和静态构建分发；可选的 [Lumikey](https://github.com/lumikey/piano-fingering-model) 与 V2.9 权重涉及的 PIG 数据学术来源说明及 `VITE_BUNDLE_PRIOR=0` 构建开关详见 [NOTICE](NOTICE)。
+浏览器内置乐句模型使用 Mutopia、RANOTE 与 PDMX 去重后的 34,911 个公开谱面指号训练（见 [训练数据来源](docs/fingering/training-data.md)）；可选的本地 V4.0 (`V4-PureReal4`) 集成权重通过 `scripts/fingering/download_weights.py` 按需下载，不随仓库和静态构建分发；可选的 [Lumikey](https://github.com/lumikey/piano-fingering-model) 与 V4.0 权重涉及的 PIG 数据学术来源说明及 `VITE_BUNDLE_PRIOR=0` 构建开关详见 [NOTICE](NOTICE)。

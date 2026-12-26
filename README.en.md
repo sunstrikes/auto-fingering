@@ -50,6 +50,24 @@ Switch models under Settings -> Fingering style. When the local high-accuracy se
 | Lumikey | Browser Web Worker (~790 KiB) | Pretrained Transformer with finger history |
 | Classic | Browser Web Worker (0 bytes) | Ergonomic cost model, repeated-pattern folding, and constrained search |
 
+#### V4.0 (`V4-PureReal4`) accuracy & physics improvements
+
+Compared with the V2.9 4-model ensemble, V4.0 trains 100% on physics-cleaned real pianist labels (540,836 labels and 952K explicit active held-overlap edges; zero synthetic pseudo-labels, zero legacy teacher distillation), natively embeds an offline 28-DoF MuJoCo 3D hand atlas plus 2nd-order Minimum-Jerk wrist acceleration inside the 2nd-order CRF, and ships as a lossless FP32 ONNX bundle ([GitHub Release `weights-v4.0-onnx`](https://github.com/sunstrikes/auto-fingering/releases/tag/weights-v4.0-onnx) / [HuggingFace `strike333/auto-fingering-v2`](https://huggingface.co/strike333/auto-fingering-v2)). Under identical TypeScript solver weights and source-agnostic inference (`style_id=0`), untouched holdout and continuous MuJoCo closed-loop results are:
+
+| Benchmark (labels) | V2.9 Prod | V4.0 (`V4-PureReal4`) | Delta |
+| --- | ---: | ---: | ---: |
+| `dev_v2` NLL / marg / Viterbi (8,697) | 0.7937 / 69.96% / 68.39% | **0.7656 / 70.33% / 69.68%** | **-0.0281 NLL / +1.29 pp vit** |
+| `gated31` holdout acc / held-steal (18,944) | 74.86% / 5.11% | **76.06% / 3.82%** | **+1.20 pp / -25% steals** |
+| Untouched `test_v2` NLL / solver (7,994) | 0.7534 / 71.80% | **0.7289 / 71.98%** | **-0.0245 NLL / +0.18 pp** |
+| Untouched `test_v2` slices: `over held` / `LH` / `finger 5` | 63.87% / 74.69% / 78.49% | **65.83% / 75.63% / 80.42%** | **+1.96 / +0.94 / +1.93 pp** |
+| Untouched `test_v2 --locks` solver / whole hands (6,038) | 78.68% / 7 | **79.10% / 9** | **+0.42 pp / +2 hands** |
+| Untouched `chopin` solver (2,254) | 75.42% | **79.10%** | **+3.68 pp** |
+| Untouched `mut` solver / whole hands (2,047) | 77.09% / 5 | **78.16% / 7** | **+1.07 pp / +2 hands** |
+| Untouched `abc` solver / quick-reuse (8,757) | 84.14% / 62 | **86.66% / 31** | **+2.52 pp / -50% quick-reuse** |
+| Real 28-DoF MuJoCo "Wuchang" `Overlap>5mm` (118,377 steps) | 8 steps | **0 steps** | **-100% 3D collisions** |
+
+With single-pass inference (`use_tta=false`) and zero-PyTorch streaming ONNX Runtime, 4-thread CPU inference on the 1,224-note "Wuchang" piece takes **`1.61s`** (`3.13s` end-to-end including cold model loading, nearly 2x faster than CPU PyTorch `6.03s`).
+
 Training corpora, holdout evaluations, and reproduction scripts live in [Fingering models, training, and evaluation](docs/practice-and-fingering.md).
 
 ### Optional 3D physical hand simulation
