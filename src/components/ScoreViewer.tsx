@@ -7,7 +7,7 @@ import type {
   PlaybackFrameChannel,
 } from "../audio/playbackEngine";
 import type { MetronomeBeatEvent } from "../audio/metronome";
-import type { Finger, Hand, NoteEvent, PracticeStep, ScoreCoord, ScoreDocument } from "../domain/types";
+import type { Finger, Hand, NoteEvent, PracticeMode, PracticeStep, ScoreCoord, ScoreDocument } from "../domain/types";
 import type {
   EhsActiveLookaheadPreset,
   EhsController,
@@ -39,6 +39,15 @@ import {
   type MeasureRiskSummary,
 } from "./MarginRiskGutter";
 import type { PopoverAnchorRect } from "./NoteAnchorPopover";
+import {
+  computeStaffLinePosition,
+  layoutGhostWrongNotes,
+  renderGhostWrongNotesIntoGroup,
+  spellMidiInKey,
+  type GhostWrongNoteInput,
+  type StaffClefType,
+  type StaffRenderMetrics,
+} from "./staffWrongNoteOverlay";
 
 export type ScoreLayoutMode = "horizontal" | "page";
 export type ReadingMode = "normal" | "focused" | "unmarked";
@@ -147,6 +156,12 @@ export interface ScoreRendererHandle {
   highlightVariantDiffs?(diffs: VariantDiffCoord[] | null): void;
   highlightSelectedNote?(note: NoteEvent | null): void;
   markPracticeNotes?(notes?: NoteEvent[], hits?: ReadonlySet<number>): void;
+  markPracticeWrongNotes?(
+    step?: PracticeStep,
+    wrongMidis?: ReadonlySet<number>,
+    fadingWrongMidis?: ReadonlySet<number>,
+    practiceMode?: PracticeMode
+  ): void;
   hitTestNoteAtClientPoint?(clientX: number, clientY: number): OsmdNoteHit | null;
   hitTestMeasureAtClientPoint?(clientX: number, clientY: number): number | null;
   getCursorOffsetX?(): number | null;
@@ -1240,6 +1255,176 @@ export function createOsmdScoreRenderer(container: HTMLElement): ScoreRendererHa
       }
     },
 
+    markPracticeWrongNotes(step, wrongMidis, fadingWrongMidis, practiceMode = "both") {
+      clearElementsByAttr("data-studio-wrong-notes");
+      if (!step) return;
+      const inputs: GhostWrongNoteInput[] = [];
+      if (wrongMidis) {
+        for (const midi of wrongMidis) inputs.push({ midi, fading: false });
+      }
+      if (fadingWrongMidis) {
+        for (const midi of fadingWrongMidis) {
+          if (!wrongMidis?.has(midi)) inputs.push({ midi, fading: true });
+        }
+      }
+      if (inputs.length === 0) return;
+      if (
+        activeMeasureRange &&
+        (step.measureIndex < activeMeasureRange.startMeasureIndex ||
+          step.measureIndex > activeMeasureRange.endMeasureIndex)
+      ) {
+        return;
+      }
+
+      const row = osmd.GraphicSheet?.MeasureList?.[step.measureIndex];
+      if (!row || row.length === 0) return;
+
+      const staves: StaffRenderMetrics[] = [];
+      const measureGroupByStaff = new Map<number, SVGGElement>();
+      const fallbackXByStaff = new Map<number, number>();
+
+      for (let staffIdx = 0; staffIdx < row.length; staffIdx++) {
+        const gm = row[staffIdx] as
+          | {
+              getSVGGElement?: () => SVGGElement | undefined;
+              getVFStave?: () => {
+                getYForLine?: (line: number) => number;
+                getSpacingBetweenLines?: () => number;
+                getNoteStartX?: () => number;
+                getX?: () => number;
+              };
+              InitiallyActiveClef?: {
+                ClefType?: number;
+                Line?: number;
+                OctaveOffset?: number;
+              };
+              parentSourceMeasure?: {
+                getKeyInstruction?: (index: number) => { Key?: number } | undefined;
+              };
+            }
+          | undefined;
+        const measureGroup = gm?.getSVGGElement?.();
+        const vfStave = gm?.getVFStave?.();
+        if (!measureGroup || !vfStave?.getYForLine) continue;
+
+        const yTop = vfStave.getYForLine(0);
+        const yBottom = vfStave.getYForLine(4);
+        if (!Number.isFinite(yTop) || !Number.isFinite(yBottom) || yBottom <= yTop) continue;
+        const lineSpacing = (yBottom - yTop) / 4;
+
+        const rawClefType = gm?.InitiallyActiveClef?.ClefType;
+        const clefType: StaffClefType =
+          rawClefType === 1 ? "F" : rawClefType === 2 ? "C" : "G";
+        const defaultClefLine = clefType === "F" ? 4 : clefType === "C" ? 3 : 2;
+        const clefLine =
+          typeof gm?.InitiallyActiveClef?.Line === "number"
+            ? gm.InitiallyActiveClef.Line
+            : defaultClefLine;
+        const clefOctaveOffset =
+          typeof gm?.InitiallyActiveClef?.OctaveOffset === "number"
+            ? gm.InitiallyActiveClef.OctaveOffset
+            : 0;
+        const keyFromOsmd = gm?.parentSourceMeasure?.getKeyInstruction?.(staffIdx)?.Key;
+        let fallbackKeyFifths = 0;
+        const structuralMeta = currentScoreDoc?.measureStructuralMeta;
+        if (structuralMeta) {
+          for (let m = Math.min(step.measureIndex, structuralMeta.length - 1); m >= 0; m--) {
+            const fifths = structuralMeta[m]?.keyFifths;
+            if (typeof fifths === "number" && Number.isFinite(fifths)) {
+              fallbackKeyFifths = fifths;
+              break;
+            }
+          }
+        }
+        const keyFifths =
+          typeof keyFromOsmd === "number" && Number.isFinite(keyFromOsmd)
+            ? keyFromOsmd
+            : fallbackKeyFifths;
+
+        const expectedLinePositions: number[] = [];
+        for (const note of step.expectedNotes) {
+          const noteStaffIdx =
+            row.length <= 1 ? 0 : note.staff === 2 ? 1 : note.staff === 1 ? 0 : note.hand === "LH" ? 1 : 0;
+          if (noteStaffIdx !== staffIdx) continue;
+          const spelled = spellMidiInKey(note.midi, keyFifths);
+          expectedLinePositions.push(
+            computeStaffLinePosition(spelled.diatonicIndex, clefType, clefLine, clefOctaveOffset),
+          );
+        }
+
+        staves.push({
+          staffIndex: staffIdx,
+          yTopLine: yTop,
+          lineSpacing,
+          clefType,
+          clefLine,
+          clefOctaveOffset,
+          keyFifths,
+          expectedLinePositions,
+        });
+        measureGroupByStaff.set(staffIdx, measureGroup);
+        const noteStartX = vfStave.getNoteStartX?.();
+        const staveX = vfStave.getX?.();
+        if (typeof noteStartX === "number" && Number.isFinite(noteStartX)) {
+          fallbackXByStaff.set(staffIdx, noteStartX + lineSpacing * 1.8);
+        } else if (typeof staveX === "number" && Number.isFinite(staveX)) {
+          fallbackXByStaff.set(staffIdx, staveX + lineSpacing * 2.8);
+        }
+      }
+
+      if (staves.length === 0) return;
+
+      // Determine SVG X anchor from current step noteheads, falling back to cursor or stave start.
+      let anchorX: number | null = null;
+      if (practiceNotes === step.expectedNotes && practiceHeads.size > 0) {
+        let sumX = 0;
+        let count = 0;
+        for (const head of practiceHeads.keys()) {
+          const box = getCachedBBox(head);
+          if (box && box.width > 0) {
+            sumX += box.x + box.width / 2;
+            count += 1;
+          }
+        }
+        if (count > 0) anchorX = sumX / count;
+      }
+      if (anchorX === null && osmd.cursor?.cursorElement && !osmd.cursor.Hidden) {
+        const rect = osmd.cursor.cursorElement.getBoundingClientRect();
+        if (rect.width > 0 && osmd.GraphicSheet) {
+          const svgPt = osmd.GraphicSheet.domToSvg(
+            new library.PointF2D(rect.left + rect.width / 2, rect.top + rect.height / 2),
+          );
+          if (Number.isFinite(svgPt.x)) anchorX = svgPt.x;
+        }
+      }
+
+      const layouts = layoutGhostWrongNotes(inputs, practiceMode, step.expectedNotes, staves);
+      if (layouts.length === 0) return;
+
+      const byStaff = new Map<number, typeof layouts>();
+      for (const item of layouts) {
+        const list = byStaff.get(item.staffIndex) ?? [];
+        list.push(item);
+        byStaff.set(item.staffIndex, list);
+      }
+
+      const staffByIndex = new Map(staves.map((s) => [s.staffIndex, s]));
+      for (const [staffIdx, staffLayouts] of byStaff) {
+        const group = measureGroupByStaff.get(staffIdx);
+        const staff = staffByIndex.get(staffIdx);
+        if (!group || !staff) continue;
+        const x = anchorX ?? fallbackXByStaff.get(staffIdx) ?? 32;
+        const layer = renderGhostWrongNotesIntoGroup(
+          container.ownerDocument,
+          group,
+          x,
+          staff.lineSpacing,
+          staffLayouts,
+        );
+        if (layer) trackMarker("data-studio-wrong-notes", layer);
+      }
+    },
+
     highlightSelectedNote(note: NoteEvent | null) {
       if (note === lastSelectedNote) return;
       lastSelectedNote = note;
@@ -1559,6 +1744,7 @@ export function createOsmdScoreRenderer(container: HTMLElement): ScoreRendererHa
       clearElementsByAttr("data-studio-diff-marker", "data-diff-note");
       clearElementsByAttr("data-studio-variant-diff", "data-variant-diff-measure");
       clearElementsByAttr("data-studio-selected-note", "data-selected-note");
+      clearElementsByAttr("data-studio-wrong-notes");
       trackedMarkers.clear();
       container.innerHTML = "";
     },
@@ -1578,6 +1764,9 @@ export interface ScoreViewerProps {
   selectedNoteUid?: string | null;
   practiceStep?: PracticeStep;
   practiceHits?: ReadonlySet<number>;
+  practiceWrongMidis?: ReadonlySet<number>;
+  practiceFadingWrongMidis?: ReadonlySet<number>;
+  practiceMode?: PracticeMode;
   cursorTarget?: CursorSyncTarget | null;
   playbackFrame?: PlaybackFrame | null;
   playbackFrameChannel?: PlaybackFrameChannel | null;
@@ -1637,6 +1826,9 @@ export function ScoreViewer({
   selectedNoteUid = null,
   practiceStep,
   practiceHits,
+  practiceWrongMidis,
+  practiceFadingWrongMidis,
+  practiceMode = "both",
   cursorTarget = null,
   playbackFrame = null,
   playbackFrameChannel = null,
@@ -1952,6 +2144,16 @@ export function ScoreViewer({
     if (!measureGeometry) return;
     rendererRef.current?.markPracticeNotes?.(practiceStep?.expectedNotes, practiceHits);
   }, [measureGeometry, practiceStep, practiceHits]);
+
+  useEffect(() => {
+    if (!measureGeometry) return;
+    rendererRef.current?.markPracticeWrongNotes?.(
+      practiceStep,
+      practiceWrongMidis,
+      practiceFadingWrongMidis,
+      practiceMode,
+    );
+  }, [measureGeometry, practiceStep, practiceWrongMidis, practiceFadingWrongMidis, practiceMode]);
 
   useEffect(() => {
     if (!measureGeometry || !rendererRef.current) return;

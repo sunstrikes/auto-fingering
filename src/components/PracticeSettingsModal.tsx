@@ -547,7 +547,7 @@ export function PracticeSettingsModal({
             <div>
               <div className="font-medium text-slate-900">等待模式绝对严格重置</div>
               <div className="text-[11px] text-slate-500">
-                默认保留已弹对的音。开启后，弹错音会清空当前和弦的命中，需松开所有键重弹。
+                默认需同时按住全部目标音且无错音才放行，松开错音即可继续。开启后，弹错任意音会立即清空当前和弦的命中，需松开所有键重弹。
               </div>
             </div>
             <input

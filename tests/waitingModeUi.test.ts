@@ -353,11 +353,16 @@ describe("<App /> PracticeMode & WaitingMode end-to-end", () => {
     touch(60, "pointercancel");
     expect(key(60).dataset.keyPressed).toBeUndefined();
     expect(key(64).dataset.keyPressed).toBe("true");
-    touch(64, "pointerup");
-    expect(key(64).dataset.keyPressed).toBeUndefined();
+    // Releasing 60 removed it from simultaneous chord hits -> now only 64 is held (1/3)
+    expect(find("step-remaining").textContent).toContain("1/3");
+    // Holding all 3 chord keys together advances cleanly to step 4/4
+    touch(60, "pointerdown");
     touch(48, "pointerdown");
-    touch(48, "pointerup");
     expect(find("step-position").textContent).toContain("4/4");
+    touch(64, "pointerup");
+    touch(60, "pointerup");
+    touch(48, "pointerup");
+    expect(key(64).dataset.keyPressed).toBeUndefined();
   });
 
   it("steps over simultaneous hands together, auditions without scoring, and keeps the waiting cursor aligned", async () => {
@@ -379,6 +384,12 @@ describe("<App /> PracticeMode & WaitingMode end-to-end", () => {
       key.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
       key.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
     });
+    const down = (midi: number) => act(() => {
+      find(`piano-key-${midi}`).dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    });
+    const up = (midi: number) => act(() => {
+      find(`piano-key-${midi}`).dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+    });
     expect(find("step-position")?.textContent).toContain("1/2");
     expect(find("step-current").textContent).toContain("C3");
     expect(find("step-current").textContent).toContain("C4");
@@ -398,7 +409,8 @@ describe("<App /> PracticeMode & WaitingMode end-to-end", () => {
     await act(async () => find("step-preview").click());
     expect(triggeredMidis).toEqual([48, 60, 64]);
     expect(find("step-remaining").textContent).toContain("0/3");
-    play(60);
+    // Hold 60, press/release wrong 61 -> keeps 60 held and records a fault
+    down(60);
     expect(find("step-remaining").textContent).toContain("1/3");
     expect(find("step-current").querySelector('[data-step-pitch="60"]')?.getAttribute("data-hit")).toBe("true");
     play(61);
@@ -426,7 +438,12 @@ describe("<App /> PracticeMode & WaitingMode end-to-end", () => {
     click("typing-labels");
     expect(find("typing-key-60")).toBeNull();
     expect(find("piano-key-48").dataset.keyPressed).toBeUndefined();
-    play(64);
+    // 48 was released, so holding 48 + 64 together with 60 completes the 3-note chord
+    down(48);
+    down(64);
+    up(48);
+    up(60);
+    up(64);
     expect(find("step-position").textContent).toContain("2/2");
     expect(find("practice-report-toggle-btn").textContent).toContain("一次准确率 0%");
     expect(find("step-error")).toBeNull();
@@ -436,21 +453,28 @@ describe("<App /> PracticeMode & WaitingMode end-to-end", () => {
     expect(find("step-current").textContent).not.toContain("C3");
     expect(find("step-next").textContent).not.toContain("G3");
     play(61);
-    play(60);
-    play(64);
+    down(60);
+    down(64);
+    up(60);
+    up(64);
     play(64);
     expect(find("step-complete").textContent).toContain("完成");
     expect(find("step-complete").textContent).toContain("1/2 步一次弹对");
     expect(find("step-retry").textContent).toContain("第 1 小节");
+    // Pressing a key after completion must not auto-restart the pass
+    play(60);
+    expect(find("step-complete").textContent).toContain("完成");
     click("step-restart");
     expect(find("step-position").textContent).toContain("1/2");
     click("audio-stop-btn");
-    expect(find("step-remaining").textContent).toContain("跟弹");
+    expect(find("step-remaining").textContent).toContain("弹对开始");
     click("waiting-sound");
     expect(find("waiting-sound").getAttribute("aria-pressed")).toBe("true");
-    click("audio-play-btn");
-    await act(async () => { play(60); });
+    // Pressing a matching key directly from stopped state activates waiting mode without clicking Play
+    await act(async () => { down(60); });
     expect(triggeredMidis.at(-1)).toBe(60);
+    expect(find("step-remaining").textContent).toContain("1/2");
+    up(60);
   });
 
   it("keeps the waiting cursor inside the picked loop, including a silent hand and jump to start", async () => {
@@ -576,16 +600,20 @@ describe("<App /> PracticeMode & WaitingMode end-to-end", () => {
     expect(container.querySelector('[data-testid="waiting-strict-fault-badge"]')).toBeNull();
     expect(triggeredMidis).toHaveLength(0);
 
-    // Release C, then finish the rolled chord while the grazed key is still held.
+    // Pressing 64 while wrong key 61 is still held must NOT advance until 61 is released!
     await act(async () => {
-      key60.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
       key64.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
     });
-    // Accompaniment C3 (48) should have played automatically!
+    expect(triggeredMidis).not.toContain(48);
+
+    // Releasing wrong key 61 while holding both 60 and 64 immediately advances and triggers accompaniment!
+    await act(async () => {
+      key61.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+    });
     expect(triggeredMidis).toContain(48);
 
     await act(async () => {
-      key61.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+      key60.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
       key64.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
       await Promise.resolve();
     });
@@ -772,6 +800,59 @@ describe("<App /> PracticeMode & WaitingMode end-to-end", () => {
     expect(find("practice-report-toggle-btn")?.textContent).toContain("合手调速");
     click("practice-report-toggle-btn");
     expect(find("practice-report-dropdown")?.textContent).toContain("−12%");
+  });
+
+  it("forwards held & fading wrong pitches to ScoreViewer staff overlay in reading mode and idle paused/stopped states without scoring", async () => {
+    const markPracticeNotes = vi.fn();
+    const markPracticeWrongNotes = vi.fn();
+    const container = mount(createElement(App, {
+      solverClientFactory: createInProcessSolverClientFactory(),
+      scoreRendererFactory: () => ({
+        render: vi.fn(async () => ({ measureCount: 1, measureGeometry: [] })),
+        highlightMeasure: vi.fn(),
+        markAnchoredNotes: vi.fn(),
+        markPracticeNotes,
+        markPracticeWrongNotes,
+        scrollToMeasure: vi.fn(),
+        syncCursor: vi.fn(),
+        hitTestNoteAtClientPoint: vi.fn(() => null),
+        dispose: vi.fn(),
+      }),
+      audioDeps: createFakeAudioDeps().audioDeps,
+    }));
+    await uploadXml(container, TWO_HAND_SCORE_XML);
+    const find = (id: string) => container.querySelector<HTMLElement>(`[data-testid="${id}"]`);
+    const click = (id: string) => act(() => find(id)!.click());
+
+    // Enable waiting mode (starts paused) and switch to focused reading mode (hides 88-key piano)
+    click("waiting-mode-toggle-btn");
+    click("reading-mode");
+    expect(find("piano-key-60")).toBeNull();
+
+    // Press wrong key C#4 (QWERTY 's' = MIDI 61) while paused -> staff receives wrong pitch, no analytics fault
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "s", code: "KeyS" }));
+    });
+    expect(find("practice-report-toggle-btn")).toBeNull();
+    const lastWrongCall = markPracticeWrongNotes.mock.calls.at(-1);
+    expect(lastWrongCall?.[1]).toEqual(new Set([61]));
+
+    // Release wrong key -> moves from held wrongMidis to fadingWrongMidis
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent("keyup", { key: "s", code: "KeyS" }));
+    });
+    const fadingCall = markPracticeWrongNotes.mock.calls.at(-1);
+    expect(fadingCall?.[1]).toEqual(new Set());
+    expect(fadingCall?.[2]).toEqual(new Set([61]));
+
+    // Press matching key C4 (QWERTY 'z' = MIDI 60) -> activates waiting mode and marks hit on staff
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "z", code: "KeyZ" }));
+    });
+    expect(markPracticeNotes.mock.calls.at(-1)?.[1]).toEqual(new Set([60]));
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent("keyup", { key: "z", code: "KeyZ" }));
+    });
   });
 
   it("shows a brief red flash even if the wrong key is released in the same input burst", async () => {

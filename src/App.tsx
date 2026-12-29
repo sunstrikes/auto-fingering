@@ -540,6 +540,13 @@ export default function App({
   const showStepGuide = guided.studioMode === "free" &&
     (waiting.waitingModeEnabled || playback.playbackState !== "playing");
   const activePracticeStep = showStepGuide && !waiting.completed ? waiting.currentStep : undefined;
+  const isGuidedStage0 = guided.studioMode === "guided" && guided.sessionPhase === "stage0";
+  const scorePracticeStep = isGuidedStage0
+    ? guided.activeChunkSteps[waiting.waitingState.currentStepIndex]
+    : activePracticeStep;
+  const staffFeedbackActive =
+    isGuidedStage0 ||
+    (guided.studioMode === "free" && waiting.waitingModeEnabled && !waiting.completed);
   const practiceWarnings = useMemo(() => {
     if (!waiting.waitingModeEnabled || guided.studioMode !== "free") return scoreCtrl.sortedWarnings;
     return warningsInPracticeRange(scoreCtrl.sortedWarnings, scoreCtrl.onsetSlices,
@@ -943,8 +950,11 @@ export default function App({
             selectedMeasureIndex={selectedMeasureIndex}
             selectedSliceId={selectedSliceId}
             selectedNoteUid={selectedNoteUid}
-            practiceStep={activePracticeStep}
-            practiceHits={waiting.waitingModeEnabled ? waiting.waitingState.hitMidis : undefined}
+            practiceStep={scorePracticeStep}
+            practiceHits={staffFeedbackActive ? waiting.waitingState.hitMidis : undefined}
+            practiceWrongMidis={staffFeedbackActive ? waiting.waitingState.wrongMidis : undefined}
+            practiceFadingWrongMidis={staffFeedbackActive ? waiting.flashedWrongMidis : undefined}
+            practiceMode={waiting.effectivePracticeMode}
             cursorTarget={playback.cursorTarget}
             playbackFrame={playback.playbackFrame}
             playbackFrameChannel={playback.playbackFrameChannel}

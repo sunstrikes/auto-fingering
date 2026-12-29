@@ -57,11 +57,24 @@ export interface WaitingNoteOffOptions {
    * during `isHolding` does not invalidate the hold duration.
    */
   sustainPedalPressed?: boolean;
+  /**
+   * Active rehearsal steps; when supplied, releasing the last held wrong key while all
+   * expected pitches remain physically held immediately completes (or begins holding) the step.
+   */
+  steps?: PracticeStep[];
+  abLoop?: AbLoopBounds | null;
+  nowSec?: number;
+  speedMultiplier?: number;
+  requiredHoldRatio?: number;
 }
 
 export interface WaitingNoteOffResult {
   nextState: WaitingModeState;
   faultReason: WaitingResetReason;
+  completedStep: PracticeStep | null;
+  advancedToStep: PracticeStep | null;
+  completedScore: boolean;
+  loopWrapped: boolean;
 }
 
 export const DEFAULT_HOLD_DURATION_RATIO = 0.8;
@@ -325,9 +338,11 @@ function advanceCompletedStep(
 }
 
 /**
- * Accumulates target pitches for the active Practice Step. Wrong pitches are reported
- * without resetting hits unless Absolute Strictness is enabled. Strict Hold Duration
- * separately requires the complete chord to be held before advancing.
+ * Tracks simultaneously held target pitches for the active Practice Step.
+ * All expected pitches must be physically held together with zero wrong keys held
+ * (`wrongMidis.size === 0`) before advancing (or starting `isHolding`).
+ * Wrong pitches block advancement and interrupt any active hold timer; when Absolute
+ * Strictness is enabled, they also clear hits and taint the step until all keys release.
  */
 export function handleWaitingNoteOn(
   state: WaitingModeState,
@@ -362,6 +377,13 @@ export function handleWaitingNoteOn(
         ...state,
         wrongMidis: nextWrong,
         activeStepMidis: nextActive,
+        // Interrupt an in-progress duration hold on any wrong key press.
+        ...(state.isHolding && {
+          isHolding: false,
+          holdProgress: 0,
+          requiredHoldSec: 0,
+          holdStartedAtSec: null,
+        }),
         ...(options.absoluteStrictness && {
           hitMidis: new Set<number>(),
           tainted: true,
@@ -412,9 +434,9 @@ export function handleWaitingNoteOn(
       )
     : 0;
 
-  const isStepComplete = step.expectedMidis.every((expected) =>
-    nextHit.has(expected) && (requiredHoldSec === 0 || state.isHolding || nextActive.has(expected))
-  );
+  const isStepComplete =
+    state.wrongMidis.size === 0 &&
+    step.expectedMidis.every((expected) => nextHit.has(expected) && nextActive.has(expected));
   if (!isStepComplete) {
     return {
       nextState: {
@@ -518,9 +540,11 @@ export function advanceWaitingHoldProgress(
  * Processes a `NoteOff` event with detailed fault reporting:
  * - Releases the pitch from `wrongMidis` and `activeStepMidis`.
  * - Under Absolute Strictness, if `tainted` is true, `tainted` clears ONLY when all keys in
- *   `activeStepMidis` have been released (`nextActive.size === 0`).
- * - In either strict mode, a chord pitch released before the chord is complete is no longer
- *   a hit. In friendly mode it remains matched for the rest of the step.
+ *   `activeStepMidis` and `wrongMidis` have been released.
+ * - Before `isHolding`, releasing any expected pitch removes it from `hitMidis` so chords must
+ *   be physically held together (sustain pedal CC64 does not relax simultaneous holding).
+ * - If releasing the last held wrong key leaves all expected pitches physically held (and `steps`
+ *   is provided), the step immediately completes or begins `isHolding`.
  * - If the step is currently in `isHolding` (waiting for duration completion) and an expected key
  *   is released early (while sustain pedal is NOT pressed), the hold fails with `"early-release"`
  *   and taints the step (requiring full release and re-strike).
@@ -530,6 +554,7 @@ export function handleWaitingNoteOffWithResult(
   midi: number,
   options: WaitingNoteOffOptions = {}
 ): WaitingNoteOffResult {
+  const wasWrong = state.wrongMidis.has(midi);
   const nextWrong = new Set(state.wrongMidis);
   nextWrong.delete(midi);
 
@@ -538,7 +563,7 @@ export function handleWaitingNoteOffWithResult(
 
   // If currently holding for duration verification and a target key is released early without sustain pedal
   if (state.isHolding && state.hitMidis.has(midi) && !options.sustainPedalPressed) {
-    const stillHasHeldKeys = nextActive.size > 0;
+    const stillHasHeldKeys = nextActive.size > 0 || nextWrong.size > 0;
     return {
       nextState: {
         ...state,
@@ -553,6 +578,10 @@ export function handleWaitingNoteOffWithResult(
         holdStartedAtSec: null,
       },
       faultReason: "early-release",
+      completedStep: null,
+      advancedToStep: null,
+      completedScore: false,
+      loopWrapped: false,
     };
   }
 
@@ -573,22 +602,76 @@ export function handleWaitingNoteOffWithResult(
         holdStartedAtSec: null,
       },
       faultReason: null,
+      completedStep: null,
+      advancedToStep: null,
+      completedScore: false,
+      loopWrapped: false,
     };
   }
 
   const nextHit = new Set(state.hitMidis);
-  if (!state.isHolding && (options.absoluteStrictness || options.enforceHoldDuration)) {
+  if (!state.isHolding) {
     nextHit.delete(midi);
   }
 
+  const nextState: WaitingModeState = {
+    ...state,
+    hitMidis: nextHit,
+    wrongMidis: nextWrong,
+    activeStepMidis: nextActive,
+  };
+
+  // Releasing the last wrong key while all expected pitches are still physically held completes the step.
+  if (wasWrong && !state.isHolding && nextWrong.size === 0 && options.steps) {
+    const step = options.steps[state.currentStepIndex];
+    if (
+      step &&
+      step.expectedMidis.every((expected) => nextHit.has(expected) && nextActive.has(expected))
+    ) {
+      const requiredHoldSec = options.enforceHoldDuration
+        ? computeStepRequiredHoldSec(
+            step,
+            options.speedMultiplier ?? 1.0,
+            options.requiredHoldRatio ?? DEFAULT_HOLD_DURATION_RATIO
+          )
+        : 0;
+      if (requiredHoldSec > 0) {
+        return {
+          nextState: {
+            ...nextState,
+            tainted: false,
+            lastResetReason: null,
+            isHolding: true,
+            holdProgress: 0,
+            requiredHoldSec,
+            holdStartedAtSec: options.nowSec ?? 0,
+          },
+          faultReason: null,
+          completedStep: null,
+          advancedToStep: null,
+          completedScore: false,
+          loopWrapped: false,
+        };
+      }
+      const advanced = advanceCompletedStep(nextState, options.steps, step, options.abLoop);
+      return {
+        nextState: advanced.nextState,
+        faultReason: null,
+        completedStep: advanced.completedStep,
+        advancedToStep: advanced.advancedToStep,
+        completedScore: advanced.completedScore,
+        loopWrapped: advanced.loopWrapped,
+      };
+    }
+  }
+
   return {
-    nextState: {
-      ...state,
-      hitMidis: nextHit,
-      wrongMidis: nextWrong,
-      activeStepMidis: nextActive,
-    },
+    nextState,
     faultReason: null,
+    completedStep: null,
+    advancedToStep: null,
+    completedScore: false,
+    loopWrapped: false,
   };
 }
 

@@ -175,6 +175,34 @@ export function useWaitingModePractice({
   };
   const [flashedWrongMidis, setFlashedWrongMidis] = useState<Set<number>>(() => new Set());
   const wrongKeyFlashTimers = useRef(new Map<number, ReturnType<typeof setTimeout>>());
+  const clearFlashedWrongMidis = () => {
+    const timers = wrongKeyFlashTimers.current;
+    for (const timer of timers.values()) clearTimeout(timer);
+    timers.clear();
+    setFlashedWrongMidis((prev) => (prev.size === 0 ? prev : new Set()));
+  };
+  const flashWrongMidi = (midi: number) => {
+    const timers = wrongKeyFlashTimers.current;
+    clearTimeout(timers.get(midi));
+    setFlashedWrongMidis((prev) => {
+      if (prev.has(midi)) return prev;
+      const next = new Set(prev);
+      next.add(midi);
+      return next;
+    });
+    timers.set(
+      midi,
+      setTimeout(() => {
+        timers.delete(midi);
+        setFlashedWrongMidis((prev) => {
+          if (!prev.has(midi)) return prev;
+          const next = new Set(prev);
+          next.delete(midi);
+          return next;
+        });
+      }, 240),
+    );
+  };
   useEffect(() => {
     const timers = wrongKeyFlashTimers.current;
     return () => {
@@ -431,6 +459,7 @@ export function useWaitingModePractice({
       }),
     );
 
+    clearFlashedWrongMidis();
     playAccompanimentNotes(result.completedStep);
     if (result.loopWrapped && result.advancedToStep) {
       if (abLoop.loopGap && scoreDoc && playbackEngineRef.current) {
@@ -457,6 +486,27 @@ export function useWaitingModePractice({
     }
   };
 
+  const applyStage0AdvanceSideEffects = (
+    result: Pick<WaitingStepAdvanceResult, "completedStep" | "advancedToStep" | "completedScore">,
+    completedStepIndex: number,
+    activeSteps: PracticeStep[],
+  ) => {
+    const guided = guidedControllerRef.current;
+    if (!result.completedStep || !guided) return;
+    clearFlashedWrongMidis();
+    playAccompanimentNotes(result.completedStep);
+    guided.handleStage0StepCompleted(completedStepIndex);
+    if (useGuidedSessionStore.getState().sessionPhase === "stage0") {
+      if (result.advancedToStep) {
+        triggerStepAdvanceMetronome(result.advancedToStep);
+        syncToPracticeStep(result.advancedToStep, "playing");
+      } else if (result.completedScore) {
+        setWaitingStateSync(createWaitingModeState(0));
+        syncToPracticeStep(activeSteps[0] ?? null, "playing");
+      }
+    }
+  };
+
   const processWaitingNoteOn = (midi: number) => {
     const guided = guidedControllerRef.current;
     const isGuidedStage0 = guided?.studioMode === "guided" && guided.sessionPhase === "stage0";
@@ -464,19 +514,42 @@ export function useWaitingModePractice({
     if ((!isGuidedStage0 && (!waitingModeEnabled || emptyLoop)) || activeSteps.length === 0) return;
     if (!isGuidedStage0 && waitingLoopGapActiveRef.current) return;
 
-    const currentWaiting = waitingStateRef.current;
+    let currentWaiting = waitingStateRef.current;
     let isPlayingNow = isGuidedStage0 || playbackState === "playing";
-    if (!isGuidedStage0 && playbackState === "paused") {
-      const currentStep = activeSteps[currentWaiting.currentStepIndex];
-      if (!doesNoteOnMatchPausedStep(currentStep, midi)) {
-        // Show the player which pitch they tried, without scoring an idle input.
+    if (!isGuidedStage0 && (playbackState === "paused" || playbackState === "stopped")) {
+      if (completed) return;
+      const targetStep =
+        playbackState === "paused"
+          ? activeSteps[currentWaiting.currentStepIndex]
+          : currentStep;
+      if (!targetStep) return;
+      if (!doesNoteOnMatchPausedStep(targetStep, midi)) {
+        // Show the player which pitch they tried on staff/piano, without scoring an idle input.
         setLastWrongMidi(midi);
+        const nextWrong = new Set(currentWaiting.wrongMidis);
+        nextWrong.add(midi);
+        const nextActive = new Set(currentWaiting.activeStepMidis);
+        nextActive.add(midi);
+        setWaitingStateSync({
+          ...currentWaiting,
+          wrongMidis: nextWrong,
+          activeStepMidis: nextActive,
+        });
+        flashWrongMidi(midi);
         return;
+      }
+      if (playbackState === "stopped" || currentWaiting.currentStepIndex !== targetStep.stepIndex) {
+        const fresh = createWaitingModeState(targetStep.stepIndex);
+        currentWaiting = {
+          ...fresh,
+          wrongMidis: new Set(currentWaiting.wrongMidis),
+          activeStepMidis: new Set(currentWaiting.activeStepMidis),
+        };
       }
       isPlayingNow = true;
       updatePlaybackState("playing");
       playbackEngineRef.current?.setMetronomePaused(true);
-      syncToPracticeStep(currentStep, "playing");
+      syncToPracticeStep(targetStep, "playing");
     }
 
     if (!isPlayingNow) return;
@@ -493,23 +566,8 @@ export function useWaitingModePractice({
 
     if (!isGuidedStage0) setLastWrongMidi(result.faultReason === "wrong-note" ? midi : null);
     if (result.faultReason === "wrong-note") {
-      if (isGuidedStage0 || !absoluteStrictnessEnabled) {
-        // Keep quick grazes visible even if NoteOn and NoteOff render together.
-        const timers = wrongKeyFlashTimers.current;
-        clearTimeout(timers.get(midi));
-        setFlashedWrongMidis((prev) => new Set(prev).add(midi));
-        timers.set(
-          midi,
-          setTimeout(() => {
-            timers.delete(midi);
-            setFlashedWrongMidis((prev) => {
-              const next = new Set(prev);
-              next.delete(midi);
-              return next;
-            });
-          }, 180),
-        );
-      }
+      // Keep quick grazes visible even if NoteOn and NoteOff render together.
+      flashWrongMidi(midi);
       if (isGuidedStage0) {
         guided!.handleStage0WrongNote(midi);
       } else {
@@ -520,19 +578,7 @@ export function useWaitingModePractice({
     }
 
     if (isGuidedStage0) {
-      if (result.completedStep) {
-        playAccompanimentNotes(result.completedStep);
-        guided!.handleStage0StepCompleted(currentWaiting.currentStepIndex);
-        if (useGuidedSessionStore.getState().sessionPhase === "stage0") {
-          if (result.advancedToStep) {
-            triggerStepAdvanceMetronome(result.advancedToStep);
-            syncToPracticeStep(result.advancedToStep, "playing");
-          } else if (result.completedScore) {
-            setWaitingStateSync(createWaitingModeState(0));
-            syncToPracticeStep(activeSteps[0] ?? null, "playing");
-          }
-        }
-      }
+      applyStage0AdvanceSideEffects(result, currentWaiting.currentStepIndex, activeSteps);
       return;
     }
 
@@ -545,17 +591,37 @@ export function useWaitingModePractice({
     const activeSteps = isGuidedStage0 ? guided.activeChunkSteps : practiceSteps;
     if ((!isGuidedStage0 && (!waitingModeEnabled || emptyLoop)) || activeSteps.length === 0) return;
     const currentWaiting = waitingStateRef.current;
+    const isPlayingNow = isGuidedStage0 || playbackState === "playing";
     const activeStep = activeSteps[currentWaiting.currentStepIndex];
+    const effectiveAbLoop = isGuidedStage0 ? createDefaultAbLoopBounds(0) : abLoop;
+    const wasWrong = currentWaiting.wrongMidis.has(midi);
     const res = handleWaitingNoteOffWithResult(currentWaiting, midi, {
       absoluteStrictness: isGuidedStage0 ? false : absoluteStrictnessEnabled,
       enforceHoldDuration: isGuidedStage0 ? false : strictHoldDurationEnabled,
       sustainPedalPressed,
+      steps: isPlayingNow ? activeSteps : undefined,
+      abLoop: isPlayingNow ? effectiveAbLoop : undefined,
+      nowSec: getWaitingClockSec(),
+      speedMultiplier: playbackSpeed,
     });
     setWaitingStateSync(res.nextState);
+    if (wasWrong && !res.completedStep) {
+      flashWrongMidi(midi);
+    }
     if (!isGuidedStage0 && res.faultReason === "early-release") {
       setPracticeAnalytics((prev) =>
         recordPracticeStepFault(prev, activeStep, "early-release", midi),
       );
+    }
+    if (res.completedStep) {
+      if (isGuidedStage0) {
+        applyStage0AdvanceSideEffects(res, currentWaiting.currentStepIndex, activeSteps);
+      } else {
+        applyWaitingAdvanceSideEffects({
+          ...res,
+          matched: true,
+        });
+      }
     }
   };
 
@@ -622,6 +688,7 @@ export function useWaitingModePractice({
     }
     setPopoverOpen(false);
     cancelWaitingLoopGapIfActive(false);
+    clearFlashedWrongMidis();
     setWaitingStateSync(createWaitingModeState(step?.stepIndex));
     updatePlaybackState(step ? state : "paused");
     playbackEngineRef.current?.setMetronomePaused(true);
@@ -875,6 +942,7 @@ export function useWaitingModePractice({
   const handleStop = () => {
     if (waitingModeEnabled) setPracticeAnalytics(resetCurrentPracticePass);
     waitingLoopGapActiveRef.current = false;
+    clearFlashedWrongMidis();
     setWaitingStateSync(createWaitingModeState(0));
     resetMidiCapture();
     playbackEngineRef.current?.stop();
@@ -893,6 +961,7 @@ export function useWaitingModePractice({
     } else {
       setWaitingModeEnabledSync(false);
       setPracticeAnalytics(resetCurrentPracticePass);
+      clearFlashedWrongMidis();
       setWaitingStateSync(createWaitingModeState(0));
       waitingLoopGapActiveRef.current = false;
       playbackEngineRef.current?.stop();

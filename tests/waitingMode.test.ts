@@ -197,20 +197,98 @@ describe("PracticeStep projection (buildPracticeSteps)", () => {
 });
 
 describe("WaitingMode state machine (Absolute Strictness & Hold Duration Verification)", () => {
-  it("accumulates chord hits by default through key releases and a held wrong key", () => {
+  it("requires simultaneous holding with zero wrong keys by default, blocks advancement while wrong key is held, and completes when releasing the wrong key", () => {
     const steps = buildPracticeSteps(makeScoreDoc([
       makeNote({ noteUid: "c", midi: 60, hand: "RH", onsetTick: 0, onsetSec: 0 }),
       makeNote({ noteUid: "e", midi: 64, hand: "RH", onsetTick: 0, onsetSec: 0 }),
+      makeNote({ noteUid: "next-e", midi: 64, hand: "RH", onsetTick: 4, onsetSec: 0.5 }),
     ]), "both");
+
+    // 1. Releasing 60 before pressing 64 removes 60 from hitMidis (even if sustain pedal CC64 is pressed)
     const firstHit = handleWaitingNoteOn(createWaitingModeState(), steps, 60).nextState;
-    const wrongNote = handleWaitingNoteOn(firstHit, steps, 61);
-    expect(wrongNote.faultReason).toBe("wrong-note");
-    expect(wrongNote.nextState).toMatchObject({
-      hitMidis: new Set([60]), wrongMidis: new Set([61]), tainted: false,
+    expect(Array.from(firstHit.hitMidis)).toEqual([60]);
+    const releasedWithPedal = handleWaitingNoteOffWithResult(firstHit, 60, {
+      sustainPedalPressed: true,
+      steps,
     });
-    const rolledChord = handleWaitingNoteOff(wrongNote.nextState, 60);
-    const lastHit = handleWaitingNoteOn(rolledChord, steps, 64, null, { nowSec: 1 });
-    expect(lastHit.completedScore).toBe(true);
+    expect(Array.from(releasedWithPedal.nextState.hitMidis)).toEqual([]);
+    const onlySecondKey = handleWaitingNoteOn(releasedWithPedal.nextState, steps, 64);
+    expect(onlySecondKey.completedStep).toBeNull();
+    expect(Array.from(onlySecondKey.nextState.hitMidis)).toEqual([64]);
+
+    // 2. While holding 64, pressing a wrong note 61 blocks advancement even after adding 60
+    const withWrong = handleWaitingNoteOn(onlySecondKey.nextState, steps, 61);
+    expect(withWrong.faultReason).toBe("wrong-note");
+    expect(withWrong.nextState).toMatchObject({
+      hitMidis: new Set([64]),
+      wrongMidis: new Set([61]),
+      tainted: false,
+    });
+    const allTargetsPlusWrong = handleWaitingNoteOn(withWrong.nextState, steps, 60);
+    expect(allTargetsPlusWrong.matched).toBe(true);
+    expect(allTargetsPlusWrong.completedStep).toBeNull();
+    expect(allTargetsPlusWrong.nextState.hitMidis).toEqual(new Set([60, 64]));
+    expect(allTargetsPlusWrong.nextState.wrongMidis).toEqual(new Set([61]));
+
+    // 3. Releasing ONLY the wrong key 61 while 60 and 64 remain held immediately advances to step 1!
+    const releaseWrong = handleWaitingNoteOffWithResult(allTargetsPlusWrong.nextState, 61, {
+      steps,
+    });
+    expect(releaseWrong.faultReason).toBeNull();
+    expect(releaseWrong.completedStep?.stepIndex).toBe(0);
+    expect(releaseWrong.advancedToStep?.stepIndex).toBe(1);
+    expect(releaseWrong.nextState.currentStepIndex).toBe(1);
+    expect(releaseWrong.nextState.hitMidis.size).toBe(0);
+    expect(releaseWrong.nextState.activeStepMidis.size).toBe(0);
+
+    // 4. Held key 64 from step 0 does NOT carry over; a fresh NoteOn 64 is required to finish step 1
+    const step1Done = handleWaitingNoteOn(releaseWrong.nextState, steps, 64);
+    expect(step1Done.completedScore).toBe(true);
+  });
+
+  it("interrupts an active strict hold duration timer on wrong NoteOn and restarts holding once the wrong key is released", () => {
+    const steps = buildPracticeSteps(makeScoreDoc([
+      makeNote({ noteUid: "n1", midi: 60, hand: "RH", onsetTick: 0, onsetSec: 0, durationSec: 1.0 }),
+      makeNote({ noteUid: "n2", midi: 64, hand: "RH", onsetTick: 8, onsetSec: 1.0, durationSec: 0.5 }),
+    ]), "both");
+
+    let state = handleWaitingNoteOn(createWaitingModeState(0), steps, 60, null, {
+      enforceHoldDuration: true,
+      nowSec: 1.0,
+      speedMultiplier: 1.0,
+    }).nextState;
+    expect(state.isHolding).toBe(true);
+
+    state = advanceWaitingHoldProgress(state, steps, 1.4).nextState;
+    expect(state.holdProgress).toBeCloseTo(0.5, 3);
+
+    // Pressing wrong key 61 mid-hold immediately interrupts hold timing while keeping 60 held
+    const wrongMidHold = handleWaitingNoteOn(state, steps, 61, null, {
+      enforceHoldDuration: true,
+      nowSec: 1.45,
+      speedMultiplier: 1.0,
+    });
+    expect(wrongMidHold.faultReason).toBe("wrong-note");
+    expect(wrongMidHold.nextState.isHolding).toBe(false);
+    expect(wrongMidHold.nextState.holdProgress).toBe(0);
+    expect(wrongMidHold.nextState.hitMidis).toEqual(new Set([60]));
+
+    // Releasing wrong key 61 while 60 is still held restarts isHolding from 0 at nowSec=1.6
+    const releaseWrong = handleWaitingNoteOffWithResult(wrongMidHold.nextState, 61, {
+      enforceHoldDuration: true,
+      steps,
+      nowSec: 1.6,
+      speedMultiplier: 1.0,
+    });
+    expect(releaseWrong.completedStep).toBeNull();
+    expect(releaseWrong.nextState.isHolding).toBe(true);
+    expect(releaseWrong.nextState.holdProgress).toBe(0);
+    expect(releaseWrong.nextState.holdStartedAtSec).toBeCloseTo(1.6, 4);
+
+    // Completing the restarted hold advances to step 1
+    const done = advanceWaitingHoldProgress(releaseWrong.nextState, steps, 2.41);
+    expect(done.completedStep?.stepIndex).toBe(0);
+    expect(done.advancedToStep?.stepIndex).toBe(1);
   });
 
   it("enforces Absolute Strictness: any wrong note taints the step, clears prior hitMidis, and requires all held keys to be released before retrying", () => {

@@ -31,8 +31,7 @@ const hands: Hand[] = ["LH", "RH"];
 const fingerNames = ["", "拇指", "食指", "中指", "无名指", "小指"];
 
 function feedbackLabel(waiting: WaitingModeState, playback: PlaybackState): string {
-  if (playback === "stopped") return "点跟弹开始";
-  if (playback === "paused") return "弹对开始";
+  if (playback === "stopped" || playback === "paused") return "弹对开始";
   if (waiting.tainted) return "松开重弹";
   return waiting.lastResetReason === "early-release" ? "时值不足" : "已弹";
 }
