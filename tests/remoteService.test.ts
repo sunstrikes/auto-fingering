@@ -366,4 +366,77 @@ describe("remoteService structured prior client", () => {
       vi.resetModules();
     }
   });
+
+  it("guards multi-note chords against severe ergonomic distortion under compressed structured ergonomic weights", async () => {
+    const chordXml = `<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="4.0">
+  <part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>4</divisions>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <staves>2</staves>
+        <clef number="1"><sign>G</sign><line>2</line></clef>
+        <clef number="2"><sign>F</sign><line>4</line></clef>
+      </attributes>
+      <direction><sound tempo="90"/></direction>
+      <note><rest/><duration>16</duration><voice>1</voice><staff>1</staff></note>
+      <backup><duration>16</duration></backup>
+      <note><pitch><step>A</step><alter>-1</alter><octave>3</octave></pitch><duration>8</duration><voice>5</voice><staff>2</staff></note>
+      <note><chord/><pitch><step>E</step><alter>-1</alter><octave>4</octave></pitch><duration>8</duration><voice>5</voice><staff>2</staff></note>
+      <note><chord/><pitch><step>B</step><alter>-1</alter><octave>4</octave></pitch><duration>8</duration><voice>5</voice><staff>2</staff></note>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><voice>5</voice><staff>2</staff></note>
+      <note><chord/><pitch><step>E</step><alter>-1</alter><octave>4</octave></pitch><duration>4</duration><voice>5</voice><staff>2</staff></note>
+      <note><chord/><pitch><step>A</step><alter>-1</alter><octave>4</octave></pitch><duration>4</duration><voice>5</voice><staff>2</staff></note>
+      <note><pitch><step>A</step><alter>-1</alter><octave>3</octave></pitch><duration>4</duration><voice>5</voice><staff>2</staff></note>
+      <note><chord/><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><voice>5</voice><staff>2</staff></note>
+      <note><chord/><pitch><step>E</step><alter>-1</alter><octave>4</octave></pitch><duration>4</duration><voice>5</voice><staff>2</staff></note>
+    </measure>
+  </part>
+</score-partwise>`;
+    const { DOMParser } = new JSDOM("").window;
+    const doc = parseMusicXml(chordXml, { DOMParser });
+    const lhSlices = doc.onsetSlices.filter(s => s.hand === "LH");
+    expect(lhSlices).toHaveLength(3);
+
+    // Simulate V4 structured prior with ergonomic=0.008 where C4 has a narrow unary tie favoring f3 (-0.82) over f4 (-1.02).
+    const mockFetch = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        hands: {
+          LH: {
+            unary: [
+              [-6.2, -5.9, -5.7, -4.1, -0.02],
+              [-3.8, -0.17, -2.1, -5.5, -4.4],
+              [-0.03, -4.1, -5.2, -5.6, -5.9],
+              [-3.95, -3.73, -0.82, -1.02, -1.86],
+              [-3.82, -0.22, -1.89, -3.82, -5.89],
+              [-0.06, -3.26, -4.73, -5.16, -6.19],
+              [-5.32, -3.78, -2.64, -0.76, -0.84],
+              [-3.80, -0.60, -0.93, -3.52, -5.04],
+              [-0.33, -1.35, -4.09, -5.31, -6.75],
+            ],
+            marg_log_probs: Array.from({ length: 9 }, () => [-1.6, -1.6, -1.6, -1.6, -1.6]),
+            voice_pairs: [],
+            intra_pairs: [],
+          },
+        },
+        structured_weights: { unary: 1.0, transition: 0.0, intraChord: 0.25, chordTuple: 0.0, ergonomic: 0.008 },
+      }),
+    })) as unknown as typeof fetch;
+
+    const prior = await fetchStructuredRemotePrior(doc.onsetSlices, {
+      baseUrl: "http://chord-guard-test",
+      bypassCache: true,
+      fetchFn: mockFetch,
+    });
+    const res = solveFingering(doc.onsetSlices, DEFAULT_HAND_SPAN_PROFILE, {
+      priorModel: prior,
+      priorLambda: 1.0,
+    });
+    const beat3Fingers = lhSlices[1].notes.map(n => res.fingerByNoteUid[n.noteUid]);
+    expect(beat3Fingers).toEqual([4, 2, 1]);
+  });
 });

@@ -129,7 +129,8 @@ export function getStructuredErgonomicWeight(prior?: PriorTable | null): number 
 export function computeStructuredSliceCosts(
   slice: OnsetSlice,
   candidates: readonly Finger[][],
-  prior: PriorTable
+  prior: PriorTable,
+  unaryTemp = 1.0
 ): number[] {
   const sw = prior.structuredWeights!;
   const scale = prior.lambda;
@@ -137,19 +138,20 @@ export function computeStructuredSliceCosts(
   const intraMap = prior.intraChordLogitsByPair;
   const tupleScores = prior.sliceTupleLogScoresBySliceId?.get(slice.sliceId);
   const k = slice.notes.length;
+  const effUnaryWeight = unaryTemp > 1 ? sw.unary / unaryTemp : sw.unary;
 
   const scores = new Array<number>(candidates.length);
   let maxScore = -Infinity;
   for (let c = 0; c < candidates.length; c++) {
     const cand = candidates[c];
     let s = 0;
-    if (sw.unary !== 0) {
+    if (effUnaryWeight !== 0) {
       let uSum = 0;
       for (let i = 0; i < k; i++) {
         const vec = unaryMap[slice.notes[i].noteUid];
         if (vec && vec.length >= 5) uSum += vec[cand[i] - 1];
       }
-      s += sw.unary * uSum;
+      s += effUnaryWeight * uSum;
     }
     if (sw.intraChord !== 0 && intraMap && k >= 2) {
       let iSum = 0;
@@ -284,6 +286,7 @@ export function computeCandidatePriorCost(
   cand: readonly Finger[],
   prior?: PriorTable | null,
   shared?: Finger,
+  unaryTemp = 1.0
 ): number {
   if (!prior || prior.lambda <= 0) return 0;
   const { noteLogProbsByUid, lambda, perNoteCap } = prior;
@@ -305,5 +308,6 @@ export function computeCandidatePriorCost(
     const nll = Number.isFinite(lp) ? Math.max(0, -lp) : cap;
     sum += Math.min(cap, nll);
   }
-  return lambda * sum;
+  const raw = lambda * sum;
+  return unaryTemp > 1 ? raw / unaryTemp : raw;
 }

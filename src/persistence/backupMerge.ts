@@ -224,9 +224,44 @@ function hasValidPrefs(row: ObjectRecord) {
     validOptional("microRestDurationSec", (value) => isNumber(value) && value >= 10 && value <= 15) &&
     validOptional("audiationPreviewMode", (value) => value === "auto-unfamiliar" || value === "manual") &&
     validOptional("handSpanProfile", (value) => {
-      const { preset, avoidThumbOnBlack, preferStablePosition } = asObject(value);
-      return (preset === "S" || preset === "M" || preset === "L") &&
-        typeof avoidThumbOnBlack === "boolean" && typeof preferStablePosition === "boolean";
+      const obj = asObject(value);
+      const { preset, avoidThumbOnBlack, preferStablePosition, ulnarPreset, ulnarByHand } = obj;
+      if (
+        !(preset === "S" || preset === "M" || preset === "L") ||
+        typeof avoidThumbOnBlack !== "boolean" ||
+        typeof preferStablePosition !== "boolean"
+      ) {
+        return false;
+      }
+      if (
+        ulnarPreset !== undefined &&
+        ulnarPreset !== "beginner" &&
+        ulnarPreset !== "developing" &&
+        ulnarPreset !== "standard" &&
+        ulnarPreset !== "custom"
+      ) {
+        return false;
+      }
+      if (ulnarByHand !== undefined) {
+        const byHand = asObject(ulnarByHand);
+        const validSide = (sideVal: unknown) => {
+          const s = asObject(sideVal);
+          return (
+            isNumber(s.flex34) &&
+            s.flex34 >= 0 &&
+            s.flex34 <= 1 &&
+            isNumber(s.flex45) &&
+            s.flex45 >= 0 &&
+            s.flex45 <= 1 &&
+            optional(s.measuredAltHz34, (hz) => isNumber(hz) && hz > 0) &&
+            optional(s.measuredAltHz45, (hz) => isNumber(hz) && hz > 0) &&
+            (s.source === "preset" || s.source === "midi-calibrated" || s.source === "manual") &&
+            optional(s.calibratedAt, isNumber)
+          );
+        };
+        if (!validSide(byHand.LH) || !validSide(byHand.RH)) return false;
+      }
+      return true;
     }) && validOptional("abLoop", (value) => {
       const { startMeasureIndex, endMeasureIndex, enabled, loopGap } = asObject(value);
       return isNumber(startMeasureIndex) && isNumber(endMeasureIndex) &&
@@ -486,7 +521,17 @@ function draftPayloadKey(draft: FingerAnchorDraft): string {
 
 function summarizePrefs(prefs: WorkspacePrefs): string {
   const parts: string[] = [];
-  if (prefs.handSpanProfile) parts.push(`手型 ${prefs.handSpanProfile.preset}`);
+  if (prefs.handSpanProfile) {
+    const ulnarLabel =
+      prefs.handSpanProfile.ulnarPreset === "beginner"
+        ? "·初学护手"
+        : prefs.handSpanProfile.ulnarPreset === "developing"
+          ? "·进阶过渡"
+          : prefs.handSpanProfile.ulnarPreset === "custom"
+            ? "·自定义尺侧"
+            : "";
+    parts.push(`手型 ${prefs.handSpanProfile.preset}${ulnarLabel}`);
+  }
   if (prefs.speedMultiplier !== undefined) parts.push(`速度 ${prefs.speedMultiplier}x`);
   if (prefs.practiceMode) parts.push(`模式 ${prefs.practiceMode}`);
   if (prefs.singleStaffHand) parts.push(`单手 ${prefs.singleStaffHand}`);

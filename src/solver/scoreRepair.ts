@@ -1,5 +1,7 @@
 import {
   DEFAULT_HAND_SPAN_PROFILE,
+  resolveHandUlnarProfile,
+  type Finger,
   type Hand,
   type HandSpanProfile,
   type NoteEvent,
@@ -8,6 +10,11 @@ import {
   type ScoreRepairOption,
   type ScoreRepairSuggestion,
 } from "../domain/types";
+import {
+  computeHeldUlnarCouplingCost,
+  computeVerticalCost,
+  generateSliceCandidates,
+} from "./costModel";
 import { analyzeHandHeldNotes } from "./heldNotes";
 import {
   MAX_OCTAVE_SPAN,
@@ -386,7 +393,8 @@ function buildArpeggiateOption(
  */
 export function analyzeScoreRepairSuggestions(
   onsetSlices: OnsetSlice[],
-  profile: HandSpanProfile = DEFAULT_HAND_SPAN_PROFILE
+  profile: HandSpanProfile = DEFAULT_HAND_SPAN_PROFILE,
+  fingerByNoteUid?: Readonly<Record<string, Finger>>
 ): ScoreRepairSuggestion[] {
   if (onsetSlices.length === 0) return [];
 
@@ -462,7 +470,9 @@ export function analyzeScoreRepairSuggestions(
     const limit = getRepairSpanLimit(profile, slice.notes.length);
 
     // 1. chord-over-octave
+    let emittedChordRepair = false;
     if (!allArpeggiated && chordSpan > limit + 1e-6) {
+      emittedChordRepair = true;
       const repairId = `repair:${slice.sliceId}:chord-over-octave`;
       const options: ScoreRepairOption[] = [];
 
@@ -507,6 +517,7 @@ export function analyzeScoreRepairSuggestions(
       }
     } else if (!allArpeggiated && chordExceedsPlayableCount(slice.notes, slice.hand)) {
       // 2. chord-exceeds-5
+      emittedChordRepair = true;
       const repairId = `repair:${slice.sliceId}:chord-exceeds-5`;
       const options: ScoreRepairOption[] = [];
 
@@ -551,6 +562,88 @@ export function analyzeScoreRepairSuggestions(
       }
     }
 
+    // 2b. ulnar-coupling-strain (strict anti-false-positive gate: ONLY when EVERY feasible
+    // fingering on this slice still exceeds 0.85 ulnar strain severity under an active ulnar profile)
+    const handUlnar = resolveHandUlnarProfile(profile, slice.hand);
+    if (!emittedChordRepair && !allArpeggiated && handUlnar && fingerByNoteUid && slice.notes.length >= 3) {
+      const { candidates } = generateSliceCandidates(slice, false);
+      let minFeasibleSeverity = Infinity;
+      let anyFeasible = false;
+      const emptyHeld = new Map<Finger, number>();
+      for (const cand of candidates) {
+        const ev = computeVerticalCost(slice, cand, emptyHeld, profile);
+        if (!ev.hasUnreachableSpan) {
+          anyFeasible = true;
+          if (ev.ulnarStrainSeverity < minFeasibleSeverity) {
+            minFeasibleSeverity = ev.ulnarStrainSeverity;
+          }
+        }
+      }
+      if (anyFeasible && minFeasibleSeverity >= 0.85) {
+        const repairId = `repair:${slice.sliceId}:ulnar-coupling-strain`;
+        const options: ScoreRepairOption[] = [];
+
+        if (isDualHandScore) {
+          const otherHand: Hand = slice.hand === "RH" ? "LH" : "RH";
+          const otherSlice = slicesByHandAndTick[otherHand].get(slice.onsetTick);
+          const otherBusy = activeIntervalsByHand[otherHand].some(
+            (iv) => slice.onsetTick > iv.onsetTick && slice.onsetTick < iv.endTick
+          );
+          const candidateMove = slice.hand === "RH" ? slice.notes[0] : slice.notes[slice.notes.length - 1];
+          const otherMidis = otherSlice ? otherSlice.notes.map((n) => n.midi) : [];
+          const mergedOther = [...otherMidis, candidateMove.midi].sort((a, b) => a - b);
+          const otherLimit = getRepairSpanLimit(profile, mergedOther.length);
+          if (
+            !otherBusy &&
+            mergedOther.length <= 5 &&
+            posSpanOfMidis(mergedOther) <= otherLimit + 1e-6
+          ) {
+            const otherLabel = otherHand === "RH" ? "右手" : "左手";
+            const pitchTxt = midiToPitchLabel(candidateMove.midi);
+            options.push({
+              optionId: `${repairId}:hand-redistribution:0`,
+              strategy: "hand-redistribution",
+              label: `${otherLabel}分担 1 音`,
+              description: `将 ${pitchTxt} 移交${otherLabel}分担，消除当前${handLabel}无法通过指法绕开的 3–4/4–5 尺侧极限拉扯。`,
+              fidelityScore: 95,
+              previewSummary: `${pitchTxt} 移交${otherLabel}分担`,
+              edits: [
+                {
+                  kind: "reassign-hand",
+                  noteUid: candidateMove.noteUid,
+                  targetHand: otherHand,
+                },
+              ],
+            });
+          }
+        }
+
+        const arpOpt = buildArpeggiateOption(repairId, slice, 88);
+        if (arpOpt) {
+          options.push({
+            ...arpOpt,
+            description: `将该和弦标记为滚奏琶音，保留全部音高同时避免初学阶段硬撑 3–4/4–5 尺侧肌腱。`,
+          });
+        }
+
+        options.sort((a, b) => b.fidelityScore - a.fidelityScore);
+        if (options.length > 0) {
+          suggestions.push({
+            repairId,
+            measureIndex: slice.measureIndex,
+            sliceId: slice.sliceId,
+            hand: slice.hand,
+            onsetTick: slice.onsetTick,
+            ...(slice.isGrace ? { isGrace: true, graceOrder: slice.notes[0]?.graceOrder ?? 0 } : {}),
+            issueKind: "ulnar-coupling-strain",
+            summary: `第${slice.measureIndex + 1}小节 · ${handLabel} · ${formatChordPreview(midis)}（尺侧 3–4/4–5 无法绕开极限拉扯）`,
+            maxSemitones: maxChordSemitones,
+            options,
+          });
+        }
+      }
+    }
+
     // 3. held-over-octave (non-pedal held note colliding over octave with subsequent slice)
     for (const held of slice.heldNotes) {
       if (held.pedalSustained || seenHeldConflictUids.has(held.noteUid)) continue;
@@ -565,7 +658,89 @@ export function analyzeScoreRepairSuggestions(
           maxHeldSemitones = Math.abs(n.midi - held.midi);
         }
       }
-      if (maxHeldDist <= heldLimit + 1e-6) continue;
+      if (maxHeldDist <= heldLimit + 1e-6) {
+        // 3b. held ulnar coupling strain: non-pedal held note locked onto extreme 3-4/4-5 coupling
+        if (handUlnar && fingerByNoteUid) {
+          const heldFinger = fingerByNoteUid[held.noteUid];
+          if (heldFinger && heldFinger >= 3) {
+            const scale = getSpanScale(profile);
+            const { candidates } = generateSliceCandidates(slice, false);
+            let minHeldUlnarSeverity = Infinity;
+            let anyCandFeasible = false;
+            for (const cand of candidates) {
+              if (cand.includes(heldFinger)) continue;
+              let candMaxSev = 0;
+              for (let i = 0; i < slice.notes.length; i++) {
+                const hEval = computeHeldUlnarCouplingCost(
+                  held.midi,
+                  heldFinger,
+                  slice.notes[i].midi,
+                  cand[i],
+                  0.25,
+                  slice.hand,
+                  scale,
+                  handUlnar
+                );
+                if (hEval.ulnarStrainSeverity > candMaxSev) {
+                  candMaxSev = hEval.ulnarStrainSeverity;
+                }
+              }
+              anyCandFeasible = true;
+              if (candMaxSev < minHeldUlnarSeverity) {
+                minHeldUlnarSeverity = candMaxSev;
+              }
+            }
+
+            if (anyCandFeasible && minHeldUlnarSeverity >= 0.85) {
+              const rootEv = rootEventByUid.get(held.noteUid);
+              const heldOnsetTick = held.onsetTick ?? rootEv?.onsetTick;
+              if (heldOnsetTick !== undefined) {
+                const newDurationTick = slice.onsetTick - heldOnsetTick;
+                const origTotalTick = held.endTick - heldOnsetTick;
+                if (newDurationTick > 0 && newDurationTick < origTotalTick) {
+                  seenHeldConflictUids.add(held.noteUid);
+                  const heldLabel = midiToPitchLabel(held.midi);
+                  const repairId = `repair:${slice.sliceId}:ulnar-coupling-strain:${held.noteUid}`;
+                  suggestions.push({
+                    repairId,
+                    measureIndex: slice.measureIndex,
+                    sliceId: slice.sliceId,
+                    hand: slice.hand,
+                    onsetTick: slice.onsetTick,
+                    ...(slice.isGrace ? { isGrace: true, graceOrder: slice.notes[0]?.graceOrder ?? 0 } : {}),
+                    issueKind: "ulnar-coupling-strain",
+                    heldTarget: {
+                      midi: held.midi,
+                      onsetTick: heldOnsetTick,
+                      endTick: held.endTick,
+                    },
+                    summary: `第${slice.measureIndex + 1}小节 · ${handLabel} · 保持音 ${heldLabel} 与 ${formatChordPreview(midis)}（持音尺侧耦合拉扯）`,
+                    maxSemitones: maxHeldSemitones,
+                    options: [
+                      {
+                        optionId: `${repairId}:clip-duration:0`,
+                        strategy: "clip-duration",
+                        label: "微缩持音释放尺侧",
+                        description: `将保持音 ${heldLabel} 提前至第${slice.measureIndex + 1}小节前释放，避免按住 ${heldFinger} 指硬抬相邻尺侧指。`,
+                        fidelityScore: 86,
+                        previewSummary: `${heldLabel} 时值裁剪为 ${newDurationTick} ticks`,
+                        edits: [
+                          {
+                            kind: "clip-duration",
+                            noteUid: held.noteUid,
+                            newDurationTick,
+                          },
+                        ],
+                      },
+                    ],
+                  });
+                }
+              }
+            }
+          }
+        }
+        continue;
+      }
 
       const rootEv = rootEventByUid.get(held.noteUid);
       const heldOnsetTick = held.onsetTick ?? rootEv?.onsetTick;

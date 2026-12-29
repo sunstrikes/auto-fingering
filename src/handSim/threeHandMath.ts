@@ -340,7 +340,9 @@ export type ThreeHandSyncFn = (
   lhSim: HandSimHandState | null,
   rhSim: HandSimHandState | null,
   lhResting: boolean,
-  rhResting: boolean
+  rhResting: boolean,
+  lhUlnarStrain?: [number, number] | null,
+  rhUlnarStrain?: [number, number] | null
 ) => void;
 
 export interface ThreeHandOverlayProps {
@@ -348,6 +350,8 @@ export interface ThreeHandOverlayProps {
   rhPosture: HandPosture;
   lhSim: HandSimHandState | null;
   rhSim: HandSimHandState | null;
+  lhUlnarStrain?: [number, number] | null;
+  rhUlnarStrain?: [number, number] | null;
   lhDimmed: boolean;
   rhDimmed: boolean;
   viewBoxTop: number;

@@ -35,6 +35,10 @@ const ISSUE_BADGE_META: Record<
     text: "超五指",
     className: "border-amber-200 bg-amber-50 text-amber-800",
   },
+  "ulnar-coupling-strain": {
+    text: "尺侧高张力",
+    className: "border-rose-200 bg-rose-50 text-rose-800",
+  },
 };
 
 export function ScoreRepairPanel({

@@ -1,4 +1,4 @@
-import type { Finger, Hand, HandSpanProfile, SpanPreset } from "../domain/types";
+import type { Finger, Hand, HandSpanProfile, HandUlnarProfile, SpanPreset } from "../domain/types";
 
 const BLACK_SEMITONES = new Set([1, 3, 6, 8, 10]);
 
@@ -117,4 +117,91 @@ export function getMaxSpan(fLow: Finger, fHigh: Finger, scale: number): number {
 
 export function getComfortSpan(fLow: Finger, fHigh: Finger, scale: number): number {
   return BASE_MAX_SPAN[fLow][fHigh] * scale;
+}
+
+export interface EffectivePairSpans {
+  /** Physiological hard reachable ceiling (pure-octave capped, independent of ulnar stiffness). */
+  hardMaxSpan: number;
+  /** Ulnar protective guardrail threshold; exceeding incurs steep soft quadratic penalty. */
+  guardMaxSpan: number;
+  /** Zero-guardrail comfort threshold for ulnar pairs (> 1.10 * scale to protect gentle finger 4). */
+  ulnarComfortSpan: number;
+  /** Effective pair stiffness in [0, 1] (`0` for non-ulnar pairs or standard profile). */
+  pairStiffness: number;
+}
+
+/**
+ * Three-tier decoupled span thresholds for any finger pair `(fA, fB)`:
+ * - `hardMaxSpan`: preserves pure-octave `MAX_SPAN_CEILING` for `hasUnreachableSpan` & hard repair.
+ * - `guardMaxSpan`: tightens `3-4`, `4-5`, and (mildly) series-coupled `3-5` without falsely
+ *   blocking playable 4-note chords.
+ * - `ulnarComfortSpan`: keeps adjacent white-key steps (`1.0` wk) inside the zero-guardrail zone.
+ */
+export function getEffectivePairSpans(
+  fA: Finger,
+  fB: Finger,
+  scale: number,
+  ulnar?: HandUlnarProfile
+): EffectivePairSpans {
+  const low = Math.min(fA, fB) as Finger;
+  const high = Math.max(fA, fB) as Finger;
+  const baseMax = BASE_MAX_SPAN[low][high];
+  const hardMaxSpan = Math.min(baseMax * scale, MAX_SPAN_CEILING[low][high]);
+
+  if (!ulnar || low === high) {
+    return {
+      hardMaxSpan,
+      guardMaxSpan: hardMaxSpan,
+      ulnarComfortSpan: baseMax * scale,
+      pairStiffness: 0,
+    };
+  }
+
+  const s34 = Math.max(0, Math.min(1, 1 - ulnar.flex34));
+  const s45 = Math.max(0, Math.min(1, 1 - ulnar.flex45));
+
+  if (s34 === 0 && s45 === 0) {
+    return {
+      hardMaxSpan,
+      guardMaxSpan: hardMaxSpan,
+      ulnarComfortSpan: baseMax * scale,
+      pairStiffness: 0,
+    };
+  }
+
+  if (low === 3 && high === 4) {
+    return {
+      hardMaxSpan,
+      guardMaxSpan: Math.min(hardMaxSpan, (2.4 - 0.95 * s34) * scale),
+      ulnarComfortSpan: Math.max(1.1, 1.65 - 0.55 * s34) * scale,
+      pairStiffness: s34,
+    };
+  }
+
+  if (low === 4 && high === 5) {
+    return {
+      hardMaxSpan,
+      guardMaxSpan: Math.min(hardMaxSpan, (2.6 - 0.95 * s45) * scale),
+      ulnarComfortSpan: Math.max(1.15, 1.8 - 0.6 * s45) * scale,
+      pairStiffness: s45,
+    };
+  }
+
+  if (low === 3 && high === 5) {
+    const s35 = 0.6 * s34 + 0.4 * s45;
+    const guardBase = Math.min(baseMax, Math.max(3.2, baseMax - 0.75 * s35));
+    return {
+      hardMaxSpan,
+      guardMaxSpan: Math.min(hardMaxSpan, guardBase * scale),
+      ulnarComfortSpan: Math.max(2.15, 3.2 - 0.65 * s35) * scale,
+      pairStiffness: s35,
+    };
+  }
+
+  return {
+    hardMaxSpan,
+    guardMaxSpan: hardMaxSpan,
+    ulnarComfortSpan: baseMax * scale,
+    pairStiffness: 0,
+  };
 }

@@ -24,6 +24,8 @@ from .protocol import (
     HandSimHands,
     HandSimRequest,
     HandSimResponse,
+    HandSimUlnarProfile,
+    HandSimUlnarStrain,
     KeyContactInput,
     key_x_mm,
 )
@@ -177,6 +179,7 @@ class _ScoreCacheEntry:
     score_start_sec: float
     score_end_sec: float
     window_bounds: list[tuple[float, float]]
+    ulnar_profile: HandSimUlnarProfile | None = None
     windows: dict[int, CachedWindow] = field(default_factory=dict)
     preserve_candidates: dict[int, tuple[Hand, CachedWindow]] = field(default_factory=dict)
     reused_window_indices: set[int] = field(default_factory=set)
@@ -410,12 +413,27 @@ def _merge_single_hand_frames(
             if dirty_hand == "RH"
             else HandSimHands(LH=_clone_hand_state(d_hs), RH=_clone_hand_state(p_hs))
         )
+        merged_strain: HandSimUlnarStrain | None = None
+        if d_fr.ulnarStrain is not None or p_fr.ulnarStrain is not None:
+            d_s = d_fr.ulnarStrain
+            p_s = p_fr.ulnarStrain
+            if dirty_hand == "RH":
+                merged_strain = HandSimUlnarStrain(
+                    LH=list(p_s.LH) if p_s is not None else [0.0, 0.0],
+                    RH=list(d_s.RH) if d_s is not None else [0.0, 0.0],
+                )
+            else:
+                merged_strain = HandSimUlnarStrain(
+                    LH=list(d_s.LH) if d_s is not None else [0.0, 0.0],
+                    RH=list(p_s.RH) if p_s is not None else [0.0, 0.0],
+                )
         merged.append(
             HandSimFrame(
                 timeSec=float(d_fr.timeSec),
                 hands=hands,
                 keyDepthsMm=depths,
                 extraMidis=sorted(extra) if extra else None,
+                ulnarStrain=merged_strain,
             )
         )
     return merged
@@ -647,9 +665,10 @@ class WindowedSimulationScheduler:
             score_start_sec=score_start,
             score_end_sec=score_end,
             window_bounds=bounds,
+            ulnar_profile=request.ulnarProfile,
         )
 
-        if prev_entry is not None:
+        if prev_entry is not None and prev_entry.ulnar_profile == request.ulnarProfile:
             dirty_by_hand = _compute_dirty_intervals_by_hand(
                 prev_entry.contacts,
                 request.contacts,
@@ -752,6 +771,7 @@ class WindowedSimulationScheduler:
                     initial_qvel=prev_win.final_qvel if can_hot else None,
                     last_pad_contact_sec=prev_win.last_pad_contact_sec if can_hot else None,
                     preroll_sec=0.0 if can_hot else WINDOW_PREROLL_SEC,
+                    ulnar_profile=entry.ulnar_profile,
                 )
                 merged_frames = _merge_single_hand_frames(
                     sim_res.response.frames,
@@ -799,6 +819,7 @@ class WindowedSimulationScheduler:
                 initial_qvel=prev_win.final_qvel if can_hot_dual else None,
                 last_pad_contact_sec=prev_win.last_pad_contact_sec if can_hot_dual else None,
                 preroll_sec=0.0 if can_hot_dual else WINDOW_PREROLL_SEC,
+                ulnar_profile=entry.ulnar_profile,
             )
             win_obj = CachedWindow.from_frames(
                 index=idx,

@@ -123,6 +123,8 @@ export function useStudioScoreController({
     try {
       result = await client.solve(slicesToSolve, profile, {
         ignoreExistingFingerings: false,
+        ...(score.slurSpans ? { slurSpans: score.slurSpans } : {}),
+        ...(score.pedalIntervals ? { pedalIntervals: score.pedalIntervals } : {}),
         ...(isModelAssist
           ? {
               priorMode: store.priorMode,

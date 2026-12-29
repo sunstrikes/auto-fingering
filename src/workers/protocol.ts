@@ -3,7 +3,9 @@ import type {
   Finger,
   HandSpanProfile,
   OnsetSlice,
+  PedalInterval,
   PriorMode,
+  SlurSpan,
   SolveResult,
 } from "../domain/types";
 
@@ -16,6 +18,8 @@ export interface FullSolveWorkerRequest {
   priorMode?: PriorMode;
   lambda?: number;
   customModelBaseUrl?: string;
+  slurSpans?: readonly SlurSpan[];
+  pedalIntervals?: readonly PedalInterval[];
 }
 
 export interface LocalResolveWorkerRequest {

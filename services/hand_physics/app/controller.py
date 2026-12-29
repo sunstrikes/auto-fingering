@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Mapping
 
 import inspect
@@ -57,6 +58,14 @@ _BLACK_TARGET_Y_SVG_M: dict[int, float] = {
     3: 0.093,
     4: 0.096,
     5: 0.094,
+}
+
+# Distal phalanx lengths (distal_site -> tip_site, m) matching services/hand_physics/assets/piano_hands_m.xml.
+_DISTAL_PHALANX_LEN_M: dict[int, float] = {
+    2: 0.0180,
+    3: 0.0199,
+    4: 0.0187,
+    5: 0.0154,
 }
 
 # Inactive finger abduction fan (radians) keeping raised fingers separated and clear of active neighbors.
@@ -131,6 +140,66 @@ class HandRigIndices:
 
 
 @dataclass(frozen=True)
+class KeyGeometry:
+    """Physical key surface envelope and hinge geometry extracted directly from MJCF."""
+
+    midi: int
+    is_black: bool
+    center_x_m: float
+    y_hinge_m: float
+    lever_m: float
+    z_top_m: float
+    travel_m: float
+    x_min_m: float
+    x_max_m: float
+    y_min_m: float
+    y_max_m: float
+    rear_x_min_m: float | None = None
+    rear_x_max_m: float | None = None
+    rear_center_x_m: float | None = None
+    rear_left_wall_m: float = 0.0
+    rear_right_wall_m: float = 0.0
+    rear_avail_radius_m: float = 0.0
+    neighbor_black_x: tuple[tuple[float, float], ...] = ()
+    neighbor_black_front_y_m: float = -0.1175
+
+
+@dataclass(frozen=True)
+class KeySurfaceRegion:
+    """Convex feasible contact box on a piano key surface in MuJoCo world coordinates (m)."""
+
+    midi: int
+    finger: int
+    is_black: bool
+    x_min: float
+    x_max: float
+    y_min: float
+    y_max: float
+    x_pref: float
+    y_pref: float
+    z_top: float
+    travel: float
+    y_hinge: float
+    lever_m: float
+    pad_radius_m: float
+    w_pref_x: float
+    w_pref_y: float
+    in_rear_corridor: bool = False
+
+    def lever_ratio(self, y_m: float) -> float:
+        """Ratio of effective contact lever arm at y_m to nominal front-edge lever arm."""
+        return max(0.45, min(1.0, (self.y_hinge - y_m) / self.lever_m))
+
+    def contact_z(self, y_m: float) -> float:
+        """Exact fingertip-center Z when the hinged key rests on its bottom stop at depth y_m."""
+        return self.z_top - self.travel * self.lever_ratio(y_m) + self.pad_radius_m
+
+    def z_slope_y(self) -> float:
+        """Partial derivative d(contact_z)/d(y_m) along the depressed key slope."""
+        return self.travel / self.lever_m
+
+
+@dataclass(frozen=True)
 class PianoRigIndex:
     """Index of both M-hand rigs and all 88 hinged piano keys in the MuJoCo model."""
 
@@ -140,6 +209,7 @@ class PianoRigIndex:
     key_geom_to_midi: dict[int, int]
     dp_geom_to_hand_finger: dict[int, tuple[Hand, int]]
     geom_to_hand: dict[int, Hand]
+    key_geoms: tuple[KeyGeometry, ...]
 
     @classmethod
     def from_model(cls, model: mujoco.MjModel) -> PianoRigIndex:
@@ -208,17 +278,131 @@ class PianoRigIndex:
         key_qpos = np.zeros(HAND_SIM_KEY_COUNT, dtype=np.intp)
         key_lever = np.zeros(HAND_SIM_KEY_COUNT, dtype=float)
         key_geom_to_midi: dict[int, int] = {}
+        d_ref = mujoco.MjData(model)
+        mujoco.mj_forward(model, d_ref)
+        raw_geoms: list[KeyGeometry] = []
         for midi in range(HAND_SIM_MIN_MIDI, HAND_SIM_MAX_MIDI + 1):
             idx = midi - HAND_SIM_MIN_MIDI
             jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, f"key_{midi}_hinge")
             if jid < 0:
                 raise RuntimeError(f"Missing MJCF key joint key_{midi}_hinge")
             key_qpos[idx] = int(model.jnt_qposadr[jid])
-            key_lever[idx] = 135.0 if is_black_key(midi) else 175.0
+            black = is_black_key(midi)
+            lever_mm = 135.0 if black else 175.0
+            key_lever[idx] = lever_mm
             for suffix in ("geom", "front_geom", "rear_geom"):
                 gid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, f"key_{midi}_{suffix}")
                 if gid >= 0:
                     key_geom_to_midi[int(gid)] = midi
+
+            bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, f"key_{midi}")
+            y_hinge_m = float(d_ref.xpos[bid][1]) if bid >= 0 else (0.0175 if black else 0.016375)
+            center_x_m = key_x_mm(midi) / 1000.0
+            if black:
+                gid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, f"key_{midi}_geom")
+                gp = d_ref.geom_xpos[gid]
+                gs = model.geom_size[gid]
+                raw_geoms.append(
+                    KeyGeometry(
+                        midi=midi,
+                        is_black=True,
+                        center_x_m=center_x_m,
+                        y_hinge_m=y_hinge_m,
+                        lever_m=lever_mm / 1000.0,
+                        z_top_m=float(gp[2] + gs[2]),
+                        travel_m=0.008,
+                        x_min_m=float(gp[0] - gs[0]),
+                        x_max_m=float(gp[0] + gs[0]),
+                        y_min_m=float(gp[1] - gs[1]),
+                        y_max_m=float(gp[1] + gs[1]),
+                    )
+                )
+            else:
+                fgid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, f"key_{midi}_front_geom")
+                rgid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, f"key_{midi}_rear_geom")
+                fgp = d_ref.geom_xpos[fgid]
+                fgs = model.geom_size[fgid]
+                rear_x_min: float | None = None
+                rear_x_max: float | None = None
+                if rgid >= 0:
+                    rgp = d_ref.geom_xpos[rgid]
+                    rgs = model.geom_size[rgid]
+                    rear_x_min = float(rgp[0] - rgs[0])
+                    rear_x_max = float(rgp[0] + rgs[0])
+                raw_geoms.append(
+                    KeyGeometry(
+                        midi=midi,
+                        is_black=False,
+                        center_x_m=center_x_m,
+                        y_hinge_m=y_hinge_m,
+                        lever_m=lever_mm / 1000.0,
+                        z_top_m=float(fgp[2] + fgs[2]),
+                        travel_m=0.010,
+                        x_min_m=float(fgp[0] - fgs[0]),
+                        x_max_m=float(fgp[0] + fgs[0]),
+                        y_min_m=float(fgp[1] - fgs[1]),
+                        y_max_m=float(fgp[1] + fgs[1]),
+                        rear_x_min_m=rear_x_min,
+                        rear_x_max_m=rear_x_max,
+                    )
+                )
+
+        key_geoms_list: list[KeyGeometry] = []
+        for idx, kg in enumerate(raw_geoms):
+            if kg.is_black:
+                key_geoms_list.append(kg)
+                continue
+            nb_boxes: list[tuple[float, float]] = []
+            nb_front_y = -0.1175
+            for nb_idx in (idx - 1, idx + 1):
+                if 0 <= nb_idx < len(raw_geoms) and raw_geoms[nb_idx].is_black:
+                    nb_kg = raw_geoms[nb_idx]
+                    nb_boxes.append((nb_kg.x_min_m, nb_kg.x_max_m))
+                    nb_front_y = min(nb_front_y, nb_kg.y_min_m)
+            rear_cx: float | None = None
+            rear_avail_r = 0.0
+            l_wall = 0.0
+            r_wall = 0.0
+            if kg.rear_x_min_m is not None and kg.rear_x_max_m is not None:
+                rear_cx = 0.5 * (kg.rear_x_min_m + kg.rear_x_max_m)
+                if idx > 0:
+                    l_nb = raw_geoms[idx - 1]
+                    l_wall = l_nb.x_max_m if l_nb.is_black else (
+                        l_nb.rear_x_max_m if l_nb.rear_x_max_m is not None else l_nb.x_max_m
+                    )
+                else:
+                    l_wall = kg.rear_x_min_m - 0.010
+                if idx + 1 < len(raw_geoms):
+                    r_nb = raw_geoms[idx + 1]
+                    r_wall = r_nb.x_min_m if r_nb.is_black else (
+                        r_nb.rear_x_min_m if r_nb.rear_x_min_m is not None else r_nb.x_min_m
+                    )
+                else:
+                    r_wall = kg.rear_x_max_m + 0.010
+                rear_avail_r = max(0.0, min(rear_cx - l_wall, r_wall - rear_cx))
+            key_geoms_list.append(
+                KeyGeometry(
+                    midi=kg.midi,
+                    is_black=False,
+                    center_x_m=kg.center_x_m,
+                    y_hinge_m=kg.y_hinge_m,
+                    lever_m=kg.lever_m,
+                    z_top_m=kg.z_top_m,
+                    travel_m=kg.travel_m,
+                    x_min_m=kg.x_min_m,
+                    x_max_m=kg.x_max_m,
+                    y_min_m=kg.y_min_m,
+                    y_max_m=kg.y_max_m,
+                    rear_x_min_m=kg.rear_x_min_m,
+                    rear_x_max_m=kg.rear_x_max_m,
+                    rear_center_x_m=rear_cx,
+                    rear_left_wall_m=l_wall,
+                    rear_right_wall_m=r_wall,
+                    rear_avail_radius_m=rear_avail_r,
+                    neighbor_black_x=tuple(nb_boxes),
+                    neighbor_black_front_y_m=nb_front_y,
+                )
+            )
 
         return cls(
             hands=hands,
@@ -227,6 +411,7 @@ class PianoRigIndex:
             key_geom_to_midi=key_geom_to_midi,
             dp_geom_to_hand_finger=dp_geom_to_hand_finger,
             geom_to_hand=geom_to_hand,
+            key_geoms=tuple(key_geoms_list),
         )
 
 
@@ -244,88 +429,128 @@ def make_resting_qpos(rig: HandRigIndices, wrist_tx_override: float | None = Non
     return np.clip(q, rig.q_lo, rig.q_hi)
 
 
-def _target_xy_m(
+def _build_key_surface_region(
     hand: Hand,
+    kg: KeyGeometry,
     finger: int,
-    midi: int,
-    notes: list[tuple[int, int]],
-    finger_x_offsets: Mapping[int, float] | None = None,
-    finger_y_offsets: Mapping[int, float] | None = None,
-) -> tuple[float, float, bool]:
-    """Compute anatomical key strike target (x_m, y_mj_m, is_black) preventing neighbor cross-talk."""
-    black = is_black_key(midi)
-    x_m = key_x_mm(midi) / 1000.0
-    span_semitones = (max(m for _, m in notes) - min(m for _, m in notes)) if len(notes) > 1 else 0
-    has_inner_white = any((not is_black_key(m)) and f in (2, 3, 4) for f, m in notes)
-
-    if not black and finger == 1 and span_semitones >= 7:
-        outer_neighbor_black = (
-            (hand == "LH" and is_black_key(midi + 1))
-            or (hand == "RH" and is_black_key(midi - 1))
-        )
-        x_bias = (
-            0.0056
-            if (span_semitones >= 13 and any(is_black_key(m) for _, m in notes) and outer_neighbor_black)
-            else 0.0030
-        )
-        x_m += -x_bias if hand == "RH" else x_bias
-    elif not black and finger == 5 and span_semitones >= 11:
-        x_bias = 0.0026
-        x_m += x_bias if hand == "RH" else -x_bias
-    elif any(is_black_key(m) for _, m in notes) and not black and finger == 2 and span_semitones <= 6 and any(f == 1 and is_black_key(m) for f, m in notes):
-        # Bias index pad away from neighboring black key edge when thumb plays an upper/lower black key.
-        x_m += -0.0038 if hand == "LH" else 0.0038
-    elif any(is_black_key(m) for _, m in notes) and not black and finger in (2, 3) and any(f == 1 and is_black_key(m) and abs(midi - m) <= 3 for f, m in notes) and any(f in (4, 5) and is_black_key(m) for f, m in notes):
-        # Keep inner white finger centered away from close thumb-side black key in mixed outer-black chords.
-        x_m += -0.0030 if hand == "LH" else 0.0030
-    elif any(is_black_key(m) for _, m in notes) and not black and finger >= 2 and is_black_key(midi - 1) and not is_black_key(midi + 1) and not (any(f == 1 and is_black_key(m) for f, m in notes) and any(f in (4, 5) and is_black_key(m) for f, m in notes)):
-        # Nudge white fingers on B/E slightly toward open white-key gap away from adjacent black key edge.
-        x_m += 0.0028
-    elif hand == "LH" and any(is_black_key(m) for _, m in notes) and not black and finger >= 2 and not is_black_key(midi - 1) and is_black_key(midi + 1):
-        # Nudge LH C/F white fingers slightly left away from right-neighbor C#/F# black key when thumb pulls right.
-        x_m -= 0.0026
-    elif hand == "RH" and any(f == 1 and is_black_key(m) for f, m in notes) and not black and finger >= 4 and not is_black_key(midi - 1) and is_black_key(midi + 1):
-        # Nudge RH C/F pinky/ring slightly left away from right-neighbor C#/F# black key wall on black-thumb chords.
-        x_m -= 0.0042
-    elif black and finger == 5 and any(f == 1 and is_black_key(m) for f, m in notes) and has_inner_white:
-        # Bias outer black-key pinky slightly outward away from adjacent white key edge in outer-black chords.
-        x_m += 0.0026 if hand == "RH" else -0.0026
-    elif black and finger == 1 and span_semitones >= 10 and any(f_o in (4, 5) and not is_black_key(m_o) for f_o, m_o in notes):
-        # Step black-key thumb slightly outward away from adjacent black key edge (e.g. Bb4 over Ab4).
-        x_m += 0.0020 if hand == "LH" else -0.0020
-    if finger_x_offsets and finger in finger_x_offsets:
-        x_m += float(finger_x_offsets[finger])
-
-    has_black_thumb_only = (
-        any(f == 1 and is_black_key(m) for f, m in notes)
-        and any(not is_black_key(m) for _, m in notes)
-        and not any(f in (4, 5) and is_black_key(m) for f, m in notes)
-    )
-    if black:
-        y_svg_m = _BLACK_TARGET_Y_SVG_M[finger]
-        if finger == 1 and has_black_thumb_only:
-            y_svg_m = 0.109 if (span_semitones >= 7 and any(f == 3 for f, _ in notes)) else 0.107
-        elif finger == 1 and span_semitones >= 7:
-            y_svg_m = 0.104
-        elif finger in (1, 4, 5) and any(not is_black_key(m) for _, m in notes):
-            # Place outer black-key pads close to black-key front so inner fingers comfortably reach white keys.
-            y_svg_m = 0.107 if has_inner_white else 0.101
+    *,
+    x_offset: float = 0.0,
+    y_offset_svg: float = 0.0,
+    tight_box: bool = False,
+) -> KeySurfaceRegion:
+    """Build a collision-safe convex contact box on one key derived from MJCF geometry."""
+    r_m = M_HAND_PAD_RADIUS_MM[finger] / 1000.0
+    if kg.is_black:
+        # Keep black-key contact well inside the +-6.9 mm top flat so fast leaps never roll off the edge.
+        half_x = min(0.0018, max(0.0012, 0.5 * (kg.x_max_m - kg.x_min_m) - 0.55 * r_m))
+        x_lo = kg.center_x_m - half_x
+        x_hi = kg.center_x_m + half_x
+        # Stay safely behind black-key front cliff (+8.0 mm) and forward of fallboard (-72 mm).
+        y_lo = kg.y_min_m + 0.0080
+        y_hi = -0.072
+        x_pref = kg.center_x_m
+        y_pref = -_BLACK_TARGET_Y_SVG_M[finger]
+        w_pref_x = 180.0
+        w_pref_y = 10.0
     else:
-        y_svg_m = _WHITE_TARGET_Y_SVG_M[finger]
-        # Keep white-key pads cleanly forward on wide front pad when paired with outer black keys.
-        if has_black_thumb_only and finger >= 2:
-            y_svg_m = 0.151 if (span_semitones >= 7 and any(f == 3 for f, _ in notes)) else 0.153
-        elif finger in (2, 3, 4, 5) and any(is_black_key(m) for _, m in notes):
-            y_svg_m = max(y_svg_m, 0.151 if finger == 5 else 0.148)
-        elif finger == 1 and span_semitones >= 7:
-            y_svg_m = 0.154 if (any(is_black_key(m) for _, m in notes) and span_semitones >= 13) else 0.152
-    if hand == "RH" and any(f == 1 and is_black_key(m) for f, m in notes) and not black and finger >= 4 and not is_black_key(midi - 1) and is_black_key(midi + 1):
-        # Step pad forward on F/C so pinky proximal phalanx clears F#/C# black key wall cleanly.
-        y_svg_m = max(y_svg_m, 0.159)
-        y_svg_m = min(0.159, y_svg_m)
-    if finger_y_offsets and finger in finger_y_offsets:
-        y_svg_m = max(0.060, min(0.156, y_svg_m + float(finger_y_offsets[finger])))
-    return x_m, -y_svg_m, black
+        # Adjacent white-key edge is 12.2 mm from key center (23.5 mm pitch - 11.3 mm half-width).
+        # Reserve pad radius + 3.8 mm capsule-tilt/PD margin so fingers never scrape adjacent white keys.
+        half_x = min(0.0022, max(0.0010, 0.0122 - r_m - 0.0038))
+        if finger == 1:
+            # Thumb f1_dp_col extends 26 mm toward the palm (+X on RH, -X on LH): never shift palm-ward,
+            # while allowing slight outward reach away from the palm on wide spans.
+            if hand == "RH":
+                x_lo = kg.center_x_m - 0.0032
+                x_hi = kg.center_x_m
+            else:
+                x_lo = kg.center_x_m
+                x_hi = kg.center_x_m + 0.0032
+        else:
+            x_lo = kg.center_x_m - half_x
+            x_hi = kg.center_x_m + half_x
+        # Stay cleanly inside wide front pad: 3.6 mm behind front cliff, and far enough forward of flanking
+        # black keys that curled distal joints (+8-10 mm deeper in +Y than tip) clear the -117.5 mm wall.
+        y_lo = kg.y_min_m + 0.0036
+        y_hi = (kg.neighbor_black_front_y_m - r_m - 0.0095) if kg.neighbor_black_x else -0.100
+        if y_hi < y_lo + 0.004:
+            y_hi = y_lo + 0.004
+        x_pref = kg.center_x_m
+        y_pref = -_WHITE_TARGET_Y_SVG_M[finger]
+        w_pref_x = 150.0
+        w_pref_y = 10.0
+
+    # Honor explicit planner offsets (silent substitution separation, dual-hand deconfliction).
+    if x_offset != 0.0 or tight_box:
+        x_pref = float(np.clip(x_pref + x_offset, kg.x_min_m + 0.001, kg.x_max_m - 0.001))
+        tol_x = 0.0010 if tight_box else 0.0014
+        x_lo = max(kg.x_min_m + 0.001, x_pref - tol_x)
+        x_hi = min(kg.x_max_m - 0.001, x_pref + tol_x)
+    if y_offset_svg != 0.0 or tight_box:
+        y_pref = float(np.clip(y_pref - y_offset_svg, -0.156, -0.060))
+        tol_y = 0.0016 if tight_box else 0.0024
+        y_lo = max(-0.156, y_pref - tol_y)
+        y_hi = min(-0.060, y_pref + tol_y)
+
+    x_pref = float(np.clip(x_pref, x_lo, x_hi))
+    y_pref = float(np.clip(y_pref, y_lo, y_hi))
+    return KeySurfaceRegion(
+        midi=kg.midi,
+        finger=finger,
+        is_black=kg.is_black,
+        x_min=x_lo,
+        x_max=x_hi,
+        y_min=y_lo,
+        y_max=y_hi,
+        x_pref=x_pref,
+        y_pref=y_pref,
+        z_top=kg.z_top_m,
+        travel=kg.travel_m,
+        y_hinge=kg.y_hinge_m,
+        lever_m=kg.lever_m,
+        pad_radius_m=r_m,
+        w_pref_x=w_pref_x,
+        w_pref_y=w_pref_y,
+        in_rear_corridor=False,
+    )
+
+
+def _build_upper_corridor_region(kg: KeyGeometry, finger: int) -> KeySurfaceRegion | None:
+    """Build upper white-key corridor box (rear_geom) when MJCF geometry clears the finger pad cleanly.
+
+    White keys have an L/T-shaped surface: front_geom (wide front pad) union rear_geom (narrow upper strip).
+    Single-flanked white keys (C, E, F, B, C8) have 13.7-14.0 mm rear width (avail radius 7.31-7.45 mm),
+    allowing non-thumb fingers with sufficient lateral clearance to step comfortably into the upper key zone
+    alongside neighboring black keys instead of curling backward onto the front pad.
+    """
+    if kg.is_black or finger == 1 or kg.rear_center_x_m is None:
+        return None
+    if len(kg.neighbor_black_x) > 1:
+        # Avoid double-walled black-key canyons (D, G, A) where lateral dynamic margin is tight on both sides.
+        return None
+    r_m = M_HAND_PAD_RADIUS_MM[finger] / 1000.0
+    if kg.rear_avail_radius_m < r_m + 0.00075:
+        return None
+    rear_cx = kg.rear_center_x_m
+    half_x = min(0.0005, max(0.00015, kg.rear_avail_radius_m - r_m - 0.00065))
+    return KeySurfaceRegion(
+        midi=kg.midi,
+        finger=finger,
+        is_black=False,
+        x_min=rear_cx - half_x,
+        x_max=rear_cx + half_x,
+        y_min=-0.145,
+        y_max=-0.100,
+        x_pref=rear_cx,
+        y_pref=-0.108,
+        z_top=kg.z_top_m,
+        travel=kg.travel_m,
+        y_hinge=kg.y_hinge_m,
+        lever_m=kg.lever_m,
+        pad_radius_m=r_m,
+        w_pref_x=450.0,
+        w_pref_y=6.0,
+        in_rear_corridor=True,
+    )
 
 
 def _make_nominal_playing_qpos(
@@ -339,11 +564,6 @@ def _make_nominal_playing_qpos(
     span_semitones = (max(m for _, m in notes) - min(m for _, m in notes)) if len(notes) > 1 else 0
     wide_span = span_semitones >= 7
     has_white = any(not is_black_key(m) for _, m in notes)
-    mixed_outer_black = (
-        has_black
-        and has_white
-        and any(is_black_key(m) and f in (1, 5) for f, m in notes)
-    )
 
     if notes:
         est_tx = [key_x_mm(midi) / 1000.0 - sign * _FINGER_REST_X_OFFSET_M[f] for f, midi in notes]
@@ -352,54 +572,32 @@ def _make_nominal_playing_qpos(
         if wide_span and 1 in active_fs and 5 in active_fs:
             # Thumb has greater abduction span than pinky; shift palm slightly toward pinky on 1-5 spans.
             q[0] += 0.012 if rig.hand == "RH" else -0.012
-
-    black_thumb_with_white = (
-        has_black
-        and has_white
-        and any(f == 1 and is_black_key(m) for f, m in notes)
-        and not any(f in (4, 5) and is_black_key(m) for f, m in notes)
-    )
-    if span_semitones >= 13 and has_black and any(not is_black_key(m) and f == 1 for f, m in notes):
-        q[1] = 0.238
-        q[2] = 0.060
-    elif black_thumb_with_white:
-        q[1] = 0.244
-        q[2] = 0.058
-    elif mixed_outer_black:
-        q[1] = 0.242
-        q[2] = 0.068
-    elif has_black:
-        q[1] = 0.224
-        q[2] = 0.062
-    elif wide_span:
-        q[1] = 0.252
-        q[2] = 0.060 if len(notes) <= 2 else 0.056
+        mean_pref_y = float(
+            np.mean([
+                -(_BLACK_TARGET_Y_SVG_M[f] if is_black_key(m) else _WHITE_TARGET_Y_SVG_M[f])
+                for f, m in notes
+            ])
+        )
+        q[1] = float(np.clip(0.112 - mean_pref_y, 0.214, 0.264))
     else:
-        q[1] = 0.265
-        q[2] = 0.058
+        q[1] = 0.260
+
+    q[2] = 0.062 if (has_black and not has_white) else (0.060 if has_black else (0.056 if (wide_span and len(notes) >= 3) else 0.058))
 
     # Forearm roll (symmetric across LH/RH): +roll lowers f1 / raises f4-f5; -roll raises f1 / lowers f4-f5.
     black_fingers = [f for f, m in notes if is_black_key(m)]
     roll_nom = 0.0
-    if span_semitones >= 13 and has_black and any(not is_black_key(m) and f == 1 for f, m in notes):
-        q[1] = 0.238
-        q[2] = 0.060
-    elif black_thumb_with_white:
-        roll_nom = -0.10
-    elif any(f in (4, 5) for f in black_fingers) and not any(f == 1 for f in black_fingers):
-        roll_nom = -0.02 if (span_semitones >= 13 and any(f == 1 for f, _ in notes)) else 0.09
-    elif any(f == 1 for f in black_fingers) and not any(f == 5 for f in black_fingers):
+    if any(f == 1 for f in black_fingers) and not any(f in (4, 5) for f in black_fingers):
         roll_nom = -0.08
+    elif any(f in (4, 5) for f in black_fingers) and not any(f == 1 for f in black_fingers):
+        roll_nom = 0.08 if span_semitones < 13 else -0.02
     elif wide_span and len(notes) >= 3:
-        # Pronate slightly toward f4/f5 (-roll lowers outer fingers) on wide multi-note shapes.
-        roll_nom = -0.06
+        roll_nom = -0.05
 
-    pitch_nom = 0.12 if black_thumb_with_white else (0.14 if mixed_outer_black else (0.11 if has_black else (0.04 if (wide_span and len(notes) <= 2) else 0.10)))
-    need_yaw = black_thumb_with_white and wide_span and span_semitones >= 7 and any(f == 3 for f, _ in notes)
-    yaw_nom = -0.06 if (span_semitones >= 13 and has_black and any(not is_black_key(m) and f == 1 for f, m in notes)) else (0.12 if need_yaw else 0.0)
-    q[3:6] = [roll_nom, pitch_nom, yaw_nom]
+    pitch_nom = 0.11 if has_black else (0.04 if (wide_span and len(notes) <= 2) else 0.10)
+    q[3:6] = [roll_nom, pitch_nom, 0.0]
 
-    # Palm arch (cmc4_flex, cmc5_flex): flatten on wide octaves/4-note spans, cup slightly on compact shapes
+    # Palm arch (cmc4_flex, cmc5_flex): flatten on wide octaves/4-note spans, cup slightly on compact shapes.
     cmc_arch = 0.00 if wide_span else (0.04 if len(notes) >= 3 else 0.10)
     thumb_abd_nom = 0.35 if wide_span else 0.08
     q[6:12] = [cmc_arch, cmc_arch + 0.02, thumb_abd_nom, 0.22, 0.22, 0.22]
@@ -410,14 +608,16 @@ def _make_nominal_playing_qpos(
 
 
 class HandIKSolver:
-    """OSQP damped quadratic-program IK solver on MuJoCo kinematics."""
+    """OSQP damped quadratic-program IK solver with convex key-surface contact regions."""
 
     def __init__(self, model: mujoco.MjModel, rig_index: PianoRigIndex) -> None:
         self.model = model
         self.rig_index = rig_index
         self.d_ik = mujoco.MjData(model)
         self._jacp = np.zeros((3, model.nv), dtype=float)
-        self._A = sparse.eye(28, format="csc")
+        self._A_by_dim: dict[int, sparse.csc_matrix] = {
+            28 + 2 * k: sparse.eye(28 + 2 * k, format="csc") for k in range(6)
+        }
         self._cache: dict[
             tuple[
                 Hand,
@@ -432,6 +632,508 @@ class HandIKSolver:
             tuple[object, ...],
             tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
         ] = {}
+
+    def build_key_regions(
+        self,
+        hand: Hand,
+        notes: list[tuple[int, int]],
+        *,
+        finger_x_offsets: Mapping[int, float] | None = None,
+        finger_y_offsets: Mapping[int, float] | None = None,
+    ) -> tuple[dict[int, KeySurfaceRegion], bool]:
+        """Build feasible key-surface contact boxes for active (finger, midi) notes."""
+        has_black = any(is_black_key(midi) for _, midi in notes)
+        same_key_bridge = len({m for _, m in notes}) < len(notes)
+        regions: dict[int, KeySurfaceRegion] = {}
+        for f, midi in notes:
+            kg = self.rig_index.key_geoms[midi - HAND_SIM_MIN_MIDI]
+            x_off = float(finger_x_offsets[f]) if (finger_x_offsets and f in finger_x_offsets) else 0.0
+            y_off = float(finger_y_offsets[f]) if (finger_y_offsets and f in finger_y_offsets) else 0.0
+            regions[f] = _build_key_surface_region(
+                hand,
+                kg,
+                f,
+                x_offset=x_off,
+                y_offset_svg=y_off,
+                tight_box=same_key_bridge,
+            )
+        return regions, has_black
+
+    def measure_tip_xy(
+        self,
+        hand: Hand,
+        qpos: np.ndarray,
+        notes: list[tuple[int, int]],
+    ) -> tuple[tuple[int, float, float], ...]:
+        """Evaluate world fingertip (x_m, y_m) via forward kinematics for active notes."""
+        rig = self.rig_index.hands[hand]
+        self.d_ik.qpos[rig.qpos_idx] = qpos
+        mujoco.mj_kinematics(self.model, self.d_ik)
+        return tuple(
+            (
+                f,
+                float(self.d_ik.site_xpos[rig.tip_site_ids[f - 1]][0]),
+                float(self.d_ik.site_xpos[rig.tip_site_ids[f - 1]][1]),
+            )
+            for f, _ in notes
+        )
+
+    def _solve_ik_core(
+        self,
+        hand: Hand,
+        notes: list[tuple[int, int]],
+        finger_targets: Mapping[int, np.ndarray] | None,
+        *,
+        finger_regions: Mapping[int, KeySurfaceRegion] | None = None,
+        q_init: np.ndarray | None = None,
+        has_black: bool = False,
+        lock_wrist: np.ndarray | None = None,
+        lock_wrist_xy_weight: float = 80.0,
+        lock_wrist_z_weight: float = 22.0,
+        wrist_prior: np.ndarray | None = None,
+        max_iters: int = 24,
+        tip_weights: Mapping[int, float] | None = None,
+        wrist_prior_xy_weight: float = 10.0,
+        q_anchor: np.ndarray | None = None,
+        q_anchor_weights: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, dict[int, tuple[float, float]]]:
+        rig = self.rig_index.hands[hand]
+        q_nom = _make_nominal_playing_qpos(rig, notes, has_black)
+        q_cur = np.clip(q_init.copy() if q_init is not None else q_nom.copy(), rig.q_lo, rig.q_hi)
+
+        span_semitones = (max(m for _, m in notes) - min(m for _, m in notes)) if len(notes) > 1 else 0
+        wide_span = span_semitones >= 7
+        has_white = any(not is_black_key(m) for _, m in notes)
+        notes_by_f = {f: m for f, m in notes}
+
+        active_set = set(finger_regions.keys()) if finger_regions is not None else set(
+            finger_targets.keys() if finger_targets is not None else ()
+        )
+        region_fingers = sorted(finger_regions.keys()) if finger_regions is not None else []
+        region_col: dict[int, int] = {f: 28 + 2 * i for i, f in enumerate(region_fingers)}
+        n_vars = 28 + 2 * len(region_fingers)
+        A_mat = self._A_by_dim[n_vars]
+
+        c_cur: dict[int, np.ndarray] = {}
+        if finger_regions is not None:
+            for f in region_fingers:
+                reg = finger_regions[f]
+                c_cur[f] = np.array([reg.x_pref, reg.y_pref], dtype=float)
+        elif finger_targets is not None:
+            for f, tgt in finger_targets.items():
+                c_cur[f] = np.array([float(tgt[0]), float(tgt[1])], dtype=float)
+
+        w_z_reg = (
+            110.0
+            if len(notes) <= 1
+            else (
+                110.0
+                if (wide_span and not has_black and len(notes) <= 2)
+                else (32.0 if (has_black and has_white) else 45.0)
+            )
+        )
+        w_reg = np.full(28, 0.008, dtype=float)
+        w_reg[0:3] = [0.005, 0.08, w_z_reg]
+        w_reg[3:6] = [
+            0.45 if (has_black or wide_span) else 0.18,
+            0.35 if (wide_span and not has_black and len(notes) <= 2) else (0.28 if (has_black and has_white) else 0.08),
+            0.50 if (has_black or wide_span) else 0.18,
+        ]
+        # Free palm arch cupping (cmc4/5) and thumb CMC1 saddle opposition to optimize hand span.
+        w_reg[6:8] = [0.015, 0.015]
+        w_reg[8:10] = [0.006, 0.012]
+        for base in (12, 16, 20, 24):
+            w_reg[base] = 0.085 if len(notes) >= 2 else 0.025
+
+        if q_anchor is not None:
+            q_nom = np.clip(q_anchor.copy(), rig.q_lo, rig.q_hi)
+            if q_anchor_weights is not None:
+                w_reg = q_anchor_weights.copy()
+        elif lock_wrist is not None:
+            q_nom[0:3] = lock_wrist
+            w_reg[0:3] = [lock_wrist_xy_weight, lock_wrist_xy_weight, lock_wrist_z_weight]
+        elif wrist_prior is not None:
+            q_nom[0:2] = wrist_prior[0:2]
+            w_reg[0:3] = [wrist_prior_xy_weight, wrist_prior_xy_weight, w_z_reg]
+
+        same_key_bridge = len({m for _, m in notes}) < len(notes)
+        for f in range(1, 6):
+            if q_anchor is None and f not in active_set:
+                if f == 1:
+                    if 2 in active_set and has_black:
+                        q_nom[8], q_nom[9], q_nom[10], q_nom[11] = 0.05, -0.32, -0.05, 0.05
+                    else:
+                        q_nom[8], q_nom[9], q_nom[10] = -0.24, -0.28, 0.15
+                else:
+                    base = 12 + (f - 2) * 4
+                    w_reg[base + 1] = 0.80
+                    tight_curl = has_black and not has_white
+                    compact_white = (not has_black) and (not wide_span) and len(notes) <= 2
+                    wide_white_pair = (not has_black) and wide_span and len(notes) <= 2
+                    trailing_ulnar = (
+                        len(notes) >= 2
+                        and f in (4, 5)
+                        and (f - 1 in active_set or (f == 5 and 3 in active_set and 4 not in active_set))
+                        and all(ff not in active_set for ff in range(f, 6))
+                    )
+                    inner_mixed_bridge = (
+                        len(notes) >= 3
+                        and has_black
+                        and has_white
+                        and f in (2, 3)
+                        and any(ff < f for ff in active_set)
+                        and any(ff > f for ff in active_set)
+                    )
+                    natural_curl = tight_curl or trailing_ulnar or inner_mixed_bridge
+                    pip_rest = 1.20 if natural_curl else (0.62 if compact_white else (0.86 if wide_white_pair else 0.52))
+                    dip_rest = 0.60 if natural_curl else (0.34 if compact_white else (0.46 if wide_white_pair else 0.28))
+                    mcp_nom = -0.50 if compact_white else (-0.44 if (wide_white_pair or trailing_ulnar or inner_mixed_bridge) else -0.53)
+                    if f == 5:
+                        if 4 in active_set:
+                            abd_f5 = 0.26 if (has_black and has_white) else (0.52 if wide_span else 0.35)
+                            w_reg[base] = 0.50 if (has_black and has_white) else 1.5
+                        elif len(notes) >= 2 and 3 in active_set and 4 not in active_set:
+                            abd_f5 = 0.28 if wide_span else 0.24
+                            w_reg[base] = 0.35
+                        else:
+                            abd_f5 = _INACTIVE_ABD_RAD[f]
+                        q_nom[base : base + 4] = [abd_f5, mcp_nom, pip_rest, dip_rest]
+                    elif f == 4:
+                        if len(notes) >= 2 and 5 in active_set and not same_key_bridge:
+                            abd_f4 = 0.04
+                            w_reg[base] = 0.35
+                        elif 3 in active_set:
+                            abd_f4 = 0.20 if wide_span else 0.22
+                            w_reg[base] = 0.35 if wide_span else 1.5
+                        else:
+                            abd_f4 = 0.05 if wide_white_pair else (0.02 if wide_span else _INACTIVE_ABD_RAD[f])
+                        q_nom[base : base + 4] = [abd_f4, mcp_nom, pip_rest, dip_rest]
+                    else:
+                        abd_f23 = -0.04 if (wide_white_pair and f == 2) else _INACTIVE_ABD_RAD[f]
+                        q_nom[base : base + 4] = [
+                            abd_f23,
+                            mcp_nom,
+                            1.22 if natural_curl else (0.64 if compact_white else (0.88 if wide_white_pair else 0.54)),
+                            dip_rest,
+                        ]
+
+        mujoco.mj_resetData(self.model, self.d_ik)
+        base_w_tip = np.array([4200.0, 3200.0, 5200.0], dtype=float)
+        white_note_set = {f for f, m in notes if not is_black_key(m)}
+
+        for it in range(max_iters):
+            self.d_ik.qpos[rig.qpos_idx] = q_cur
+            mujoco.mj_kinematics(self.model, self.d_ik)
+            mujoco.mj_comPos(self.model, self.d_ik)
+
+            H = np.zeros((n_vars, n_vars), dtype=float)
+            g = np.zeros(n_vars, dtype=float)
+            H[:28, :28] = np.diag(w_reg)
+            g[:28] = w_reg * (q_cur - q_nom)
+
+            # Keep wrist pitch within natural biomechanical limits so inactive fingers never dip into keys.
+            if q_cur[4] > 0.45 or q_cur[4] < -0.12:
+                pitch_clamped = min(0.45, max(-0.12, float(q_cur[4])))
+                H[4, 4] += 2400.0
+                g[4] += 2400.0 * (q_cur[4] - pitch_clamped)
+
+            max_err = 0.0
+            clear_err = 0.0
+
+            tip_pts: list[np.ndarray] = []
+            for f in range(1, 6):
+                sid = rig.tip_site_ids[f - 1]
+                p_cur = self.d_ik.site_xpos[sid].copy()
+                tip_pts.append(p_cur)
+                mujoco.mj_jacSite(self.model, self.d_ik, self._jacp, None, sid)
+                J = self._jacp[:, rig.dof_idx].copy()
+
+                if f in active_set:
+                    scale = tip_weights.get(f, 1.0) if tip_weights is not None else 1.0
+                    W_tip = np.diag(base_w_tip * scale)
+                    if finger_regions is not None and f in finger_regions:
+                        reg = finger_regions[f]
+                        cf = c_cur[f]
+                        tgt_z = reg.contact_z(float(cf[1]))
+                        tgt_3d = np.array([float(cf[0]), float(cf[1]), tgt_z], dtype=float)
+                        err = p_cur - tgt_3d
+                        max_err = max(max_err, float(np.linalg.norm(err)))
+                        T_f = np.array(
+                            [
+                                [1.0, 0.0],
+                                [0.0, 1.0],
+                                [0.0, reg.z_slope_y()],
+                            ],
+                            dtype=float,
+                        )
+                        idx_c = region_col[f]
+                        JT_W = J.T @ W_tip
+                        TT_W = T_f.T @ W_tip
+                        H[:28, :28] += JT_W @ J
+                        cross = JT_W @ T_f
+                        H[:28, idx_c : idx_c + 2] -= cross
+                        H[idx_c : idx_c + 2, :28] -= cross.T
+                        H[idx_c : idx_c + 2, idx_c : idx_c + 2] += TT_W @ T_f + np.diag(
+                            [reg.w_pref_x, reg.w_pref_y]
+                        )
+                        g[:28] += JT_W @ err
+                        g[idx_c : idx_c + 2] += -TT_W @ err + np.array(
+                            [
+                                reg.w_pref_x * (float(cf[0]) - reg.x_pref),
+                                reg.w_pref_y * (float(cf[1]) - reg.y_pref),
+                            ],
+                            dtype=float,
+                        )
+                    else:
+                        assert finger_targets is not None
+                        tgt_3d = finger_targets[f]
+                        tgt_z = float(tgt_3d[2])
+                        err = p_cur - tgt_3d
+                        max_err = max(max_err, float(np.linalg.norm(err)))
+                        H[:28, :28] += J.T @ W_tip @ J
+                        g[:28] += J.T @ (W_tip @ err)
+
+                    # Geometric black-key clearance for distal phalanx using real MJCF flanking black key envelopes.
+                    midi_f = notes_by_f.get(f)
+                    if midi_f is not None:
+                        kg_f = self.rig_index.key_geoms[midi_f - HAND_SIM_MIN_MIDI]
+                        r_f = M_HAND_PAD_RADIUS_MM[f] / 1000.0
+                        if f in white_note_set and f >= 2 and kg_f.neighbor_black_x:
+                            dsid = rig.distal_site_ids[f - 1]
+                            d_cur = self.d_ik.site_xpos[dsid].copy()
+                            mujoco.mj_jacSite(self.model, self.d_ik, self._jacp, None, dsid)
+                            Jd_full = self._jacp[:, rig.dof_idx].copy()
+                            in_corridor = (
+                                (finger_regions is not None and f in finger_regions and finger_regions[f].in_rear_corridor)
+                                or (
+                                    finger_regions is None
+                                    and finger_targets is not None
+                                    and float(finger_targets[f][1]) > kg_f.neighbor_black_front_y_m - r_f - 0.004
+                                    and kg_f.rear_center_x_m is not None
+                                )
+                            )
+                            # Smoothly ramp active white-key distal uprightness as the distal joint approaches
+                            # the flanking black-key zone (preventing backward-hooked middle phalanges from
+                            # crushing +12 mm black keys without step-switching SQP oscillation).
+                            prox_alpha = 1.0 if in_corridor else float(
+                                np.clip(
+                                    (float(d_cur[1]) - (kg_f.neighbor_black_front_y_m - 0.029)) / 0.012,
+                                    0.0,
+                                    1.0,
+                                )
+                            )
+                            min_arch_dz = (0.42 + 0.36 * prox_alpha) * _DISTAL_PHALANX_LEN_M[f]
+                            cur_arch_dz = float(d_cur[2] - p_cur[2])
+                            if cur_arch_dz < min_arch_dz:
+                                J_rel_z = Jd_full[2] - J[2]
+                                pen_arch = min_arch_dz - cur_arch_dz
+                                w_arch = 2400.0 + 3600.0 * prox_alpha
+                                H[:28, :28] += w_arch * np.outer(J_rel_z, J_rel_z)
+                                g[:28] += -w_arch * pen_arch * J_rel_z
+                            if in_corridor and kg_f.rear_center_x_m is not None:
+                                # Keep the whole distal phalanx centered down the narrow upper corridor centerline
+                                # rather than letting lateral black-key repulsion shove it into the adjacent white key.
+                                err_dx = float(d_cur[0]) - kg_f.rear_center_x_m
+                                Jdx = Jd_full[0]
+                                H[:28, :28] += 2800.0 * np.outer(Jdx, Jdx)
+                                g[:28] += 2800.0 * err_dx * Jdx
+                            elif d_cur[2] < 0.012 + r_f:
+                                blk_front_y = kg_f.neighbor_black_front_y_m
+                                clear_dist = r_f + 0.0025
+                                for bx_lo, bx_hi in kg_f.neighbor_black_x:
+                                    qx = float(np.clip(d_cur[0], bx_lo, bx_hi))
+                                    qy = max(blk_front_y, float(d_cur[1]))
+                                    vx = float(d_cur[0]) - qx
+                                    vy = float(d_cur[1]) - qy
+                                    dist_xy = math.hypot(vx, vy)
+                                    if dist_xy < clear_dist:
+                                        if dist_xy > 1e-6:
+                                            nx, ny = vx / dist_xy, vy / dist_xy
+                                        else:
+                                            nx, ny = 0.0, -1.0
+                                        pen = clear_dist - dist_xy
+                                        Jn = nx * Jd_full[0] + ny * Jd_full[1]
+                                        H[:28, :28] += 2400.0 * np.outer(Jn, Jn)
+                                        g[:28] += -2400.0 * pen * Jn
+                        elif f == 1 and has_black and tgt_z < 0.010:
+                            dsid = rig.distal_site_ids[0]
+                            d_cur = self.d_ik.site_xpos[dsid].copy()
+                            if (
+                                f not in white_note_set
+                                and span_semitones >= 10
+                                and any(ff in (4, 5) and ff in white_note_set for ff in active_set)
+                                and d_cur[1] > -0.132
+                            ):
+                                min_t_dz = 0.0155
+                                if d_cur[2] < min_t_dz:
+                                    mujoco.mj_jacSite(self.model, self.d_ik, self._jacp, None, dsid)
+                                    Jdz = self._jacp[2:3, rig.dof_idx]
+                                    H[:28, :28] += 3600.0 * (Jdz.T @ Jdz)
+                                    g[:28] += 3600.0 * Jdz.T @ np.array([d_cur[2] - (min_t_dz + 0.002)])
+                            elif f in white_note_set and span_semitones >= 12:
+                                min_tw_dz = 0.0085
+                                if d_cur[2] < min_tw_dz:
+                                    mujoco.mj_jacSite(self.model, self.d_ik, self._jacp, None, dsid)
+                                    Jdz = self._jacp[2:3, rig.dof_idx]
+                                    H[:28, :28] += 3600.0 * (Jdz.T @ Jdz)
+                                    g[:28] += 3600.0 * Jdz.T @ np.array([d_cur[2] - (min_tw_dz + 0.002)])
+                else:
+                    # Suspended inactive finger: raise BOTH tip and distal joint safely clear above +12 mm black keys.
+                    min_tip_z = 0.032
+                    if p_cur[2] < min_tip_z:
+                        clear_err = max(clear_err, float(min_tip_z - p_cur[2]))
+                        Jz = J[2:3, :]
+                        H[:28, :28] += 3200.0 * (Jz.T @ Jz)
+                        g[:28] += 3200.0 * Jz.T @ np.array([p_cur[2] - (min_tip_z + 0.003)])
+                    dsid = rig.distal_site_ids[f - 1]
+                    d_cur = self.d_ik.site_xpos[dsid].copy()
+                    min_dist_z = 0.030
+                    if d_cur[2] < min_dist_z:
+                        clear_err = max(clear_err, float(min_dist_z - d_cur[2]))
+                        mujoco.mj_jacSite(self.model, self.d_ik, self._jacp, None, dsid)
+                        Jdz = self._jacp[2:3, rig.dof_idx]
+                        H[:28, :28] += 3200.0 * (Jdz.T @ Jdz)
+                        g[:28] += 3200.0 * Jdz.T @ np.array([d_cur[2] - (min_dist_z + 0.003)])
+
+            # Inter-finger proximity repulsion preventing adjacent phalanx collisions (< 18 mm center distance).
+            for fa in range(1, 5):
+                fb = fa + 1
+                diff = tip_pts[fa - 1] - tip_pts[fb - 1]
+                dist = float(np.linalg.norm(diff))
+                if dist < 0.018 and dist > 1e-6:
+                    nvec = diff / dist
+                    pen = 0.018 - dist
+                    mujoco.mj_jacSite(self.model, self.d_ik, self._jacp, None, rig.tip_site_ids[fa - 1])
+                    Ja = self._jacp[:, rig.dof_idx].copy()
+                    mujoco.mj_jacSite(self.model, self.d_ik, self._jacp, None, rig.tip_site_ids[fb - 1])
+                    Jb = self._jacp[:, rig.dof_idx].copy()
+                    Jn = nvec @ (Ja - Jb)
+                    H[:28, :28] += 1800.0 * np.outer(Jn, Jn)
+                    g[:28] += -1800.0 * pen * Jn
+
+            if finger_regions is None and max_err < 0.00025 and clear_err < 0.002 and it >= 5:
+                break
+
+            H += 1e-4 * np.eye(n_vars)
+            P = sparse.csc_matrix(np.triu(H))
+            l_bound = np.empty(n_vars, dtype=float)
+            u_bound = np.empty(n_vars, dtype=float)
+            step_lim = np.full(28, 0.25, dtype=float)
+            step_lim[0:3] = 0.040
+            l_bound[:28] = np.maximum(-step_lim, rig.q_lo - q_cur)
+            u_bound[:28] = np.minimum(step_lim, rig.q_hi - q_cur)
+            # Keep wrist elevated above keybed edge (>= 40 mm) directly via OSQP box bound
+            # (oscillation-free, unlike switching penalty heuristics) unless an explicit lower wrist lock is requested.
+            if q_anchor is None and (lock_wrist is None or float(lock_wrist[2]) >= 0.040):
+                dq_wz_lo = 0.040 - float(q_cur[2])
+                if dq_wz_lo > l_bound[2]:
+                    l_bound[2] = min(float(u_bound[2]), dq_wz_lo)
+
+            if finger_regions is not None:
+                for f in region_fingers:
+                    reg = finger_regions[f]
+                    idx_c = region_col[f]
+                    cf = c_cur[f]
+                    l_bound[idx_c] = max(-0.025, reg.x_min - float(cf[0]))
+                    u_bound[idx_c] = min(0.025, reg.x_max - float(cf[0]))
+                    l_bound[idx_c + 1] = max(-0.025, reg.y_min - float(cf[1]))
+                    u_bound[idx_c + 1] = min(0.025, reg.y_max - float(cf[1]))
+
+            # Enforce anatomical monotonic abduction order (f2 <= f3 <= f4 <= f5 in ulnar direction)
+            # directly via inactive-finger OSQP box bounds: zero SQP oscillation, zero pull on active fingers.
+            if len(notes) >= 2 and not same_key_bridge and (
+                q_anchor is None or (3 in active_set and 4 not in active_set)
+            ):
+                min_from_radial: dict[int, float] = {}
+                running_min_abd: float | None = float(q_cur[12]) if 2 in active_set else None
+                for f_idx in (3, 4, 5):
+                    idx_f = 12 + (f_idx - 2) * 4
+                    if f_idx in active_set:
+                        running_min_abd = float(q_cur[idx_f])
+                    elif running_min_abd is not None:
+                        if q_anchor is not None and f_idx < 4:
+                            running_min_abd = float(q_cur[idx_f])
+                            continue
+                        min_from_radial[f_idx] = running_min_abd
+
+                max_from_ulnar: dict[int, float] = {}
+                if q_anchor is None:
+                    running_max_abd: float | None = float(q_cur[24]) if 5 in active_set else None
+                    for f_idx in (4, 3, 2):
+                        idx_f = 12 + (f_idx - 2) * 4
+                        if f_idx in active_set:
+                            running_max_abd = float(q_cur[idx_f])
+                        elif running_max_abd is not None:
+                            max_from_ulnar[f_idx] = running_max_abd
+
+                for f_idx in (2, 3, 4, 5):
+                    if f_idx in active_set:
+                        continue
+                    idx_f = 12 + (f_idx - 2) * 4
+                    has_lo = f_idx in min_from_radial
+                    has_hi = f_idx in max_from_ulnar
+                    if not has_lo and not has_hi:
+                        continue
+                    if has_lo and has_hi:
+                        lo_ref = min_from_radial[f_idx]
+                        hi_ref = max_from_ulnar[f_idx]
+                        if hi_ref >= lo_ref:
+                            pad = min(0.02, 0.25 * (hi_ref - lo_ref))
+                            req_lo = max(float(rig.q_lo[idx_f]), lo_ref + pad)
+                            req_hi = min(float(rig.q_hi[idx_f]), hi_ref - pad)
+                        else:
+                            mid_ref = float(np.clip(0.5 * (lo_ref + hi_ref), rig.q_lo[idx_f], rig.q_hi[idx_f]))
+                            req_lo = mid_ref
+                            req_hi = mid_ref
+                    elif has_lo:
+                        lo_ref = min_from_radial[f_idx]
+                        margin = 0.03 if lo_ref < float(rig.q_hi[idx_f]) - 0.04 else 0.0
+                        req_lo = min(float(rig.q_hi[idx_f]), lo_ref + margin)
+                        req_hi = float(rig.q_hi[idx_f])
+                    else:
+                        hi_ref = max_from_ulnar[f_idx]
+                        req_lo = float(rig.q_lo[idx_f])
+                        req_hi = max(float(rig.q_lo[idx_f]), hi_ref - 0.02)
+
+                    dq_lo = req_lo - float(q_cur[idx_f])
+                    dq_hi = req_hi - float(q_cur[idx_f])
+                    if dq_lo > l_bound[idx_f]:
+                        l_bound[idx_f] = min(float(u_bound[idx_f]), dq_lo)
+                    if dq_hi < u_bound[idx_f]:
+                        u_bound[idx_f] = max(float(l_bound[idx_f]), dq_hi)
+
+            prob = osqp.OSQP(**_OSQP_KWARGS)
+            prob.setup(
+                P=P,
+                q=g,
+                A=A_mat,
+                l=l_bound,
+                u=u_bound,
+                verbose=False,
+                eps_abs=1e-5,
+                eps_rel=1e-5,
+                max_iter=150,
+            )
+            res = prob.solve(**_OSQP_SOLVE_KWARGS)
+            if res.x is None or not np.all(np.isfinite(res.x)):
+                break
+            dq = res.x[:28]
+            dc = res.x[28:]
+            q_cur = np.clip(q_cur + dq, rig.q_lo, rig.q_hi)
+            if finger_regions is not None:
+                for f in region_fingers:
+                    reg = finger_regions[f]
+                    idx_c = region_col[f] - 28
+                    cf = c_cur[f]
+                    cf[0] = float(np.clip(cf[0] + dc[idx_c], reg.x_min, reg.x_max))
+                    cf[1] = float(np.clip(cf[1] + dc[idx_c + 1], reg.y_min, reg.y_max))
+            dq_norm = float(np.linalg.norm(dq))
+            dc_norm = float(np.linalg.norm(dc)) if dc.size > 0 else 0.0
+            if dq_norm < 2e-4 and dc_norm < 1e-4 and clear_err < 0.002 and (finger_regions is None or it >= 4):
+                break
+
+        chosen_xy = {f: (float(pt[0]), float(pt[1])) for f, pt in c_cur.items()}
+        return q_cur, chosen_xy
 
     def solve_ik(
         self,
@@ -451,249 +1153,110 @@ class HandIKSolver:
         q_anchor: np.ndarray | None = None,
         q_anchor_weights: np.ndarray | None = None,
     ) -> np.ndarray:
-        rig = self.rig_index.hands[hand]
-        q_nom = _make_nominal_playing_qpos(rig, notes, has_black)
-        q_cur = np.clip(q_init.copy() if q_init is not None else q_nom.copy(), rig.q_lo, rig.q_hi)
+        """Solve fixed-target IK returning joint configuration qpos."""
+        q_opt, _ = self._solve_ik_core(
+            hand,
+            notes,
+            finger_targets,
+            finger_regions=None,
+            q_init=q_init,
+            has_black=has_black,
+            lock_wrist=lock_wrist,
+            lock_wrist_xy_weight=lock_wrist_xy_weight,
+            lock_wrist_z_weight=lock_wrist_z_weight,
+            wrist_prior=wrist_prior,
+            max_iters=max_iters,
+            tip_weights=tip_weights,
+            wrist_prior_xy_weight=wrist_prior_xy_weight,
+            q_anchor=q_anchor,
+            q_anchor_weights=q_anchor_weights,
+        )
+        return q_opt
 
+    def solve_ik_with_regions(
+        self,
+        hand: Hand,
+        notes: list[tuple[int, int]],
+        finger_regions: Mapping[int, KeySurfaceRegion],
+        *,
+        q_init: np.ndarray | None = None,
+        has_black: bool = False,
+        lock_wrist: np.ndarray | None = None,
+        lock_wrist_xy_weight: float = 80.0,
+        lock_wrist_z_weight: float = 22.0,
+        wrist_prior: np.ndarray | None = None,
+        max_iters: int = 28,
+        tip_weights: Mapping[int, float] | None = None,
+        wrist_prior_xy_weight: float = 10.0,
+        q_anchor: np.ndarray | None = None,
+        q_anchor_weights: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, dict[int, tuple[float, float]]]:
+        """Jointly optimize hand qpos and key-surface contact points (c_x, c_y) within feasible boxes."""
+        return self._solve_ik_core(
+            hand,
+            notes,
+            None,
+            finger_regions=finger_regions,
+            q_init=q_init,
+            has_black=has_black,
+            lock_wrist=lock_wrist,
+            lock_wrist_xy_weight=lock_wrist_xy_weight,
+            lock_wrist_z_weight=lock_wrist_z_weight,
+            wrist_prior=wrist_prior,
+            max_iters=max_iters,
+            tip_weights=tip_weights,
+            wrist_prior_xy_weight=wrist_prior_xy_weight,
+            q_anchor=q_anchor,
+            q_anchor_weights=q_anchor_weights,
+        )
+
+    def build_stage_targets(
+        self,
+        notes: list[tuple[int, int]],
+        regions: Mapping[int, KeySurfaceRegion],
+        chosen_xy: Mapping[int, tuple[float, float]],
+    ) -> tuple[dict[int, np.ndarray], dict[int, np.ndarray], dict[int, np.ndarray], dict[int, np.ndarray]]:
+        """Build (hover, ready, contact, press) 3D targets at frozen contact points with lever-arm Z scaling."""
+        has_black = any(regions[f].is_black for f, _ in notes)
+        has_white = any(not regions[f].is_black for f, _ in notes)
         span_semitones = (max(m for _, m in notes) - min(m for _, m in notes)) if len(notes) > 1 else 0
-        wide_span = span_semitones >= 7
 
-        wide_white_thumb_black = (
-            span_semitones >= 13
-            and has_black
-            and any(not is_black_key(m) and f == 1 for f, m in notes)
-        )
-        both_outer_black_mixed = (
-            len(notes) >= 3
-            and has_black
-            and any(not is_black_key(m) for _, m in notes)
-            and any(f == 1 and is_black_key(m) for f, m in notes)
-            and any(f in (4, 5) and is_black_key(m) for f, m in notes)
-        )
-        w_z_reg = 110.0 if len(notes) <= 1 else (120.0 if (wide_span and not has_black and len(notes) <= 2) else (45.0 if both_outer_black_mixed else (24.0 if (has_black and any(not is_black_key(m) for _, m in notes)) else 45.0)))
-        w_reg = np.full(28, 0.008, dtype=float)
-        wide_black_thumb_f3 = (
-            span_semitones >= 7
-            and has_black
-            and any(not is_black_key(m) for _, m in notes)
-            and any(f == 1 and is_black_key(m) for f, m in notes)
-            and any(f == 3 for f, _ in notes)
-            and not any(f in (4, 5) and is_black_key(m) for f, m in notes)
-        )
-        short_black_thumb_f2 = (
-            span_semitones <= 6
-            and has_black
-            and any(f in (2, 3) and not is_black_key(m) for f, m in notes)
-            and any(f == 1 and is_black_key(m) for f, m in notes)
-        )
-        w_reg[0:3] = [0.005, 0.35 if wide_black_thumb_f3 else 0.06, w_z_reg]
-        w_reg[3:6] = [
-            0.85 if wide_white_thumb_black else (0.55 if (wide_black_thumb_f3 or short_black_thumb_f2) else (0.65 if both_outer_black_mixed else (0.42 if (len(notes) >= 4 and has_black) else 0.18))),
-            0.70 if (both_outer_black_mixed and len(notes) >= 3) else (0.85 if short_black_thumb_f2 else (0.95 if (wide_span and not has_black and len(notes) <= 2) else 0.08)),
-            0.65 if (wide_white_thumb_black or (both_outer_black_mixed and len(notes) >= 3)) else (0.25 if wide_span else 0.18),
-        ]
-        # Free palm arch cupping (cmc4/5) and thumb CMC1 saddle opposition to optimize hand span
-        w_reg[6:8] = [0.015, 0.015]
-        w_reg[8:10] = [0.006, 0.012]
-        for base in (12, 16, 20, 24):
-            w_reg[base] = 0.025
+        hover_tgts: dict[int, np.ndarray] = {}
+        ready_tgts: dict[int, np.ndarray] = {}
+        contact_tgts: dict[int, np.ndarray] = {}
+        press_tgts: dict[int, np.ndarray] = {}
+        for f, _ in notes:
+            reg = regions[f]
+            x_m, y_m = chosen_xy[f]
+            r_m = reg.pad_radius_m
+            z_top = reg.z_top
+            lever_ratio = reg.lever_ratio(y_m)
+            z_contact = reg.contact_z(y_m)
 
-        if q_anchor is not None:
-            q_nom = np.clip(q_anchor.copy(), rig.q_lo, rig.q_hi)
-            if q_anchor_weights is not None:
-                w_reg = q_anchor_weights.copy()
-        elif lock_wrist is not None:
-            q_nom[0:3] = lock_wrist
-            w_reg[0:3] = [lock_wrist_xy_weight, lock_wrist_xy_weight, lock_wrist_z_weight]
-        elif wrist_prior is not None:
-            q_nom[0:2] = wrist_prior[0:2]
-            w_reg[0:3] = [wrist_prior_xy_weight, wrist_prior_xy_weight, w_z_reg]
-
-        for f in range(1, 6):
-            if q_anchor is None and f not in finger_targets:
-                if f == 1:
-                    if 2 in finger_targets and has_black:
-                        q_nom[8], q_nom[9], q_nom[10], q_nom[11] = 0.05, -0.32, -0.05, 0.05
-                    else:
-                        q_nom[8], q_nom[9], q_nom[10] = -0.24, -0.28, 0.15
+            if reg.is_black:
+                base_od = 0.0058 if (len(notes) >= 3 or (len(notes) == 2 and has_white)) else 0.0052
+            else:
+                if len(notes) >= 4:
+                    base_od = 0.0062
+                elif len(notes) >= 3 and has_black:
+                    base_od = 0.0062
+                elif len(notes) == 2 and has_black:
+                    base_od = 0.0064
+                elif len(notes) >= 3:
+                    base_od = 0.0052
                 else:
-                    base = 12 + (f - 2) * 4
-                    w_reg[base + 1] = 0.80
-                    tight_curl = has_black and not any(not is_black_key(m) for _, m in notes)
-                    compact_white = (not has_black) and (not wide_span) and len(notes) <= 2
-                    wide_white_pair = (not has_black) and wide_span and len(notes) <= 2
-                    pip_rest = 1.22 if tight_curl else (0.62 if compact_white else (0.86 if wide_white_pair else 0.52))
-                    dip_rest = 0.62 if tight_curl else (0.34 if compact_white else (0.46 if wide_white_pair else 0.28))
-                    mcp_nom = -0.50 if compact_white else (-0.44 if wide_white_pair else -0.53)
-                    if f == 5:
-                        abd_f5 = 0.52 if (4 in finger_targets and wide_span) else (0.35 if 4 in finger_targets else _INACTIVE_ABD_RAD[f])
-                        q_nom[base : base + 4] = [abd_f5, mcp_nom, pip_rest, dip_rest]
-                        if 4 in finger_targets:
-                            w_reg[base] = 1.5
-                    elif f == 4:
-                        abd_f4 = 0.36 if (3 in finger_targets and wide_span) else (0.22 if 3 in finger_targets else (0.05 if wide_white_pair else (0.02 if wide_span else _INACTIVE_ABD_RAD[f])))
-                        q_nom[base : base + 4] = [abd_f4, mcp_nom, pip_rest, dip_rest]
-                        if 3 in finger_targets:
-                            w_reg[base] = 1.5
-                    else:
-                        abd_f23 = (-0.04 if (wide_white_pair and f == 2) else _INACTIVE_ABD_RAD[f])
-                        q_nom[base : base + 4] = [abd_f23, mcp_nom, 1.24 if tight_curl else (0.64 if compact_white else (0.88 if wide_white_pair else 0.54)), dip_rest]
+                    base_od = 0.0046
+            if f in (4, 5) and span_semitones >= 7 and len(notes) >= 3:
+                base_od *= 1.15
+            # Compensate shorter key lever arms cleanly so return-spring torque stays consistent across Y depth.
+            overdrive = min(0.0105, base_od / lever_ratio)
 
-        mujoco.mj_resetData(self.model, self.d_ik)
-        base_w_tip = np.array([4200.0, 3200.0, 5200.0], dtype=float)
-        white_note_set = {f for f, m in notes if not is_black_key(m)}
-        white_outer_with_black_thumb = (
-            rig.hand == "LH"
-            and span_semitones >= 7
-            and has_black
-            and any(f == 1 and is_black_key(m) for f, m in notes)
-            and any(f >= 4 and not is_black_key(m) for f, m in notes)
-        )
-        dist_y_limit = (
-            -0.146
-            if both_outer_black_mixed
-            else (-0.142 if wide_black_thumb_f3 else (-0.136 if (short_black_thumb_f2 or white_outer_with_black_thumb) else -0.132))
-        )
-
-        for it in range(max_iters):
-            self.d_ik.qpos[rig.qpos_idx] = q_cur
-            mujoco.mj_kinematics(self.model, self.d_ik)
-            mujoco.mj_comPos(self.model, self.d_ik)
-
-            H = np.diag(w_reg)
-            g = w_reg * (q_cur - q_nom)
-            # Keep wrist elevated comfortably above keybed edge (>= 42 mm) so chords/jumps never drop the palm.
-            if q_cur[2] < 0.042:
-                w_zf = 16000.0 if q_cur[2] < 0.036 else 8000.0
-                H[2, 2] += w_zf
-                g[2] += w_zf * (q_cur[2] - 0.044)
-            # Keep wrist pitch within natural biomechanical limits so inactive fingers never dip into keys.
-            min_pitch = 0.02 if short_black_thumb_f2 else -0.12
-            if q_cur[4] > 0.45 or q_cur[4] < min_pitch:
-                pitch_clamped = min(0.45, max(min_pitch, float(q_cur[4])))
-                w_pf = 12000.0 if short_black_thumb_f2 else 2400.0
-                H[4, 4] += w_pf
-                g[4] += w_pf * (q_cur[4] - pitch_clamped)
-            max_err = 0.0
-            clear_err = 0.0
-
-            tip_pts: list[np.ndarray] = []
-            for f in range(1, 6):
-                sid = rig.tip_site_ids[f - 1]
-                p_cur = self.d_ik.site_xpos[sid].copy()
-                tip_pts.append(p_cur)
-                mujoco.mj_jacSite(self.model, self.d_ik, self._jacp, None, sid)
-                J = self._jacp[:, rig.dof_idx].copy()
-
-                if f in finger_targets:
-                    scale = tip_weights.get(f, 1.0) if tip_weights is not None else 1.0
-                    W_tip = np.diag(base_w_tip * scale)
-                    err = p_cur - finger_targets[f]
-                    max_err = max(max_err, float(np.linalg.norm(err)))
-                    H += J.T @ W_tip @ J
-                    g += J.T @ (W_tip @ err)
-
-                    # Keep white-key distal joint lifted clear of neighboring black keys (+12 mm height) when near black Y zone
-                    if f in white_note_set and f >= 2 and (has_black or len(notes) >= 3):
-                        dsid = rig.distal_site_ids[f - 1]
-                        d_cur = self.d_ik.site_xpos[dsid].copy()
-                        if d_cur[1] > dist_y_limit:
-                            min_distal_z = (
-                                0.0175
-                                if both_outer_black_mixed
-                                else (0.013 if (short_black_thumb_f2 or white_outer_with_black_thumb) else 0.016)
-                            ) if finger_targets[f][2] < 0.010 else 0.026
-                            if d_cur[2] < min_distal_z:
-                                mujoco.mj_jacSite(self.model, self.d_ik, self._jacp, None, dsid)
-                                Jdz = self._jacp[2:3, rig.dof_idx]
-                                H += 3600.0 * (Jdz.T @ Jdz)
-                                g += 3600.0 * Jdz.T @ np.array([d_cur[2] - (min_distal_z + 0.002)])
-                    elif f == 1 and has_black:
-                        dsid = rig.distal_site_ids[0]
-                        d_cur = self.d_ik.site_xpos[dsid].copy()
-                        if (
-                            f not in white_note_set
-                            and span_semitones >= 10
-                            and any(ff in (4, 5) and ff in white_note_set for ff in finger_targets)
-                            and d_cur[1] > -0.132
-                            and finger_targets[1][2] < 0.010
-                        ):
-                            min_t_dz = 0.0155
-                            if d_cur[2] < min_t_dz:
-                                mujoco.mj_jacSite(self.model, self.d_ik, self._jacp, None, dsid)
-                                Jdz = self._jacp[2:3, rig.dof_idx]
-                                H += 3600.0 * (Jdz.T @ Jdz)
-                                g += 3600.0 * Jdz.T @ np.array([d_cur[2] - (min_t_dz + 0.002)])
-                        elif f in white_note_set and span_semitones >= 12 and finger_targets[1][2] < 0.010:
-                            min_tw_dz = 0.0085
-                            if d_cur[2] < min_tw_dz:
-                                mujoco.mj_jacSite(self.model, self.d_ik, self._jacp, None, dsid)
-                                Jdz = self._jacp[2:3, rig.dof_idx]
-                                H += 3600.0 * (Jdz.T @ Jdz)
-                                g += 3600.0 * Jdz.T @ np.array([d_cur[2] - (min_tw_dz + 0.002)])
-                else:
-                    # Suspended inactive finger: raise BOTH tip and distal joint safely clear above +12 mm black keys
-                    min_tip_z = 0.032
-                    if p_cur[2] < min_tip_z:
-                        clear_err = max(clear_err, float(min_tip_z - p_cur[2]))
-                        Jz = J[2:3, :]
-                        H += 3200.0 * (Jz.T @ Jz)
-                        g += 3200.0 * Jz.T @ np.array([p_cur[2] - (min_tip_z + 0.003)])
-                    dsid = rig.distal_site_ids[f - 1]
-                    d_cur = self.d_ik.site_xpos[dsid].copy()
-                    min_dist_z = 0.030
-                    if d_cur[2] < min_dist_z:
-                        clear_err = max(clear_err, float(min_dist_z - d_cur[2]))
-                        mujoco.mj_jacSite(self.model, self.d_ik, self._jacp, None, dsid)
-                        Jdz = self._jacp[2:3, rig.dof_idx]
-                        H += 3200.0 * (Jdz.T @ Jdz)
-                        g += 3200.0 * Jdz.T @ np.array([d_cur[2] - (min_dist_z + 0.003)])
-
-            # Inter-finger proximity repulsion preventing adjacent phalanx collisions (< 18 mm center distance)
-            for fa in range(1, 5):
-                fb = fa + 1
-                diff = tip_pts[fa - 1] - tip_pts[fb - 1]
-                dist = float(np.linalg.norm(diff))
-                if dist < 0.018 and dist > 1e-6:
-                    nvec = diff / dist
-                    pen = 0.018 - dist
-                    mujoco.mj_jacSite(self.model, self.d_ik, self._jacp, None, rig.tip_site_ids[fa - 1])
-                    Ja = self._jacp[:, rig.dof_idx].copy()
-                    mujoco.mj_jacSite(self.model, self.d_ik, self._jacp, None, rig.tip_site_ids[fb - 1])
-                    Jb = self._jacp[:, rig.dof_idx].copy()
-                    Jn = nvec @ (Ja - Jb)
-                    H += 1800.0 * np.outer(Jn, Jn)
-                    g += -1800.0 * pen * Jn
-
-            if max_err < 0.00025 and clear_err < 0.002 and it >= 5:
-                break
-
-            H += 1e-4 * np.eye(28)
-            P = sparse.csc_matrix(np.triu(H))
-            l_bound = np.maximum(-0.25, rig.q_lo - q_cur)
-            u_bound = np.minimum(0.25, rig.q_hi - q_cur)
-
-            prob = osqp.OSQP(**_OSQP_KWARGS)
-            prob.setup(
-                P=P,
-                q=g,
-                A=self._A,
-                l=l_bound,
-                u=u_bound,
-                verbose=False,
-                eps_abs=1e-5,
-                eps_rel=1e-5,
-                max_iter=150,
-            )
-            res = prob.solve(**_OSQP_SOLVE_KWARGS)
-            if res.x is None or not np.all(np.isfinite(res.x)):
-                break
-            dq = res.x
-            q_cur = np.clip(q_cur + dq, rig.q_lo, rig.q_hi)
-            if float(np.linalg.norm(dq)) < 2e-4 and clear_err < 0.002:
-                break
-
-        return q_cur
+            hover_z = max(z_top + r_m + 0.010, 0.020 + r_m)
+            hover_tgts[f] = np.array([x_m, y_m, hover_z], dtype=float)
+            ready_tgts[f] = np.array([x_m, y_m, z_top + r_m + 0.0008], dtype=float)
+            contact_tgts[f] = np.array([x_m, y_m, z_contact], dtype=float)
+            press_tgts[f] = np.array([x_m, y_m, z_contact - overdrive], dtype=float)
+        return hover_tgts, ready_tgts, contact_tgts, press_tgts
 
     def build_targets(
         self,
@@ -703,60 +1266,15 @@ class HandIKSolver:
         finger_x_offsets: Mapping[int, float] | None = None,
         finger_y_offsets: Mapping[int, float] | None = None,
     ) -> tuple[dict[int, np.ndarray], dict[int, np.ndarray], dict[int, np.ndarray], dict[int, np.ndarray], bool]:
-        """Build (hover, ready, contact, press, has_black) 3D fingertip targets for active notes."""
-        has_black = any(is_black_key(midi) for _, midi in notes)
-        hover_tgts: dict[int, np.ndarray] = {}
-        ready_tgts: dict[int, np.ndarray] = {}
-        contact_tgts: dict[int, np.ndarray] = {}
-        press_tgts: dict[int, np.ndarray] = {}
-
-        span_semitones = (max(m for _, m in notes) - min(m for _, m in notes)) if len(notes) > 1 else 0
-        for f, midi in notes:
-            x_m, y_m, black = _target_xy_m(
-                hand,
-                f,
-                midi,
-                notes,
-                finger_x_offsets=finger_x_offsets,
-                finger_y_offsets=finger_y_offsets,
-            )
-            r_m = M_HAND_PAD_RADIUS_MM[f] / 1000.0
-            z_top = 0.012 if black else 0.0
-            travel = 0.008 if black else 0.010
-            has_white = any(not is_black_key(m) for _, m in notes)
-            overdrive = 0.0048 if black else (0.0052 if len(notes) >= 4 else (0.0044 if len(notes) >= 3 else 0.0041))
-            if len(notes) == 2 and has_black:
-                wide_b_f3 = (
-                    span_semitones >= 7
-                    and any(ff == 1 and is_black_key(mm) for ff, mm in notes)
-                    and any(ff == 3 and not is_black_key(mm) for ff, mm in notes)
-                )
-                if black:
-                    overdrive = 0.0052 if wide_b_f3 else 0.0064
-                elif any(ff < f and is_black_key(mm) for ff, mm in notes):
-                    overdrive = 0.0092 if wide_b_f3 else 0.0068
-                else:
-                    overdrive = 0.0046 if f <= 3 else 0.0028
-            elif f in (4, 5) and span_semitones >= 7 and len(notes) >= 3:
-                has_inner_b = any(ff in (2, 3) and is_black_key(mm) for ff, mm in notes)
-                overdrive = (
-                    0.0074 if (black and len(notes) >= 4)
-                    else (0.0080 if (black and not has_white) else (0.0064 if black else (0.0075 if (f == 5 and len(notes) >= 4) else (0.0074 if has_inner_b else 0.0066))))
-                )
-            elif black and f == 1 and len(notes) == 3 and has_white and any(ff in (4, 5) and is_black_key(m) for ff, m in notes):
-                overdrive = 0.0060
-            elif black and len(notes) >= 4:
-                overdrive = 0.0068 if (f in (2, 3) and not any(is_black_key(m) and ff == 1 for ff, m in notes)) else 0.0048
-            elif len(notes) == 3 and has_black and has_white and any(ff in (2, 3) and is_black_key(mm) for ff, mm in notes) and not any(ff in (1, 4, 5) and is_black_key(mm) for ff, mm in notes):
-                overdrive = 0.0048 if black else 0.0072
-            elif not black and f >= 2 and has_black and span_semitones >= 7:
-                overdrive = 0.0072 if f != 3 else 0.0078
-            hover_z = max(z_top + r_m + 0.010, 0.020 + r_m)
-            hover_tgts[f] = np.array([x_m, y_m, hover_z], dtype=float)
-            ready_tgts[f] = np.array([x_m, y_m, z_top + r_m + 0.0008], dtype=float)
-            contact_tgts[f] = np.array([x_m, y_m, z_top - travel + r_m], dtype=float)
-            press_tgts[f] = np.array([x_m, y_m, z_top - travel + r_m - overdrive], dtype=float)
-
+        """Build nominal (hover, ready, contact, press, has_black) 3D fingertip targets at preferred key centers."""
+        regions, has_black = self.build_key_regions(
+            hand,
+            notes,
+            finger_x_offsets=finger_x_offsets,
+            finger_y_offsets=finger_y_offsets,
+        )
+        pref_xy = {f: (reg.x_pref, reg.y_pref) for f, reg in regions.items()}
+        hover_tgts, ready_tgts, contact_tgts, press_tgts = self.build_stage_targets(notes, regions, pref_xy)
         return hover_tgts, ready_tgts, contact_tgts, press_tgts, has_black
 
     def get_posture_pack(
@@ -786,7 +1304,7 @@ class HandIKSolver:
         if cached is not None:
             return cached
 
-        hover_tgts, ready_tgts, contact_tgts, press_tgts, has_black = self.build_targets(
+        regions, has_black = self.build_key_regions(
             hand,
             notes,
             finger_x_offsets=finger_x_offsets,
@@ -803,35 +1321,110 @@ class HandIKSolver:
             elif has_black and any(not is_black_key(m) and f >= 2 for f, m in notes):
                 tw = {f: (1.7 if f == 3 else 1.5) for f, m in notes if f >= 2 and not is_black_key(m)}
 
-        q_seed = None
-        if has_black and len(notes) == 2 and any(f == 3 for f, _ in notes) and any(f == 1 and is_black_key(m) for f, m in notes):
-            q_seed = self.solve_ik(
-                hand,
-                notes,
-                hover_tgts,
-                has_black=has_black,
-                wrist_prior=wrist_prior,
-                wrist_prior_xy_weight=wrist_prior_xy_weight,
-            )
-        q_contact = self.solve_ik(
+        # Stage 1: Jointly optimize posture and key-surface contact points (c_x, c_y) for q_contact.
+        q_contact, chosen_xy = self.solve_ik_with_regions(
             hand,
             notes,
-            contact_tgts,
-            q_init=q_seed,
+            regions,
             has_black=has_black,
             wrist_prior=wrist_prior,
             wrist_prior_xy_weight=wrist_prior_xy_weight,
             tip_weights=tw,
         )
+        # Stage 1b (Two-Zone White Key L-Shape): If a white finger on a mixed black+white chord hit the
+        # rear ceiling (y_max) of its front wide pad AND its upper rear_geom corridor geometrically fits
+        # the finger pad with clear margin (C/E/F/B/C8), evaluate the upper-corridor candidate and adopt
+        # it when it relieves backward finger tuck/wrist twist cleanly.
+        same_key_bridge = len({m for _, m in notes}) < len(notes)
+        if (
+            has_black
+            and not same_key_bridge
+            and finger_x_offsets is None
+            and finger_y_offsets is None
+            and any(not is_black_key(m) for _, m in notes)
+        ):
+            upper_candidates: dict[int, KeySurfaceRegion] = {}
+            for f, midi in notes:
+                reg = regions[f]
+                if not reg.is_black and chosen_xy[f][1] >= reg.y_max - 0.0015:
+                    kg = self.rig_index.key_geoms[midi - HAND_SIM_MIN_MIDI]
+                    u_reg = _build_upper_corridor_region(kg, f)
+                    if u_reg is not None:
+                        upper_candidates[f] = u_reg
+            if upper_candidates:
+                upper_regions = dict(regions)
+                upper_regions.update(upper_candidates)
+                q_contact_u, chosen_xy_u = self.solve_ik_with_regions(
+                    hand,
+                    notes,
+                    upper_regions,
+                    has_black=has_black,
+                    wrist_prior=wrist_prior,
+                    wrist_prior_xy_weight=wrist_prior_xy_weight,
+                    tip_weights=tw,
+                )
+                rig = self.rig_index.hands[hand]
+                self.d_ik.qpos[rig.qpos_idx] = q_contact_u
+                mujoco.mj_kinematics(self.model, self.d_ik)
+                max_err_u = max(
+                    (
+                        float(
+                            np.linalg.norm(
+                                self.d_ik.site_xpos[rig.tip_site_ids[f - 1]]
+                                - np.array(
+                                    [
+                                        chosen_xy_u[f][0],
+                                        chosen_xy_u[f][1],
+                                        upper_regions[f].contact_z(chosen_xy_u[f][1]),
+                                    ],
+                                    dtype=float,
+                                )
+                            )
+                        )
+                        for f in upper_regions
+                    ),
+                    default=0.0,
+                )
+                stepped_in = any(
+                    chosen_xy_u[f][1] >= regions[f].y_max + 0.008 for f in upper_candidates
+                )
+                # Exact 3D distal-capsule containment check: both tip and distal joint X endpoints plus pad
+                # radius must strictly clear the corridor's left and right neighbor walls (rejecting diagonally
+                # splayed octave reaches whose projected capsule width exceeds the narrow upper white strip).
+                corridor_clear = True
+                for f_u, u_reg in upper_candidates.items():
+                    kg_u = self.rig_index.key_geoms[u_reg.midi - HAND_SIM_MIN_MIDI]
+                    tip_x = float(self.d_ik.site_xpos[rig.tip_site_ids[f_u - 1]][0])
+                    dis_x = float(self.d_ik.site_xpos[rig.distal_site_ids[f_u - 1]][0])
+                    if (
+                        min(tip_x, dis_x) - u_reg.pad_radius_m < kg_u.rear_left_wall_m + 0.0003
+                        or max(tip_x, dis_x) + u_reg.pad_radius_m > kg_u.rear_right_wall_m - 0.0003
+                    ):
+                        corridor_clear = False
+                        break
+
+                def _posture_strain(q_pose: np.ndarray) -> float:
+                    # Prefer lower wrist yaw/roll and relaxed non-tucked PIP/DIP flexion on corridor fingers.
+                    strain = 1.5 * (float(q_pose[5]) ** 2) + 0.8 * (float(q_pose[3]) ** 2)
+                    for f_u in upper_candidates:
+                        b = 12 + (f_u - 2) * 4
+                        strain += 0.35 * (float(q_pose[b]) ** 2) + 0.20 * (float(q_pose[b + 2]) ** 2)
+                    return strain
+
+                if (
+                    stepped_in
+                    and corridor_clear
+                    and max_err_u < 0.0030
+                    and float(q_contact_u[2]) >= 0.042
+                    and _posture_strain(q_contact_u) <= _posture_strain(q_contact) + 0.005
+                ):
+                    regions = upper_regions
+                    q_contact = q_contact_u
+                    chosen_xy = chosen_xy_u
+        # Stage 2: Freeze chosen_xy for vertical drop alignment across hover -> ready -> contact -> press.
+        hover_tgts, ready_tgts, _, press_tgts = self.build_stage_targets(notes, regions, chosen_xy)
+
         wrist_contact = q_contact[0:3].copy()
-        lh_white_outer_black_thumb = (
-            hand == "LH"
-            and len(notes) == 2
-            and has_black
-            and (max(m for _, m in notes) - min(m for _, m in notes)) >= 7
-            and any(f == 1 and is_black_key(m) for f, m in notes)
-            and any(f >= 4 and not is_black_key(m) for f, m in notes)
-        )
         q_press = self.solve_ik(
             hand,
             notes,
@@ -839,8 +1432,8 @@ class HandIKSolver:
             q_init=q_contact,
             has_black=has_black,
             lock_wrist=wrist_contact,
-            lock_wrist_xy_weight=800.0 if lh_white_outer_black_thumb else 80.0,
-            lock_wrist_z_weight=2.5 if (has_black and len(notes) == 2) else 22.0,
+            lock_wrist_xy_weight=120.0,
+            lock_wrist_z_weight=4.0 if (has_black and len(notes) == 2) else 22.0,
             tip_weights=tw,
         )
         if wrist_prior is not None:
@@ -872,16 +1465,18 @@ class HandIKSolver:
                 )
                 self.d_ik.qpos[rig.qpos_idx] = fb_pack[3]
                 mujoco.mj_kinematics(self.model, self.d_ik)
-                fb_3d_err = max(
-                    (
-                        float(np.linalg.norm(self.d_ik.site_xpos[rig.tip_site_ids[f - 1]] - press_tgts[f]))
-                        for f in press_tgts
-                    ),
-                    default=0.0,
-                )
-                if fb_3d_err + 0.001 < max_3d_err:
+                # Measure unconstrained fallback residual against its own chosen contact surface.
+                fb_err = 0.0
+                for f, reg in regions.items():
+                    tip_fb = self.d_ik.site_xpos[rig.tip_site_ids[f - 1]]
+                    dx_box = max(reg.x_min - float(tip_fb[0]), 0.0, float(tip_fb[0]) - reg.x_max)
+                    dy_box = max(reg.y_min - float(tip_fb[1]), 0.0, float(tip_fb[1]) - reg.y_max)
+                    z_short = max(0.0, float(tip_fb[2]) - reg.contact_z(float(np.clip(tip_fb[1], reg.y_min, reg.y_max))))
+                    fb_err = max(fb_err, math.hypot(dx_box, dy_box, z_short))
+                if fb_err + 0.001 < max_3d_err:
                     self._cache[key] = fb_pack
                     return fb_pack
+
         wrist_shifted = float(np.linalg.norm(q_press[0:2] - wrist_contact[0:2])) > 0.005
         wrist_anchor = wrist_contact.copy()
         if wrist_shifted:
@@ -896,16 +1491,15 @@ class HandIKSolver:
             lock_wrist_xy_weight=800.0,
         )
         if has_black and (abs(float(q_press[5])) > 0.25 or abs(float(q_press[3])) > 0.22 or wrist_shifted):
-            # Align hover roll & yaw with q_press on steeply angled black-key reaches so drops stay centered over targets.
             q_hover_prior = q_ready.copy()
             q_hover_prior[0:3] = wrist_anchor + np.array([0.0, 0.0, 0.008])
             q_hover_prior[3] = q_press[3]
             q_hover_prior[5] = q_press[5]
-            w_hover_anchor = np.full(28, 0.008, dtype=float)
+            w_hover_anchor = np.full(28, 0.014, dtype=float)
             w_hover_anchor[0:3] = [800.0, 800.0, 22.0]
-            w_hover_anchor[3:10] = [4.0, 0.08, 16.0, 0.015, 0.015, 0.006, 0.012]
+            w_hover_anchor[3:10] = [4.0, 0.14, 16.0, 0.015, 0.015, 0.006, 0.012]
             for base in (12, 16, 20, 24):
-                w_hover_anchor[base] = 0.025
+                w_hover_anchor[base] = 0.06
             q_hover = self.solve_ik(
                 hand,
                 notes,
@@ -916,15 +1510,14 @@ class HandIKSolver:
                 q_anchor_weights=w_hover_anchor,
             )
         elif has_black and (abs(float(q_press[5])) > 0.13 or abs(float(q_press[3])) > 0.14):
-            # Preserve free wrist roll on medium-angled 4-note chords while aligning hover yaw.
             q_hover_prior = q_ready.copy()
             q_hover_prior[0:3] = wrist_anchor + np.array([0.0, 0.0, 0.008])
             q_hover_prior[5] = q_press[5]
-            w_hover_anchor = np.full(28, 0.008, dtype=float)
+            w_hover_anchor = np.full(28, 0.014, dtype=float)
             w_hover_anchor[0:3] = [800.0, 800.0, 22.0]
-            w_hover_anchor[3:10] = [0.25, 0.08, 14.0, 0.015, 0.015, 0.006, 0.012]
+            w_hover_anchor[3:10] = [0.35, 0.14, 14.0, 0.015, 0.015, 0.006, 0.012]
             for base in (12, 16, 20, 24):
-                w_hover_anchor[base] = 0.025
+                w_hover_anchor[base] = 0.06
             q_hover = self.solve_ik(
                 hand,
                 notes,
@@ -974,9 +1567,29 @@ class HandIKSolver:
         q_to: np.ndarray,
         alpha: float = 0.5,
     ) -> np.ndarray:
-        """Compute intermediate posture pinning held fingertip(s) while entering fingers align high over target keys."""
-        hover_tgts, ready_tgts, _, press_tgts, has_black = self.build_targets(hand, all_target_notes)
+        """Compute intermediate posture pinning held fingertip(s) while entering fingers align over destination XY."""
+        _ = alpha
+        regions, has_black = self.build_key_regions(hand, all_target_notes)
+        from_xy = {f: (x, y) for f, x, y in self.measure_tip_xy(hand, q_from, held_notes)}
+        to_xy = {f: (x, y) for f, x, y in self.measure_tip_xy(hand, q_to, all_target_notes)}
+        chosen_xy: dict[int, tuple[float, float]] = {}
         held_fingers = {f for f, _ in held_notes}
+        for f, _ in all_target_notes:
+            reg = regions[f]
+            if f in held_fingers and f in from_xy:
+                fx, fy = from_xy[f]
+                tx, ty = to_xy.get(f, (fx, fy))
+                x_m = float(np.clip(0.5 * (fx + tx), reg.x_min, reg.x_max))
+                y_m = float(np.clip(0.5 * (fy + ty), reg.y_min, reg.y_max))
+            elif f in to_xy:
+                tx, ty = to_xy[f]
+                x_m = float(np.clip(tx, reg.x_min, reg.x_max))
+                y_m = float(np.clip(ty, reg.y_min, reg.y_max))
+            else:
+                x_m, y_m = reg.x_pref, reg.y_pref
+            chosen_xy[f] = (x_m, y_m)
+
+        hover_tgts, _, _, press_tgts = self.build_stage_targets(all_target_notes, regions, chosen_xy)
         mid_tgts: dict[int, np.ndarray] = {}
         tip_weights: dict[int, float] = {}
         for f, _ in held_notes:
@@ -984,22 +1597,24 @@ class HandIKSolver:
             tip_weights[f] = 3.2
         for f, _ in all_target_notes:
             if f not in held_fingers:
-                mid_tgts[f] = np.array([hover_tgts[f][0], hover_tgts[f][1], max(float(hover_tgts[f][2]) - 0.002, 0.024)], dtype=float)
+                mid_tgts[f] = np.array(
+                    [hover_tgts[f][0], hover_tgts[f][1], max(float(hover_tgts[f][2]) - 0.002, 0.024)],
+                    dtype=float,
+                )
                 tip_weights[f] = 2.4
 
-        w_anchor = np.full(28, 0.008, dtype=float)
+        w_anchor = np.full(28, 0.014, dtype=float)
         w_anchor[0:8] = 1200.0
         for f in range(1, 6):
             sl = slice(8, 12) if f == 1 else slice(12 + (f - 2) * 4, 16 + (f - 2) * 4)
             if f in held_fingers:
                 w_anchor[sl] = 0.40
             else:
-                # Lift entering fingers cleanly at the knuckle while keeping distal curl aligned with destination.
                 w_anchor[sl.start] = 0.08
                 w_anchor[sl.start + 1] = 0.005
                 w_anchor[sl.start + 2 : sl.stop] = 0.20
 
-        q_mid = self.solve_ik(
+        return self.solve_ik(
             hand,
             all_target_notes,
             mid_tgts,
@@ -1010,7 +1625,6 @@ class HandIKSolver:
             q_anchor=q_to,
             q_anchor_weights=w_anchor,
         )
-        return q_mid
 
     def solve_substitution_bridge(
         self,
@@ -1025,6 +1639,7 @@ class HandIKSolver:
         finger_y_offsets: Mapping[int, float] | None = None,
     ) -> np.ndarray:
         """Solve simultaneous dual-pad bridge posture for silent finger substitution on the same key."""
+        _ = sub_midi
         _, _, _, press_tgts, has_black = self.build_targets(
             hand,
             notes_during_bridge,

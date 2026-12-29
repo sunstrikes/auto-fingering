@@ -6,6 +6,7 @@ import type {
   NoteEvent,
 } from "../domain/types";
 import { midiToPitchLabel } from "../solver/keyboard";
+import type { UlnarAdaptationInfo } from "../solver/ulnarCompare";
 
 export interface PopoverAnchorRect {
   left: number;
@@ -22,6 +23,7 @@ export interface NoteAnchorPopoverProps {
   ignoreExistingFingerings: boolean;
   isResolving?: boolean;
   anchorRect?: PopoverAnchorRect | null;
+  ulnarAdaptation?: UlnarAdaptationInfo | null;
   onSetAnchor: (noteUid: string, finger: Finger, mode: AnchorOverrideMode) => void;
   onRemoveAnchor: (noteUid: string) => void;
   onPlayFromHere?: () => void;
@@ -43,6 +45,7 @@ export function NoteAnchorPopover({
   ignoreExistingFingerings,
   isResolving = false,
   anchorRect = null,
+  ulnarAdaptation = null,
   onSetAnchor,
   onRemoveAnchor,
   onPlayFromHere,
@@ -152,6 +155,28 @@ export function NoteAnchorPopover({
           ✕
         </button>
       </div>
+
+      {ulnarAdaptation && !note.isTieStop && (
+        <div
+          data-testid="popover-ulnar-adaptation"
+          className="mb-2 flex items-center justify-between gap-2 rounded-lg border border-teal-200 bg-teal-50/80 px-2.5 py-1.5 text-[11px] text-teal-900"
+        >
+          <div className="leading-snug">
+            <span className="font-semibold">护手避让</span>：标准{" "}
+            <strong>{ulnarAdaptation.standardFinger}</strong> 指 → 现{" "}
+            <strong>{ulnarAdaptation.guardedFinger}</strong> 指（{ulnarAdaptation.reason}）
+          </div>
+          <button
+            type="button"
+            data-testid="popover-adopt-standard-btn"
+            disabled={isResolving}
+            onClick={() => onSetAnchor(note.noteUid, ulnarAdaptation.standardFinger, overrideMode)}
+            className="shrink-0 rounded border border-teal-300 bg-white px-1.5 py-0.5 text-[10px] font-medium text-teal-800 hover:bg-teal-100 disabled:opacity-50"
+          >
+            用标准 {ulnarAdaptation.standardFinger}
+          </button>
+        </div>
+      )}
 
       {note.isTieStop ? (
         <div

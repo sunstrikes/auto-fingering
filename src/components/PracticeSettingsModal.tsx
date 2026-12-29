@@ -9,7 +9,16 @@ import {
   type PianoTimbreId,
 } from "../audio/pianoAudio";
 import type { SpeedMultiplier } from "../audio/playbackEngine";
-import type { HandSpanProfile, PriorMode, SpanPreset } from "../domain/types";
+import {
+  ULNAR_FLEXIBILITY_PRESET_VALUES,
+  resolveHandUlnarProfile,
+  type Hand,
+  type HandSpanProfile,
+  type HandUlnarProfile,
+  type PriorMode,
+  type SpanPreset,
+  type UlnarFlexibilityPreset,
+} from "../domain/types";
 import type { EhsActiveLookaheadPreset, EhsGhostOpacity } from "../guided/ehsController";
 import type { ScaffoldingPreference } from "../guided/fadingScaffolding";
 import {
@@ -29,6 +38,16 @@ const SPAN_PRESETS: Array<{ preset: SpanPreset; label: string; title: string }> 
   { preset: "S", label: "小", title: "小手型（偏保守跨度，0.82×）" },
   { preset: "M", label: "中", title: "标准手型（1.00×）" },
   { preset: "L", label: "大", title: "大手型（上限纯八度，放宽八度内内指跨度，1.18×）" },
+];
+
+const ULNAR_PRESETS: Array<{
+  preset: Exclude<UlnarFlexibilityPreset, "custom">;
+  label: string;
+  title: string;
+}> = [
+  { preset: "beginner", label: "初学护手", title: "避开 3–4/4–5 大跨度、逆弧度黑白键剪力与高速交替（保留温和邻键 4 指）" },
+  { preset: "developing", label: "进阶过渡", title: "允许小三度内温和 3–4 顺指，仅拦截大跨度硬撑与极速颤音" },
+  { preset: "standard", label: "标准演奏", title: "按成熟演奏者标准独立度推导（与默认基准一致）" },
 ];
 
 const NOTICE_URL = `data:text/plain;charset=utf-8,${encodeURIComponent(priorNotice)}`;
@@ -204,6 +223,7 @@ export interface PracticeSettingsModalProps {
   onToggleShowPianoOverhead?: () => void;
   onToggleShowFullPalm?: () => void;
   onChangeHandSpanProfile?: (profile: HandSpanProfile) => void;
+  onOpenUlnarCalibration?: () => void;
   onChangePriorMode?: (mode: PriorMode) => void;
   onChangePriorLambda?: (lambda: number) => void;
   onChangeCustomModelBaseUrl?: (url: string) => void;
@@ -309,6 +329,7 @@ export function PracticeSettingsModal({
   onToggleShowPianoOverhead,
   onToggleShowFullPalm,
   onChangeHandSpanProfile,
+  onOpenUlnarCalibration,
   onChangePriorMode,
   onChangePriorLambda,
   onChangeCustomModelBaseUrl,
@@ -997,6 +1018,162 @@ export function PracticeSettingsModal({
                   className="h-5 w-5 shrink-0 accent-teal-700"
                 />
               </label>
+
+              {(() => {
+                const activeUlnarPreset: UlnarFlexibilityPreset =
+                  handSpanProfile.ulnarPreset ?? "standard";
+                const rhEff = resolveHandUlnarProfile(handSpanProfile, "RH") ?? {
+                  flex34: 1.0,
+                  flex45: 1.0,
+                  source: "preset" as const,
+                };
+                const lhEff = resolveHandUlnarProfile(handSpanProfile, "LH") ?? {
+                  flex34: 1.0,
+                  flex45: 1.0,
+                  source: "preset" as const,
+                };
+                const isMidiCalibrated =
+                  handSpanProfile.ulnarByHand?.RH?.source === "midi-calibrated" ||
+                  handSpanProfile.ulnarByHand?.LH?.source === "midi-calibrated";
+                const updateHandFlex = (
+                  hand: Hand,
+                  field: "flex34" | "flex45",
+                  value: number
+                ) => {
+                  const clamped = Number(Math.max(0, Math.min(1, value)).toFixed(2));
+                  const nextByHand: { LH: HandUlnarProfile; RH: HandUlnarProfile } = {
+                    LH: { ...lhEff },
+                    RH: { ...rhEff },
+                  };
+                  nextByHand[hand] = {
+                    ...nextByHand[hand],
+                    [field]: clamped,
+                    source: "manual",
+                  };
+                  onChangeHandSpanProfile({
+                    ...handSpanProfile,
+                    ulnarPreset: "custom",
+                    ulnarByHand: nextByHand,
+                  });
+                };
+
+                return (
+                  <div className="space-y-2 border-t border-slate-200/70 pt-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <div className="flex items-center gap-1.5 font-semibold text-slate-800">
+                          <span>尺侧灵活度（3–4 / 4–5 指）</span>
+                          {isMidiCalibrated && (
+                            <span
+                              data-testid="ulnar-calibrated-badge"
+                              className="rounded-full border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700"
+                            >
+                              已 MIDI 实测
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[11px] text-slate-500">
+                          独立调节指蹼张开与肌腱独立度，不影响 1–5 整体手型跨度
+                        </div>
+                      </div>
+
+                      {onOpenUlnarCalibration && (
+                        <button
+                          type="button"
+                          data-testid="open-ulnar-calibration-btn"
+                          onClick={onOpenUlnarCalibration}
+                          className="rounded-lg border border-teal-600 bg-teal-50 px-2.5 py-1.5 text-[11px] font-semibold text-teal-800 hover:bg-teal-100"
+                        >
+                          30 秒 MIDI 实测标定
+                        </button>
+                      )}
+                    </div>
+
+                    <div
+                      data-testid="ulnar-preset-group"
+                      className="grid grid-cols-3 gap-1 rounded-lg border border-slate-300 bg-white p-0.5 text-xs font-medium"
+                      role="group"
+                      aria-label="尺侧灵活度预设"
+                    >
+                      {ULNAR_PRESETS.map(({ preset, label, title }) => {
+                        const isSelected = activeUlnarPreset === preset;
+                        return (
+                          <button
+                            key={preset}
+                            type="button"
+                            data-testid={`ulnar-preset-${preset}`}
+                            title={title}
+                            aria-pressed={isSelected}
+                            onClick={() => {
+                              if (preset === "standard") {
+                                onChangeHandSpanProfile({
+                                  ...handSpanProfile,
+                                  ulnarPreset: "standard",
+                                  ulnarByHand: undefined,
+                                });
+                              } else {
+                                const vals = ULNAR_FLEXIBILITY_PRESET_VALUES[preset];
+                                onChangeHandSpanProfile({
+                                  ...handSpanProfile,
+                                  ulnarPreset: preset,
+                                  ulnarByHand: {
+                                    LH: { flex34: vals.flex34, flex45: vals.flex45, source: "preset" },
+                                    RH: { flex34: vals.flex34, flex45: vals.flex45, source: "preset" },
+                                  },
+                                });
+                              }
+                            }}
+                            className={`min-h-10 rounded-md px-2 transition ${
+                              isSelected
+                                ? "bg-teal-700 text-white shadow-xs"
+                                : "text-slate-600 hover:bg-slate-100 hover:text-slate-900"
+                            }`}
+                          >
+                            {label}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <details className="rounded-lg border border-slate-200/80 bg-white px-2.5 py-1.5">
+                      <summary className="cursor-pointer select-none text-[11px] font-medium text-slate-700">
+                        左右手独立微调（右 {rhEff.flex34.toFixed(2)}/{rhEff.flex45.toFixed(2)} · 左 {lhEff.flex34.toFixed(2)}/{lhEff.flex45.toFixed(2)}）
+                      </summary>
+                      <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
+                        {(
+                          [
+                            { hand: "RH" as const, label: "右手 3–4", field: "flex34" as const, val: rhEff.flex34 },
+                            { hand: "RH" as const, label: "右手 4–5", field: "flex45" as const, val: rhEff.flex45 },
+                            { hand: "LH" as const, label: "左手 3–4", field: "flex34" as const, val: lhEff.flex34 },
+                            { hand: "LH" as const, label: "左手 4–5", field: "flex45" as const, val: lhEff.flex45 },
+                          ] as const
+                        ).map(({ hand, label, field, val }) => (
+                          <label key={`${hand}-${field}`} className="block text-[11px] text-slate-700">
+                            <div className="flex items-center justify-between">
+                              <span className="font-medium">{label}</span>
+                              <span className="font-mono text-slate-500">{val.toFixed(2)}</span>
+                            </div>
+                            <input
+                              type="range"
+                              data-testid={`ulnar-slider-${hand.toLowerCase()}-${field}`}
+                              min={0}
+                              max={1}
+                              step={0.05}
+                              value={val}
+                              aria-label={`${label} 灵活度`}
+                              aria-valuetext={`${Math.round(val * 100)}%`}
+                              onChange={(e) =>
+                                updateHandFlex(hand, field, Number.parseFloat(e.target.value))
+                              }
+                              className="mt-1 block h-6 w-full cursor-pointer accent-teal-700"
+                            />
+                          </label>
+                        ))}
+                      </div>
+                    </details>
+                  </div>
+                );
+              })()}
 
               {onChangePriorMode && (
                 <div className="space-y-2 border-t border-slate-200/70 pt-2.5">

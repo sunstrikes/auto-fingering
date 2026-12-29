@@ -1,8 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { PlaybackFrameChannel } from "../audio/playbackEngine";
 import { buildHandPostureIndex } from "../components/handPostureModel";
-import type { HandSpanProfile, ScoreDocument, SolveResult } from "../domain/types";
+import {
+  resolveHandUlnarProfile,
+  type HandSpanProfile,
+  type ScoreDocument,
+  type SolveResult,
+} from "../domain/types";
 import { BackendHandSimulationProvider } from "./backendProvider";
+import type { HandSimUlnarProfile } from "./protocol";
 import {
   NULL_HAND_SIMULATION_PROVIDER,
   type HandSimulationProvider,
@@ -72,11 +78,26 @@ export function useHandSimulationProvider(
   const initialFocusRef = useRef(focusSec);
   initialFocusRef.current = focusSec;
 
+  const simUlnarProfile = useMemo<HandSimUlnarProfile | undefined>(() => {
+    const lh = resolveHandUlnarProfile(handSpanProfile, "LH");
+    const rh = resolveHandUlnarProfile(handSpanProfile, "RH");
+    if (!lh && !rh) return undefined;
+    return {
+      LH: { flex34: lh?.flex34 ?? 1.0, flex45: lh?.flex45 ?? 1.0 },
+      RH: { flex34: rh?.flex34 ?? 1.0, flex45: rh?.flex45 ?? 1.0 },
+    };
+  }, [handSpanProfile]);
+
   useEffect(() => {
     const provider = backendRef.current;
     if (!shouldUseBackend || !provider) return;
-    void provider.syncPostureIndex(postureIndex, handSpanProfile.preset, initialFocusRef.current);
-  }, [shouldUseBackend, postureIndex, handSpanProfile.preset]);
+    void provider.syncPostureIndex(
+      postureIndex,
+      handSpanProfile.preset,
+      initialFocusRef.current,
+      simUlnarProfile
+    );
+  }, [shouldUseBackend, postureIndex, handSpanProfile.preset, simUlnarProfile]);
 
   useEffect(() => {
     const provider = backendRef.current;

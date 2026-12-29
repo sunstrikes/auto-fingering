@@ -29,4 +29,13 @@
   @media (prefers-reduced-motion: no-preference) {
     button, select { transition: background-color 150ms, border-color 150ms, color 150ms, box-shadow 150ms; }
   }
+
+  dialog:modal {
+    overscroll-behavior: contain;
+  }
+
+  dialog::backdrop {
+    overflow: hidden;
+    overscroll-behavior: contain;
+  }
 }

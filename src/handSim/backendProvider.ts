@@ -9,6 +9,7 @@ import {
   extractKeyContacts,
   type HandSimCacheStats,
   type HandSimFrame,
+  type HandSimUlnarProfile,
   type KeyContactInput,
 } from "./protocol";
 import {
@@ -67,6 +68,7 @@ export class BackendHandSimulationProvider implements HandSimulationProvider {
   private lastSyncedHash: string | null = null;
   private currentContacts: KeyContactInput[] = [];
   private currentHandSpanProfile: SpanPreset | undefined;
+  private currentUlnarProfile: HandSimUlnarProfile | undefined;
   private lastPostureIndex: HandPostureIndex | null = null;
   private lastUnavailableAtMs = 0;
   private activeTimeline: ScoreWindowTimeline | null = null;
@@ -163,7 +165,12 @@ export class BackendHandSimulationProvider implements HandSimulationProvider {
       !this.inflightController &&
       Date.now() - this.lastUnavailableAtMs >= this.retryUnavailableCooldownMs
     ) {
-      void this.syncPostureIndex(this.lastPostureIndex, this.currentHandSpanProfile, scoreSec);
+      void this.syncPostureIndex(
+        this.lastPostureIndex,
+        this.currentHandSpanProfile,
+        scoreSec,
+        this.currentUlnarProfile
+      );
       return;
     }
 
@@ -230,6 +237,7 @@ export class BackendHandSimulationProvider implements HandSimulationProvider {
       contactsHash: hash,
       sampleRateHz: this.sampleRateHz,
       handSpanProfile: this.currentHandSpanProfile,
+      ulnarProfile: this.currentUlnarProfile,
       focusSec: requestSec,
       sessionId: this.sessionId,
       focusEpoch: epoch,
@@ -263,9 +271,11 @@ export class BackendHandSimulationProvider implements HandSimulationProvider {
   async syncPostureIndex(
     postureIndex: HandPostureIndex | null,
     handSpanProfile?: SpanPreset,
-    focusSec?: number
+    focusSec?: number,
+    ulnarProfile?: HandSimUlnarProfile
   ): Promise<void> {
     this.currentHandSpanProfile = handSpanProfile;
+    this.currentUlnarProfile = ulnarProfile;
     this.lastPostureIndex = postureIndex;
 
     if (!postureIndex) {
@@ -284,7 +294,7 @@ export class BackendHandSimulationProvider implements HandSimulationProvider {
     }
 
     const contacts = extractKeyContacts(postureIndex);
-    const contactsHash = computeKeyContactsHash(contacts);
+    const contactsHash = computeKeyContactsHash(contacts, ulnarProfile);
     if (focusSec !== undefined && Number.isFinite(focusSec)) {
       this.focusSec = focusSec;
     } else if (this.currentHash !== contactsHash) {
@@ -350,6 +360,7 @@ export class BackendHandSimulationProvider implements HandSimulationProvider {
         contactsHash,
         sampleRateHz: this.sampleRateHz,
         handSpanProfile,
+        ulnarProfile,
       });
       const response = await this.client.simulate(request, controller.signal);
       if (seq !== this.requestSeq || controller.signal.aborted) return;
@@ -382,6 +393,7 @@ export class BackendHandSimulationProvider implements HandSimulationProvider {
       contactsHash,
       sampleRateHz: this.sampleRateHz,
       handSpanProfile,
+      ulnarProfile,
       focusSec: this.focusSec ?? initialFocusSec,
       previousContactsHash: prevHash,
       invalidatedPhraseIds:

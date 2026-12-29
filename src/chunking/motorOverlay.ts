@@ -240,6 +240,10 @@ function cueHazardScore(cue: TransitionCue, dt: number): number {
     case "thumb-under":
     case "cross-over":
       return dt < 0.22 ? 0.45 : 0.15;
+    case "ulnar-strain":
+      return cue.severity === "danger" ? 0.9 : 0.65;
+    case "ulnar-guard-adapted":
+      return 0.15;
   }
 }
 

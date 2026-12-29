@@ -622,7 +622,9 @@ export function UnifiedPiano88({
             nextRenderSimFrame.hands.LH,
             nextRenderSimFrame.hands.RH,
             nextDisplayFrame.lh.isResting,
-            nextDisplayFrame.rh.isResting
+            nextDisplayFrame.rh.isResting,
+            nextRenderSimFrame.ulnarStrain?.LH ?? null,
+            nextRenderSimFrame.ulnarStrain?.RH ?? null
           );
         }
         syncKeyDepthDom(nextSimFrame);
@@ -696,7 +698,9 @@ export function UnifiedPiano88({
             liveRenderSim.hands.LH,
             liveRenderSim.hands.RH,
             liveDisplay.lh.isResting,
-            liveDisplay.rh.isResting
+            liveDisplay.rh.isResting,
+            liveRenderSim.ulnarStrain?.LH ?? null,
+            liveRenderSim.ulnarStrain?.RH ?? null
           );
         }
         syncKeyDepthDom(liveSim);
@@ -1626,6 +1630,8 @@ export function UnifiedPiano88({
                 rhPosture={displayFrame.rh}
                 lhSim={renderSimFrame.hands.LH}
                 rhSim={renderSimFrame.hands.RH}
+                lhUlnarStrain={renderSimFrame.ulnarStrain?.LH ?? null}
+                rhUlnarStrain={renderSimFrame.ulnarStrain?.RH ?? null}
                 lhDimmed={dimLh}
                 rhDimmed={dimRh}
                 viewBoxTop={viewBoxTop}

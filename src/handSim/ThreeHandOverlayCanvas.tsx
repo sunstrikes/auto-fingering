@@ -22,6 +22,8 @@ export function ThreeHandOverlay({
   rhPosture,
   lhSim,
   rhSim,
+  lhUlnarStrain = null,
+  rhUlnarStrain = null,
   lhDimmed,
   rhDimmed,
   viewBoxTop,
@@ -102,6 +104,8 @@ export function ThreeHandOverlay({
     rh: HandSimHandState | null;
     lhOpacity: number;
     rhOpacity: number;
+    lhStrainKey: string;
+    rhStrainKey: string;
     assetsVersion: number;
     bounds: OrthographicBounds | null;
   }>({
@@ -110,6 +114,8 @@ export function ThreeHandOverlay({
     rh: null,
     lhOpacity: -1,
     rhOpacity: -1,
+    lhStrainKey: "",
+    rhStrainKey: "",
     assetsVersion: -1,
     bounds: null,
   });
@@ -119,6 +125,8 @@ export function ThreeHandOverlay({
     nextRhSim: HandSimHandState | null,
     nextLhResting: boolean,
     nextRhResting: boolean,
+    nextLhStrain: [number, number] | null = null,
+    nextRhStrain: [number, number] | null = null,
     forceRender = false
   ) => {
     if (nextLhSim) {
@@ -135,6 +143,8 @@ export function ThreeHandOverlay({
     const rhVis = Boolean(effRh);
     const lhOpacity = lhVis ? (dimmedRef.current.LH ? 0.5 : nextLhResting ? 0.65 : 1) : 0;
     const rhOpacity = rhVis ? (dimmedRef.current.RH ? 0.5 : nextRhResting ? 0.65 : 1) : 0;
+    const lhStrainKey = nextLhStrain ? `${nextLhStrain[0].toFixed(2)},${nextLhStrain[1].toFixed(2)}` : "";
+    const rhStrainKey = nextRhStrain ? `${nextRhStrain[0].toFixed(2)},${nextRhStrain[1].toFixed(2)}` : "";
 
     const canvas = canvasRef.current;
     if (canvas) {
@@ -145,6 +155,12 @@ export function ThreeHandOverlay({
       }
       if (canvas.getAttribute("data-rh-visible") !== rhAttr) {
         canvas.setAttribute("data-rh-visible", rhAttr);
+      }
+      if (canvas.getAttribute("data-lh-ulnar-strain") !== lhStrainKey) {
+        canvas.setAttribute("data-lh-ulnar-strain", lhStrainKey);
+      }
+      if (canvas.getAttribute("data-rh-ulnar-strain") !== rhStrainKey) {
+        canvas.setAttribute("data-rh-ulnar-strain", rhStrainKey);
       }
     }
 
@@ -159,6 +175,8 @@ export function ThreeHandOverlay({
       prev.rh === effRh &&
       prev.lhOpacity === lhOpacity &&
       prev.rhOpacity === rhOpacity &&
+      prev.lhStrainKey === lhStrainKey &&
+      prev.rhStrainKey === rhStrainKey &&
       prev.assetsVersion === assetsVersion &&
       prev.bounds === bounds
     ) {
@@ -169,10 +187,21 @@ export function ThreeHandOverlay({
     prev.rh = effRh;
     prev.lhOpacity = lhOpacity;
     prev.rhOpacity = rhOpacity;
+    prev.lhStrainKey = lhStrainKey;
+    prev.rhStrainKey = rhStrainKey;
     prev.assetsVersion = assetsVersion;
     prev.bounds = bounds;
 
-    runtime.applyPoseAndRender(effLh, effRh, lhVis, rhVis, lhOpacity, rhOpacity);
+    runtime.applyPoseAndRender(
+      effLh,
+      effRh,
+      lhVis,
+      rhVis,
+      lhOpacity,
+      rhOpacity,
+      nextLhStrain,
+      nextRhStrain
+    );
   };
 
   useLayoutEffect(() => {
@@ -202,6 +231,8 @@ export function ThreeHandOverlay({
       effectiveRhSim,
       latestRestingRef.current.LH,
       latestRestingRef.current.RH,
+      lhUlnarStrain,
+      rhUlnarStrain,
       cameraOrAssetsChanged
     );
   }, [
@@ -213,7 +244,16 @@ export function ThreeHandOverlay({
     rhVisual.opacity,
     effectiveLhSim,
     effectiveRhSim,
+    lhUlnarStrain,
+    rhUlnarStrain,
   ]);
+
+  const lhStrainAttr = lhUlnarStrain
+    ? `${lhUlnarStrain[0].toFixed(2)},${lhUlnarStrain[1].toFixed(2)}`
+    : "";
+  const rhStrainAttr = rhUlnarStrain
+    ? `${rhUlnarStrain[0].toFixed(2)},${rhUlnarStrain[1].toFixed(2)}`
+    : "";
 
   return (
     <canvas
@@ -222,6 +262,8 @@ export function ThreeHandOverlay({
       data-simulation-status={simulationStatus}
       data-lh-visible={lhVisual.visible ? "true" : "false"}
       data-rh-visible={rhVisual.visible ? "true" : "false"}
+      data-lh-ulnar-strain={lhStrainAttr}
+      data-rh-ulnar-strain={rhStrainAttr}
       aria-hidden="true"
       className="pointer-events-none absolute inset-0 block h-full w-full"
     />

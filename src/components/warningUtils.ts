@@ -12,6 +12,10 @@ export function movementHint(cue: TransitionCue): string {
       if (cue.spanContext === "held") return "检查持音";
       if (cue.type === "wide-stretch") return "留意跨度";
       return cue.spanContext === "successive" ? "提前移位" : "拆分和弦";
+    case "ulnar-guard-adapted":
+      return "护手避让";
+    case "ulnar-strain":
+      return "留意尺侧";
   }
 }
 

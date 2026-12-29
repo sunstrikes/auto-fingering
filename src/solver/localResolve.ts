@@ -195,9 +195,14 @@ function solveWindowWithConvergence(
       }
     : null;
   const exitCost = fixed
-    ? (last: Finger[]) =>
-        ergoWeight * computeHorizontalCost(segment[maxIdx], last, next, fixed, profile).cost +
-        (exitStructured ? exitStructured(last) : 0)
+    ? (last: Finger[]) => {
+        const hRes = computeHorizontalCost(segment[maxIdx], last, next, fixed, profile);
+        return (
+          ergoWeight * hRes.cost +
+          hRes.guardrailCost +
+          (exitStructured ? exitStructured(last) : 0)
+        );
+      }
     : undefined;
   const { candidatesBySlice, lookahead } = prepareSegmentBeamContext(
     windowSlices,
@@ -231,10 +236,16 @@ function solveWindowWithConvergence(
         }
       : null;
     const entry = prevPrefixSlice && prevPrefixFingers
-      ? (first: Finger[]) =>
-          ergoWeight * computeHorizontalCost(
+      ? (first: Finger[]) => {
+          const hRes = computeHorizontalCost(
             prevPrefixSlice, prevPrefixFingers, windowSlices[0], first, profile
-          ).cost + (entryStructured ? entryStructured(first) : 0)
+          );
+          return (
+            ergoWeight * hRes.cost +
+            hRes.guardrailCost +
+            (entryStructured ? entryStructured(first) : 0)
+          );
+        }
       : undefined;
     const path = traceUnheldPath(candidatesBySlice, lookahead, entry);
     return { ...path, convergedBackward: unchangedStart(path.chosen[0]) };

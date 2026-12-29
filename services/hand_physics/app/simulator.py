@@ -19,6 +19,7 @@ from .protocol import (
     HandSimFrame,
     HandSimRequest,
     HandSimResponse,
+    HandSimUlnarProfile,
     KeyContactInput,
     compute_key_contacts_hash,
 )
@@ -93,6 +94,7 @@ class MuJoCoHandSimulator:
         initial_qvel: np.ndarray | None = None,
         last_pad_contact_sec: dict[tuple[Hand, int, int], float] | None = None,
         preroll_sec: float = WINDOW_PREROLL_SEC,
+        ulnar_profile: HandSimUlnarProfile | None = None,
     ) -> WindowSimulationResult:
         """Simulate a specific `[t_start, t_end]` window with optional hot-state continuation."""
         with self._lock:
@@ -166,6 +168,7 @@ class MuJoCoHandSimulator:
                             relevant_contacts,
                             sample_times[sample_idx],
                             last_pad_contact_sec=pad_contact_sec,
+                            ulnar_profile=ulnar_profile,
                         )
                     )
                     sample_idx += 1
@@ -186,13 +189,14 @@ class MuJoCoHandSimulator:
                         relevant_contacts,
                         sample_times[sample_idx],
                         last_pad_contact_sec=pad_contact_sec,
+                        ulnar_profile=ulnar_profile,
                     )
                 )
                 sample_idx += 1
 
             response = HandSimResponse(
                 protocolVersion=HAND_SIM_PROTOCOL_VERSION,
-                contactsHash=contacts_hash or compute_key_contacts_hash(contacts),
+                contactsHash=contacts_hash or compute_key_contacts_hash(contacts, ulnar_profile),
                 handModel="M",
                 sampleRateHz=sr,
                 windowStartSec=window_start,
@@ -234,5 +238,6 @@ class MuJoCoHandSimulator:
             contacts_hash=request.contactsHash,
             sample_rate_hz=sample_rate_hz,
             preroll_sec=PRE_ROLL_SEC,
+            ulnar_profile=request.ulnarProfile,
         )
         return result.response

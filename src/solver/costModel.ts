@@ -1,10 +1,15 @@
 import {
   DEFAULT_HAND_SPAN_PROFILE,
+  resolveHandUlnarProfile,
   type Finger,
   type Hand,
   type HandSpanProfile,
+  type HandUlnarProfile,
   type NoteEvent,
   type OnsetSlice,
+  type PedalInterval,
+  type ScoreCoord,
+  type SlurSpan,
 } from "../domain/types";
 import {
   contactInsetMm,
@@ -15,6 +20,7 @@ import {
 import {
   MAX_OCTAVE_SPAN,
   getComfortSpan,
+  getEffectivePairSpans,
   getMaxSpan,
   getSpanScale,
   isBlackKey,
@@ -23,6 +29,311 @@ import {
 import { DEFAULT_COST_WEIGHTS, type CostWeights } from "./weights";
 
 export const IMPOSSIBLE_COST = 1e6;
+
+export const ULNAR_GUARD_WEIGHTS = {
+  softStretch: 2.2,
+  hardGuardrail: 14.0,
+  ulnarCross: 12.0,
+  held34: 5.5,
+  held45: 4.2,
+  alt1Base: 0.85,
+  shearNatural: 0.15,
+  shearAwkward34: 0.55,
+  shearAwkward45: 0.75,
+  shearAwkward35: 0.45,
+} as const;
+
+export interface PairUlnarGuardResult {
+  guardrailCost: number;
+  effDist: number;
+  guardMaxSpan: number;
+  hardUnreachable: boolean;
+  ulnarStrainSeverity: number;
+}
+
+export interface ScoreLegatoContext {
+  slurCoverage: number;
+  hasReliableSlurMarkup: boolean;
+  /** `canMicroLiftAt[k]` indicates whether transition `k-1 -> k` allows a breath micro-lift. */
+  canMicroLiftAt: boolean[];
+}
+
+/**
+ * Signed black/white depth shear derived from anatomical ulnar finger lengths (`L3 > L4 > L5`).
+ * `db = bHigh - bLow`: `+1` means longer finger on white key & shorter finger on black key
+ * (awkward ulnar wrist twist); `-1` means longer on black & shorter on white (natural arch).
+ */
+export function computeDirectionalShear(
+  fLow: Finger,
+  fHigh: Finger,
+  bLow: number,
+  bHigh: number
+): number {
+  const db = bHigh - bLow;
+  if (db === 0) return 0;
+  if (db < 0) return ULNAR_GUARD_WEIGHTS.shearNatural;
+  if (fLow === 3 && fHigh === 4) return ULNAR_GUARD_WEIGHTS.shearAwkward34;
+  if (fLow === 4 && fHigh === 5) return ULNAR_GUARD_WEIGHTS.shearAwkward45;
+  return ULNAR_GUARD_WEIGHTS.shearAwkward35;
+}
+
+export function computePairUlnarSpanGuardrail(
+  midiA: number,
+  fA: Finger,
+  midiB: number,
+  fB: Finger,
+  hand: Hand,
+  scale: number,
+  ulnar?: HandUlnarProfile
+): PairUlnarGuardResult {
+  const [lowMidi, fLow, highMidi, fHigh] =
+    fA < fB ? [midiA, fA, midiB, fB] : [midiB, fB, midiA, fA];
+  const spans = getEffectivePairSpans(fLow, fHigh, scale, ulnar);
+  const dx = toHandFramePos(highMidi, hand) - toHandFramePos(lowMidi, hand);
+  const hardUnreachable = Math.abs(dx) > spans.hardMaxSpan + 1e-6;
+
+  if (spans.pairStiffness <= 0 || fLow === fHigh) {
+    return {
+      guardrailCost: 0,
+      effDist: Math.max(0, dx),
+      guardMaxSpan: spans.guardMaxSpan,
+      hardUnreachable,
+      ulnarStrainSeverity: 0,
+    };
+  }
+
+  let guardrailCost = 0;
+  if (dx < 0) {
+    guardrailCost +=
+      spans.pairStiffness * ULNAR_GUARD_WEIGHTS.ulnarCross * (-dx + 0.35) ** 2;
+  }
+
+  const shear = computeDirectionalShear(
+    fLow,
+    fHigh,
+    isBlackKey(lowMidi) ? 1 : 0,
+    isBlackKey(highMidi) ? 1 : 0
+  );
+  const effDist = Math.max(0, dx) + spans.pairStiffness * shear;
+
+  const overComf = Math.max(0, effDist - spans.ulnarComfortSpan);
+  const overGuard = Math.max(0, effDist - spans.guardMaxSpan);
+
+  guardrailCost +=
+    spans.pairStiffness *
+    (ULNAR_GUARD_WEIGHTS.softStretch * overComf * overComf +
+      ULNAR_GUARD_WEIGHTS.hardGuardrail * overGuard * overGuard);
+
+  const ulnarStrainSeverity =
+    overGuard > 0
+      ? Math.min(1.0, 0.5 + overGuard / Math.max(0.4, spans.guardMaxSpan * 0.35))
+      : overComf > 0
+        ? Math.min(
+            0.49,
+            (0.5 * overComf) / Math.max(0.25, spans.guardMaxSpan - spans.ulnarComfortSpan)
+          )
+        : 0;
+
+  return {
+    guardrailCost,
+    effDist,
+    guardMaxSpan: spans.guardMaxSpan,
+    hardUnreachable,
+    ulnarStrainSeverity,
+  };
+}
+
+export function computeHeldUlnarCouplingCost(
+  heldMidi: number,
+  fHeld: Finger,
+  activeMidi: number,
+  fActive: Finger,
+  dt: number,
+  hand: Hand,
+  scale: number,
+  ulnar?: HandUlnarProfile,
+  heldShapeWeight = 0.6
+): { guardrailCost: number; ulnarStrainSeverity: number } {
+  if (!ulnar || fHeld === fActive) {
+    return { guardrailCost: 0, ulnarStrainSeverity: 0 };
+  }
+  const low = Math.min(fHeld, fActive);
+  const high = Math.max(fHeld, fActive);
+  const pairEval = computePairUlnarSpanGuardrail(
+    heldMidi,
+    fHeld,
+    activeMidi,
+    fActive,
+    hand,
+    scale,
+    ulnar
+  );
+
+  if (low === 3 && high === 5) {
+    return {
+      guardrailCost: pairEval.guardrailCost * heldShapeWeight,
+      ulnarStrainSeverity: pairEval.ulnarStrainSeverity,
+    };
+  }
+  if (!((low === 3 && high === 4) || (low === 4 && high === 5))) {
+    return { guardrailCost: 0, ulnarStrainSeverity: 0 };
+  }
+
+  const is34 = low === 3 && high === 4;
+  const stiff = is34
+    ? Math.max(0, Math.min(1, 1 - ulnar.flex34))
+    : Math.max(0, Math.min(1, 1 - ulnar.flex45));
+  if (stiff <= 0) {
+    return { guardrailCost: 0, ulnarStrainSeverity: 0 };
+  }
+
+  const baseW = is34 ? ULNAR_GUARD_WEIGHTS.held34 : ULNAR_GUARD_WEIGHTS.held45;
+  const distFactor = 1 + 0.5 * (pairEval.effDist / Math.max(0.8, pairEval.guardMaxSpan));
+  const speedFactor = 1 + 0.12 / (Math.max(0, dt) + 0.08);
+  const heldSeverity = Math.min(1.0, Math.max(pairEval.ulnarStrainSeverity, 0.35 * stiff));
+
+  return {
+    guardrailCost: baseW * stiff * distFactor * speedFactor + pairEval.guardrailCost,
+    ulnarStrainSeverity: heldSeverity,
+  };
+}
+
+export function computeFastUlnarAlternationCost(
+  fPrev: Finger,
+  fCurr: Finger,
+  dt: number,
+  ulnar?: HandUlnarProfile
+): number {
+  if (!ulnar || fPrev === fCurr) return 0;
+  const low = Math.min(fPrev, fCurr);
+  const high = Math.max(fPrev, fCurr);
+  if (!((low === 3 && high === 4) || (low === 4 && high === 5))) return 0;
+
+  const is34 = low === 3 && high === 4;
+  const stiff = is34
+    ? Math.max(0, Math.min(1, 1 - ulnar.flex34))
+    : Math.max(0, Math.min(1, 1 - ulnar.flex45));
+  if (stiff <= 0) return 0;
+
+  const measuredHz = is34 ? ulnar.measuredAltHz34 : ulnar.measuredAltHz45;
+  const dtThr =
+    measuredHz && measuredHz > 0
+      ? Math.max(0.18, Math.min(0.5, 1.15 / measuredHz))
+      : 0.35;
+  if (dt >= dtThr) return 0;
+
+  const rateExcess = 1 / (Math.max(0, dt) + 0.08) - 1 / (dtThr + 0.08);
+  return ULNAR_GUARD_WEIGHTS.alt1Base * stiff * rateExcess;
+}
+
+function compareScoreCoord(a: ScoreCoord, b: ScoreCoord): number {
+  if (a.measureIndex !== b.measureIndex) return a.measureIndex - b.measureIndex;
+  const beatDiff = a.beatNum / Math.max(1, a.beatDen) - b.beatNum / Math.max(1, b.beatDen);
+  if (Math.abs(beatDiff) > 1e-9) return beatDiff;
+  return (a.graceOrder ?? 0) - (b.graceOrder ?? 0);
+}
+
+function isNoteInsideSlur(note: NoteEvent, slur: SlurSpan): boolean {
+  if (slur.hand !== note.hand) return false;
+  if (slur.voice && note.voice && slur.voice !== note.voice) return false;
+  if (note.scoreCoord) {
+    return (
+      compareScoreCoord(note.scoreCoord, slur.startCoord) >= 0 &&
+      compareScoreCoord(note.scoreCoord, slur.endCoord) <= 0
+    );
+  }
+  return (
+    note.measureIndex >= slur.startCoord.measureIndex &&
+    note.measureIndex <= slur.endCoord.measureIndex
+  );
+}
+
+function sharesActiveSlur(
+  prev: OnsetSlice,
+  curr: OnsetSlice,
+  handSlurs: readonly SlurSpan[]
+): boolean {
+  for (let i = 0; i < handSlurs.length; i++) {
+    const slur = handSlurs[i];
+    const prevIn = prev.notes.some((n) => isNoteInsideSlur(n, slur));
+    if (!prevIn) continue;
+    if (curr.notes.some((n) => isNoteInsideSlur(n, slur))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isPedalActiveAt(onsetTick: number, pedals: readonly PedalInterval[]): boolean {
+  for (let i = 0; i < pedals.length; i++) {
+    const p = pedals[i];
+    if (onsetTick >= p.startTick && onsetTick < p.endTick) return true;
+  }
+  return false;
+}
+
+/**
+ * Build coverage-gated legato context for a single-hand phrase or score slice sequence.
+ * Scores without reliable `<slur>` markup (`slurCoverage < minSlurCoverage`, e.g. Baroque
+ * or simplified MusicXML) do NOT treat `!sharesActiveSlur` as a free micro-lift.
+ */
+export function buildScoreLegatoContext(
+  slices: readonly OnsetSlice[],
+  slurs: readonly SlurSpan[] = [],
+  pedals: readonly PedalInterval[] = [],
+  minSlurCoverage = 0.12
+): ScoreLegatoContext {
+  const hand = slices[0]?.hand;
+  const handSlurs = hand ? slurs.filter((s) => s.hand === hand) : slurs;
+
+  let totalNotes = 0;
+  let slurredNotes = 0;
+  for (let k = 0; k < slices.length; k++) {
+    const notes = slices[k].notes;
+    for (let i = 0; i < notes.length; i++) {
+      totalNotes++;
+      if (handSlurs.some((slur) => isNoteInsideSlur(notes[i], slur))) {
+        slurredNotes++;
+      }
+    }
+  }
+
+  const slurCoverage = slurredNotes / Math.max(1, totalNotes);
+  const hasReliableSlurMarkup = slurCoverage >= minSlurCoverage;
+
+  const canMicroLiftAt = slices.map((curr, k) => {
+    if (k === 0) return false;
+    const prev = slices[k - 1];
+    const pedalActive = pedals.length > 0 && isPedalActiveAt(curr.onsetTick, pedals);
+    let prevMaxReleaseSec = prev.onsetSec;
+    for (let i = 0; i < prev.notes.length; i++) {
+      const endSec = prev.notes[i].onsetSec + prev.notes[i].durationSec;
+      if (endSec > prevMaxReleaseSec) prevMaxReleaseSec = endSec;
+    }
+    const restGap = curr.onsetSec - prevMaxReleaseSec;
+    const hasBreakOrGap = restGap > 0.08;
+    const notSharingSlur =
+      hasReliableSlurMarkup && !sharesActiveSlur(prev, curr, handSlurs);
+    return pedalActive || hasBreakOrGap || notSharingSlur;
+  });
+
+  return { slurCoverage, hasReliableSlurMarkup, canMicroLiftAt };
+}
+
+export function computeMicroLiftShiftMultiplier(
+  sliceIdx: number,
+  legatoCtx: ScoreLegatoContext | null | undefined,
+  lookaheadRisk: number,
+  ulnar?: HandUlnarProfile,
+  maxDiscount = 0.4
+): number {
+  if (!ulnar || !legatoCtx || !legatoCtx.canMicroLiftAt[sliceIdx] || lookaheadRisk <= 0) {
+    return 1.0;
+  }
+  const maxStiff = Math.max(0, 1 - ulnar.flex34, 1 - ulnar.flex45);
+  if (maxStiff <= 0) return 1.0;
+  return 1.0 - maxDiscount * maxStiff * Math.min(1, lookaheadRisk);
+}
 
 const ALL_FINGERS: Finger[] = [1, 2, 3, 4, 5];
 
@@ -509,14 +820,23 @@ export function computeVerticalCost(
   profile: HandSpanProfile,
   weights: CostWeights = DEFAULT_COST_WEIGHTS,
   softPriorBias = 0
-): { cost: number; hasUnreachableSpan: boolean; hasWideStretch: boolean } {
+): {
+  cost: number;
+  guardrailCost: number;
+  hasUnreachableSpan: boolean;
+  hasWideStretch: boolean;
+  ulnarStrainSeverity: number;
+} {
   const vw = weights.vertical;
   const scale = getSpanScale(profile);
+  const ulnar = resolveHandUlnarProfile(profile, slice.hand);
   const weakMultiplier = profile.preferStablePosition ? 0.6 : 1.0;
   const thumbBlackCost = profile.avoidThumbOnBlack
     ? vw.thumbBlackAvoid
     : vw.thumbBlackLearned;
   let cost = 0;
+  let guardrailCost = 0;
+  let ulnarStrainSeverity = 0;
   let hasUnreachableSpan = false;
   let hasWideStretch = false;
 
@@ -573,6 +893,24 @@ export function computeVerticalCost(
       const inv = evaluateHeldInversionCost(f, posS, fH, posH, scale, weights);
       cost += inv.cost;
       if (inv.hasUnreachableSpan) hasUnreachableSpan = true;
+
+      if (ulnar) {
+        const heldGuard = computeHeldUlnarCouplingCost(
+          heldMidi,
+          fH,
+          n.midi,
+          f,
+          0.25,
+          slice.hand,
+          scale,
+          ulnar,
+          vw.heldShapeWeight
+        );
+        guardrailCost += heldGuard.guardrailCost;
+        if (heldGuard.ulnarStrainSeverity > ulnarStrainSeverity) {
+          ulnarStrainSeverity = heldGuard.ulnarStrainSeverity;
+        }
+      }
     }
 
     // Weak fingers (4, 5) preference
@@ -623,6 +961,22 @@ export function computeVerticalCost(
       cost += pair.cost;
       if (pair.hasUnreachableSpan) hasUnreachableSpan = true;
       if (pair.hasWideStretch) hasWideStretch = true;
+
+      if (ulnar) {
+        const uGuard = computePairUlnarSpanGuardrail(
+          n.midi,
+          f,
+          notes[j].midi,
+          fingers[j],
+          slice.hand,
+          scale,
+          ulnar
+        );
+        guardrailCost += uGuard.guardrailCost;
+        if (uGuard.ulnarStrainSeverity > ulnarStrainSeverity) {
+          ulnarStrainSeverity = uGuard.ulnarStrainSeverity;
+        }
+      }
     }
   }
 
@@ -652,6 +1006,22 @@ export function computeVerticalCost(
         const inv = evaluateHeldInversionCost(fA, posA, fB, posB, scale, weights);
         cost += inv.cost;
         if (inv.hasUnreachableSpan) hasUnreachableSpan = true;
+
+        if (ulnar) {
+          const hGuard = computePairUlnarSpanGuardrail(
+            midiA,
+            fA,
+            midiB,
+            fB,
+            slice.hand,
+            scale,
+            ulnar
+          );
+          guardrailCost += hGuard.guardrailCost * vw.heldShapeWeight;
+          if (hGuard.ulnarStrainSeverity > ulnarStrainSeverity) {
+            ulnarStrainSeverity = hGuard.ulnarStrainSeverity;
+          }
+        }
       }
     }
   }
@@ -680,7 +1050,7 @@ export function computeVerticalCost(
   cost += computeChordVoicingPrior(slice, fingers, heldFingers, weights);
   cost += softPriorBias;
 
-  return { cost, hasUnreachableSpan, hasWideStretch };
+  return { cost, guardrailCost, hasUnreachableSpan, hasWideStretch, ulnarStrainSeverity };
 }
 
 /**
@@ -720,15 +1090,18 @@ export function evaluateDirectedNoteTransition(
   weights: CostWeights,
   monoPair: boolean,
   skipAirborneSameFinger = false,
-  soundingSec = 0
+  soundingSec = 0,
+  shiftMultiplier = 1.0
 ): {
   cost: number;
+  guardrailCost: number;
   isThumbUnder: boolean;
   isCrossOver: boolean;
   hasWideStretch: boolean;
   hasUnreachableSpan: boolean;
 } {
   const hw = weights.horizontal;
+  const ulnar = resolveHandUlnarProfile(profile, hand);
   const posPrev = toHandFramePos(prevMidi, hand);
   const posCurr = toHandFramePos(currMidi, hand);
   const d = posCurr - posPrev;
@@ -749,6 +1122,7 @@ export function evaluateDirectedNoteTransition(
     withinPivot && d < -0.2 && prevFinger === 1 && currFinger >= 2 && currFinger <= 4;
 
   let cost = 0;
+  let guardrailCost = 0;
   let hasWideStretch = false;
   let hasUnreachableSpan = false;
 
@@ -757,13 +1131,14 @@ export function evaluateDirectedNoteTransition(
       if (!(skipAirborneSameFinger && absD > hw.crossMax)) {
         // Reusing a finger adds a lift and a new attack to lateral travel.
         const travel = absD + 1;
-        cost += hw.sameFingerBase + hw.sameFingerDist * absD + (travel / available) * hw.sameFingerVelocity;
+        const base = shiftMultiplier < 1 ? hw.sameFingerBase * shiftMultiplier : hw.sameFingerBase;
+        cost += base + hw.sameFingerDist * absD + (travel / available) * hw.sameFingerVelocity;
       }
     } else if (dt < hw.sameKeyRepeatFastThreshold) {
       // Fast same-key repetition favors finger alternation
       cost += hw.sameKeyRepeatFast;
     }
-    return { cost, isThumbUnder, isCrossOver, hasWideStretch, hasUnreachableSpan };
+    return { cost, guardrailCost, isThumbUnder, isCrossOver, hasWideStretch, hasUnreachableSpan };
   }
 
   if (monoPair && prevMidi === currMidi) {
@@ -846,7 +1221,28 @@ export function evaluateDirectedNoteTransition(
     }
   }
 
-  return { cost, isThumbUnder, isCrossOver, hasWideStretch, hasUnreachableSpan };
+  if (ulnar && prevMidi !== currMidi) {
+    const lowF = Math.min(prevFinger, currFinger);
+    const highF = Math.max(prevFinger, currFinger);
+    if ((lowF === 3 && highF === 4) || (lowF === 4 && highF === 5) || (lowF === 3 && highF === 5)) {
+      guardrailCost += computeFastUlnarAlternationCost(prevFinger, currFinger, dt, ulnar);
+      const seqPair = computePairUlnarSpanGuardrail(
+        prevMidi,
+        prevFinger,
+        currMidi,
+        currFinger,
+        hand,
+        scale,
+        ulnar
+      );
+      if (seqPair.guardrailCost > 0) {
+        const timeWeight = 1 / (1 + (dt / hw.repositionSec) ** 2);
+        guardrailCost += seqPair.guardrailCost * timeWeight;
+      }
+    }
+  }
+
+  return { cost, guardrailCost, isThumbUnder, isCrossOver, hasWideStretch, hasUnreachableSpan };
 }
 
 export function computeHorizontalCost(
@@ -857,8 +1253,9 @@ export function computeHorizontalCost(
   profile: HandSpanProfile,
   ignoreAnchors = false,
   weights: CostWeights = DEFAULT_COST_WEIGHTS,
-  softPriorBias = 0
-): { cost: number; hasWideStretch: boolean; hasUnreachableSpan: boolean } {
+  softPriorBias = 0,
+  shiftMultiplier = 1.0
+): { cost: number; guardrailCost: number; hasWideStretch: boolean; hasUnreachableSpan: boolean } {
   const hw = weights.horizontal;
   const scale = getSpanScale(profile);
   const dt = Math.max(0.05, currSlice.onsetSec - prevSlice.onsetSec);
@@ -866,6 +1263,7 @@ export function computeHorizontalCost(
   const effectivePrevFingers = resolveDepartureFingers(prevSlice, prevFingers, ignoreAnchors);
 
   let cost = softPriorBias;
+  let guardrailCost = 0;
   let hasWideStretch = false;
   let hasUnreachableSpan = false;
   let hasCrossing = false;
@@ -887,9 +1285,11 @@ export function computeHorizontalCost(
       weights,
       true,
       false,
-      prevSlice.notes[0].durationSec
+      prevSlice.notes[0].durationSec,
+      shiftMultiplier
     );
     cost += res.cost;
+    guardrailCost += res.guardrailCost;
     hasCrossing = res.isThumbUnder || res.isCrossOver;
     if (res.hasWideStretch) hasWideStretch = true;
     if (res.hasUnreachableSpan) hasUnreachableSpan = true;
@@ -905,6 +1305,7 @@ export function computeHorizontalCost(
     const skipAirborneSameFinger = bothChords || dt >= 0.4;
 
     let pairedCostSum = 0;
+    let pairedGuardrailSum = 0;
     for (let j = 0; j < currLen; j++) {
       const currNote = currSlice.notes[j];
       const currF = currFingers[j];
@@ -935,14 +1336,17 @@ export function computeHorizontalCost(
         weights,
         false,
         skipAirborneSameFinger,
-        prevSlice.notes[bestIdx].durationSec
+        prevSlice.notes[bestIdx].durationSec,
+        shiftMultiplier
       );
       pairedCostSum += res.cost;
+      pairedGuardrailSum += res.guardrailCost;
       if (!bothChords && (res.isThumbUnder || res.isCrossOver)) hasCrossing = true;
       if (res.hasWideStretch) hasWideStretch = true;
       if (res.hasUnreachableSpan) hasUnreachableSpan = true;
     }
     cost += (pairedCostSum / Math.max(1, currLen)) * hw.chordOuterTransitionWeight;
+    guardrailCost += pairedGuardrailSum / Math.max(1, currLen);
 
     // Parallel chord shape transition preference (same finger shape on stepwise parallel chords)
     if (bothChords && prevLen === currLen) {
@@ -1047,13 +1451,14 @@ export function computeHorizontalCost(
     }
   }
   const excessShift = Math.max(0, rootShift - freeShift);
-  cost += hw.shiftCost * excessShift;
+  const effShiftCost = shiftMultiplier < 1 ? hw.shiftCost * shiftMultiplier : hw.shiftCost;
+  cost += effShiftCost * excessShift;
   if (profile.preferStablePosition) {
     // Charge both distance and the initiation of a movement. The latter
     // approaches one smoothly, so splitting a leap into many small shifts
     // does not make travel free. Units are white-key widths.
     const initiation = 1 - Math.exp(-rootShift);
-    cost += hw.shiftCost * (hw.shiftCostStableMultiplier - 1) * (excessShift + initiation);
+    cost += effShiftCost * (hw.shiftCostStableMultiplier - 1) * (excessShift + initiation);
   }
 
   // Ergonomic per-finger travel economy (weighted by finger strength & black-key ease)
@@ -1080,5 +1485,5 @@ export function computeHorizontalCost(
   const excess = Math.max(0, velocity - hw.velocityThreshold);
   cost += hw.velocitySlope * excess;
 
-  return { cost, hasWideStretch, hasUnreachableSpan };
+  return { cost, guardrailCost, hasWideStretch, hasUnreachableSpan };
 }

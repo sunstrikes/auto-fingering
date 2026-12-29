@@ -4,6 +4,7 @@ export type { FingeringPrior, PriorMode, PriorTable };
 export type Hand = "RH" | "LH";
 export type Finger = 1 | 2 | 3 | 4 | 5;
 export type SpanPreset = "S" | "M" | "L";
+export type UlnarFlexibilityPreset = "beginner" | "developing" | "standard" | "custom";
 export type AnchorOverrideMode = "phrase" | "pinOnly";
 
 export interface AnchorOverride {
@@ -11,10 +12,37 @@ export interface AnchorOverride {
   mode: AnchorOverrideMode;
 }
 
+export interface HandUlnarProfile {
+  /** 3-4 finger abduction & extensor independence in [0, 1] (0 = stiff beginner, 1 = standard). */
+  flex34: number;
+  /** 4-5 finger abduction & extensor independence in [0, 1] (0 = stiff beginner, 1 = standard). */
+  flex45: number;
+  /** Optional MIDI-calibrated comfortable 3-4 alternation speed (attacks/sec). */
+  measuredAltHz34?: number;
+  /** Optional MIDI-calibrated comfortable 4-5 alternation speed (attacks/sec). */
+  measuredAltHz45?: number;
+  source: "preset" | "midi-calibrated" | "manual";
+  calibratedAt?: number;
+}
+
+export const ULNAR_FLEXIBILITY_PRESET_VALUES: Record<
+  Exclude<UlnarFlexibilityPreset, "custom">,
+  { flex34: number; flex45: number }
+> = {
+  beginner: { flex34: 0.2, flex45: 0.3 },
+  developing: { flex34: 0.6, flex45: 0.7 },
+  standard: { flex34: 1.0, flex45: 1.0 },
+};
+
 export interface HandSpanProfile {
   preset: SpanPreset;
   avoidThumbOnBlack: boolean;
   preferStablePosition: boolean;
+  ulnarPreset?: UlnarFlexibilityPreset;
+  ulnarByHand?: {
+    LH: HandUlnarProfile;
+    RH: HandUlnarProfile;
+  };
 }
 
 export const DEFAULT_HAND_SPAN_PROFILE: HandSpanProfile = {
@@ -22,6 +50,38 @@ export const DEFAULT_HAND_SPAN_PROFILE: HandSpanProfile = {
   avoidThumbOnBlack: true,
   preferStablePosition: false,
 };
+
+/**
+ * Resolve effective per-hand ulnar flexibility profile.
+ * Returns `undefined` when standard (`flex34 >= 1 && flex45 >= 1`) or unset
+ * so standard-mode execution stays bitwise identical to legacy behavior.
+ */
+export function resolveHandUlnarProfile(
+  profile: HandSpanProfile,
+  hand: Hand
+): HandUlnarProfile | undefined {
+  const perHand = profile.ulnarByHand?.[hand];
+  if (perHand) {
+    const flex34 = Math.max(0, Math.min(1, perHand.flex34));
+    const flex45 = Math.max(0, Math.min(1, perHand.flex45));
+    if (flex34 >= 1 && flex45 >= 1) return undefined;
+    return {
+      ...perHand,
+      flex34,
+      flex45,
+    };
+  }
+  const preset = profile.ulnarPreset;
+  if (!preset || preset === "standard" || preset === "custom") {
+    return undefined;
+  }
+  const vals = ULNAR_FLEXIBILITY_PRESET_VALUES[preset];
+  return {
+    flex34: vals.flex34,
+    flex45: vals.flex45,
+    source: "preset",
+  };
+}
 
 export interface NoteEvent {
   noteUid: string;
@@ -83,7 +143,9 @@ export type CueType =
   | "position-shift"
   | "wide-stretch"
   | "unreachable-span"
-  | "anchor-conflict";
+  | "anchor-conflict"
+  | "ulnar-guard-adapted"
+  | "ulnar-strain";
 
 export interface TransitionCue {
   sliceId: string;
@@ -117,6 +179,10 @@ export interface SolveOptions {
   priorLambda?: number;
   /** Cap on the log loss before scaling by lambda. Does not affect mismatch loss. */
   priorPerNoteCap?: number;
+  /** Optional score slur spans for coverage-gated micro-lift modulation. */
+  slurSpans?: readonly SlurSpan[];
+  /** Optional score pedal intervals for pedal-sustain micro-lift modulation. */
+  pedalIntervals?: readonly PedalInterval[];
 }
 
 export type ScoreRepairStrategy =
@@ -128,7 +194,8 @@ export type ScoreRepairStrategy =
 export type ScoreRepairIssueKind =
   | "chord-over-octave"
   | "chord-exceeds-5"
-  | "held-over-octave";
+  | "held-over-octave"
+  | "ulnar-coupling-strain";
 
 export type ScoreRepairNoteEdit =
   | {

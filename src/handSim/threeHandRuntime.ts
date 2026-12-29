@@ -267,7 +267,9 @@ export interface ThreeHandRuntimeHandle {
     lhVis: boolean,
     rhVis: boolean,
     lhOpacity: number,
-    rhOpacity: number
+    rhOpacity: number,
+    lhUlnarStrain?: [number, number] | null,
+    rhUlnarStrain?: [number, number] | null
   ): void;
   dispose(): void;
 }
@@ -360,6 +362,81 @@ export function createThreeHandRuntime(
   resizeObserver?.observe(canvas);
 
   let disposed = false;
+  interface UlnarGlowPair {
+    mesh34: THREE.Mesh;
+    mat34: THREE.MeshBasicMaterial;
+    mesh45: THREE.Mesh;
+    mat45: THREE.MeshBasicMaterial;
+  }
+  const createUlnarGlowPair = (): UlnarGlowPair => {
+    const geom = new THREE.SphereGeometry(0.0085, 14, 10);
+    const mat34 = new THREE.MeshBasicMaterial({
+      color: 0xf43f5e,
+      transparent: true,
+      opacity: 0,
+      depthTest: false,
+      depthWrite: false,
+    });
+    const mat45 = new THREE.MeshBasicMaterial({
+      color: 0xf97316,
+      transparent: true,
+      opacity: 0,
+      depthTest: false,
+      depthWrite: false,
+    });
+    const mesh34 = new THREE.Mesh(geom, mat34);
+    const mesh45 = new THREE.Mesh(geom, mat45);
+    mesh34.visible = false;
+    mesh45.visible = false;
+    mesh34.renderOrder = 10;
+    mesh45.renderOrder = 10;
+    handScene.add(mesh34);
+    handScene.add(mesh45);
+    return { mesh34, mat34, mesh45, mat45 };
+  };
+  const _pA = new THREE.Vector3();
+  const _pB = new THREE.Vector3();
+  const updateUlnarGlow = (
+    hand: Hand,
+    root: THREE.Object3D,
+    bones: PosedBoneMap,
+    glow: UlnarGlowPair,
+    visible: boolean,
+    strain?: [number, number] | null
+  ) => {
+    const s34 = strain?.[0] ?? 0;
+    const s45 = strain?.[1] ?? 0;
+    const show34 = visible && s34 >= 0.45;
+    const show45 = visible && s45 >= 0.45;
+    if (!show34 && !show45) {
+      glow.mesh34.visible = false;
+      glow.mesh45.visible = false;
+      return;
+    }
+    root.updateMatrixWorld(true);
+    const prefix = hand === "LH" ? "lh" : "rh";
+    const placeMid = (b1Name: string, b2Name: string, mesh: THREE.Mesh, mat: THREE.MeshBasicMaterial, s: number) => {
+      const b1 = bones.bonesByName.get(b1Name);
+      const b2 = bones.bonesByName.get(b2Name);
+      if (!b1 || !b2) {
+        mesh.visible = false;
+        return;
+      }
+      b1.getWorldPosition(_pA);
+      b2.getWorldPosition(_pB);
+      mesh.position.copy(_pA).add(_pB).multiplyScalar(0.5);
+      mesh.position.y += 0.008;
+      const intensity = Math.max(0, Math.min(1, (s - 0.45) / 0.55));
+      mat.opacity = 0.22 + 0.56 * intensity;
+      const scaleFactor = 0.85 + 0.45 * intensity;
+      mesh.scale.set(scaleFactor, 0.35, scaleFactor);
+      mesh.visible = true;
+    };
+    if (show34) placeMid(`${prefix}_f3_pp`, `${prefix}_f4_pp`, glow.mesh34, glow.mat34, s34);
+    else glow.mesh34.visible = false;
+    if (show45) placeMid(`${prefix}_f4_pp`, `${prefix}_f5_pp`, glow.mesh45, glow.mat45, s45);
+    else glow.mesh45.visible = false;
+  };
   let loaded: {
     manifest: HandManifest;
     lhScene: THREE.Object3D;
@@ -368,6 +445,8 @@ export function createThreeHandRuntime(
     rhBones: PosedBoneMap;
     lhMaterial: THREE.MeshStandardMaterial;
     rhMaterial: THREE.MeshStandardMaterial;
+    lhGlow: UlnarGlowPair;
+    rhGlow: UlnarGlowPair;
   } | null = null;
 
   const loader = new GLTFLoader();
@@ -411,6 +490,8 @@ export function createThreeHandRuntime(
         rhBones,
         lhMaterial,
         rhMaterial,
+        lhGlow: createUlnarGlowPair(),
+        rhGlow: createUlnarGlowPair(),
       };
       onAssetsLoaded();
     } catch {
@@ -441,7 +522,9 @@ export function createThreeHandRuntime(
       lhVis: boolean,
       rhVis: boolean,
       lhOpacity: number,
-      rhOpacity: number
+      rhOpacity: number,
+      lhUlnarStrain?: [number, number] | null,
+      rhUlnarStrain?: [number, number] | null
     ) {
       if (disposed) return;
       if (loaded) {
@@ -455,6 +538,8 @@ export function createThreeHandRuntime(
         if (rhVis && rhSim) {
           applyHandSimPoseToBones("RH", rhSim, loaded.rhBones, loaded.manifest);
         }
+        updateUlnarGlow("LH", loaded.lhScene, loaded.lhBones, loaded.lhGlow, lhVis, lhUlnarStrain);
+        updateUlnarGlow("RH", loaded.rhScene, loaded.rhBones, loaded.rhGlow, rhVis, rhUlnarStrain);
       }
       renderFrame();
     },
@@ -477,6 +562,13 @@ export function createThreeHandRuntime(
         loaded.rhScene.removeFromParent();
         loaded.lhMaterial.dispose();
         loaded.rhMaterial.dispose();
+        for (const glow of [loaded.lhGlow, loaded.rhGlow]) {
+          glow.mesh34.removeFromParent();
+          glow.mesh45.removeFromParent();
+          glow.mesh34.geometry.dispose();
+          glow.mat34.dispose();
+          glow.mat45.dispose();
+        }
         loaded = null;
       }
       quad.geometry.dispose();

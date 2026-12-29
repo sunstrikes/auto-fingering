@@ -201,6 +201,8 @@ export function createSolverClient(
           ...(options?.customModelBaseUrl
             ? { customModelBaseUrl: options.customModelBaseUrl }
             : {}),
+          ...(options?.slurSpans ? { slurSpans: options.slurSpans } : {}),
+          ...(options?.pedalIntervals ? { pedalIntervals: options.pedalIntervals } : {}),
         }),
         options?.onPriorProgress
       );

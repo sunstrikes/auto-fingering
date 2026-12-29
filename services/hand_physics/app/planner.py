@@ -14,7 +14,6 @@ from .controller import (
     _FINGER_REST_X_OFFSET_M,
     HandIKSolver,
     PianoRigIndex,
-    _target_xy_m,
     apply_hand_impedance_control,
     make_resting_qpos,
 )
@@ -562,17 +561,7 @@ class DualHandMotionPlanner:
                             alpha=0.5,
                         )
 
-            tip_xy = tuple(
-                (f, *_target_xy_m(
-                    hand,
-                    f,
-                    midi,
-                    list(notes),
-                    finger_x_offsets=interval_x_offsets[i] or None,
-                    finger_y_offsets=interval_y_offsets[i] or None,
-                )[:2])
-                for f, midi in notes
-            )
+            tip_xy = self.ik_solver.measure_tip_xy(hand, q_contact, list(notes))
             segments.append(
                 HandSegment(
                     start_sec=t_a,
@@ -673,22 +662,23 @@ class DualHandMotionPlanner:
         if cached is not None:
             return cached[0].copy(), cached[1].copy(), cached[2].copy(), cached[3].copy()
 
-        _, ready_t, contact_t, press_t, has_b = self.ik_solver.build_targets(hand, notes)
+        regions, has_b = self.ik_solver.build_key_regions(hand, notes)
         rig_h = self.rig_index.hands[hand]
         sign = 1.0 if hand == "LH" else -1.0
         est_x = float(np.mean([key_x_mm(m) / 1000.0 - sign * _FINGER_REST_X_OFFSET_M[f] for f, m in notes]))
         est_y = max(0.165, min(0.285, (0.210 if has_b else 0.252) + target_y_bias))
         lw = np.clip(np.array([est_x, est_y, target_z], dtype=float), rig_h.q_lo[0:3], rig_h.q_hi[0:3])
 
-        q_contact = self.ik_solver.solve_ik(
+        q_contact, chosen_xy = self.ik_solver.solve_ik_with_regions(
             hand,
             notes,
-            contact_t,
+            regions,
             has_black=has_b,
             lock_wrist=lw,
             lock_wrist_xy_weight=12.0,
             lock_wrist_z_weight=240.0,
         )
+        _, ready_t, _, press_t = self.ik_solver.build_stage_targets(notes, regions, chosen_xy)
         q_press = self.ik_solver.solve_ik(
             hand,
             notes,

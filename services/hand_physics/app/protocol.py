@@ -225,6 +225,27 @@ class HandSimCacheStats(BaseModel):
     cachedScores: int = Field(default=0, ge=0)
 
 
+class HandSimUlnarSide(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    flex34: FiniteFloat = Field(ge=0.0, le=1.0)
+    flex45: FiniteFloat = Field(ge=0.0, le=1.0)
+
+
+class HandSimUlnarProfile(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    LH: HandSimUlnarSide
+    RH: HandSimUlnarSide
+
+
+class HandSimUlnarStrain(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    LH: list[FiniteFloat] = Field(min_length=2, max_length=2)
+    RH: list[FiniteFloat] = Field(min_length=2, max_length=2)
+
+
 class HandSimRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -235,6 +256,7 @@ class HandSimRequest(BaseModel):
     windowEndSec: FiniteFloat | None = None
     sampleRateHz: FiniteFloat | None = Field(default=None, gt=0.0, le=500.0)
     handSpanProfile: SpanPreset | None = None
+    ulnarProfile: HandSimUlnarProfile | None = None
     invalidatedPhraseIds: list[int] | None = None
     focusSec: FiniteFloat | None = None
     previousContactsHash: str | None = None
@@ -282,6 +304,7 @@ class HandSimFrame(BaseModel):
     hands: HandSimHands
     keyDepthsMm: list[FiniteFloat] = Field(min_length=88, max_length=88)
     extraMidis: list[int] | None = None
+    ulnarStrain: HandSimUlnarStrain | None = None
 
 
 class HandSimResponse(BaseModel):
@@ -389,16 +412,40 @@ def _contact_sort_key(c: dict[str, object]) -> tuple[object, ...]:
     )
 
 
-def compute_key_contacts_hash(contacts: Sequence[KeyContactInput]) -> str:
+def _normalize_ulnar_profile_for_hash(
+    ulnar_profile: HandSimUlnarProfile | None,
+) -> dict[str, dict[str, float]] | None:
+    if ulnar_profile is None:
+        return None
+
+    def _q(v: float) -> float:
+        return round(max(0.0, min(1.0, float(v))) * 20.0) / 20.0
+
+    lh34, lh45 = _q(ulnar_profile.LH.flex34), _q(ulnar_profile.LH.flex45)
+    rh34, rh45 = _q(ulnar_profile.RH.flex34), _q(ulnar_profile.RH.flex45)
+    if lh34 >= 1.0 and lh45 >= 1.0 and rh34 >= 1.0 and rh45 >= 1.0:
+        return None
+    return {
+        "LH": {"flex34": lh34, "flex45": lh45},
+        "RH": {"flex34": rh34, "flex45": rh45},
+    }
+
+
+def compute_key_contacts_hash(
+    contacts: Sequence[KeyContactInput],
+    ulnar_profile: HandSimUlnarProfile | None = None,
+) -> str:
     """Compute SHA-256 hash matching `computeKeyContactsHash` in src/handSim/protocol.ts."""
     canonical = sorted(
         (_canonical_contact_tuple(c) for c in contacts),
         key=_contact_sort_key,
     )
-    payload = _js_json_dumps(
-        {
-            "protocolVersion": HAND_SIM_PROTOCOL_VERSION,
-            "contacts": canonical,
-        }
-    )
+    norm_ulnar = _normalize_ulnar_profile_for_hash(ulnar_profile)
+    payload_obj: dict[str, object] = {
+        "protocolVersion": HAND_SIM_PROTOCOL_VERSION,
+        "contacts": canonical,
+    }
+    if norm_ulnar is not None:
+        payload_obj["ulnarProfile"] = norm_ulnar
+    payload = _js_json_dumps(payload_obj)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()

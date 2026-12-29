@@ -58,6 +58,11 @@ import {
   PracticeSettingsModal,
   formatMidiStatusLabel,
 } from "./components/PracticeSettingsModal";
+import { UlnarCalibrationModal } from "./components/UlnarCalibrationModal";
+import { resolveHandUlnarProfile } from "./domain/types";
+import { midiToPitchLabel } from "./solver/keyboard";
+import { compareStandardVsGuarded } from "./solver/ulnarCompare";
+import type { NoteDiffEntry } from "./store/useStudioStore";
 
 export interface AppAudioDeps extends PianoAudioDeps {
   requestAnimationFrame?: (cb: FrameRequestCallback) => number;
@@ -107,6 +112,8 @@ export default function App({
   const optionsId = useId();
   const browse = () => fileInput.current?.click();
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
+  const [calibrationOpen, setCalibrationOpen] = useState<boolean>(false);
+  const [compareStandardMode, setCompareStandardMode] = useState<boolean>(false);
   const [studyOpen, setStudyOpen] = useState(false);
   const [reading, setReading] = useState<ReadingMode>("normal");
   const [showScoreFingerings, setShowScoreFingerings] = useState<boolean>(false);
@@ -574,6 +581,59 @@ export default function App({
   const canUndo = history.past.length > 0;
   const canRedo = history.future.length > 0;
 
+  const hasActiveUlnarProfile = useMemo(
+    () =>
+      Boolean(resolveHandUlnarProfile(handSpanProfile, "RH")) ||
+      Boolean(resolveHandUlnarProfile(handSpanProfile, "LH")),
+    [handSpanProfile]
+  );
+
+  useEffect(() => {
+    if (!hasActiveUlnarProfile || !scoreDoc) {
+      setCompareStandardMode(false);
+    }
+  }, [hasActiveUlnarProfile, scoreDoc]);
+
+  const ulnarComparison = useMemo(() => {
+    if (!hasActiveUlnarProfile || !scoreDoc || !solveResult) return null;
+    if (!compareStandardMode && !popoverOpen) return null;
+    return compareStandardVsGuarded(scoreCtrl.onsetSlices, solveResult, handSpanProfile, {
+      ignoreExistingFingerings,
+      slurSpans: scoreDoc.slurSpans,
+      pedalIntervals: scoreDoc.pedalIntervals,
+    });
+  }, [
+    hasActiveUlnarProfile,
+    scoreDoc,
+    solveResult,
+    compareStandardMode,
+    popoverOpen,
+    scoreCtrl.onsetSlices,
+    handSpanProfile,
+    ignoreExistingFingerings,
+  ]);
+
+  const displayedSolveResult =
+    compareStandardMode && ulnarComparison ? ulnarComparison.standardResult : solveResult;
+
+  const compareDiffNotes = useMemo<NoteDiffEntry[]>(() => {
+    if (!compareStandardMode || !ulnarComparison || !scoreDoc) return [];
+    const byUid = new Map(scoreDoc.noteEvents.map((n) => [n.noteUid, n]));
+    return Object.values(ulnarComparison.adaptedByNoteUid).map((info) => {
+      const ev = byUid.get(info.noteUid);
+      const midi = ev?.midi ?? 60;
+      return {
+        noteUid: info.noteUid,
+        measureIndex: info.measureIndex,
+        midi,
+        pitchLabel: ev?.writtenPitch ?? midiToPitchLabel(midi),
+        hand: ev?.hand ?? "RH",
+        before: info.guardedFinger,
+        after: info.standardFinger,
+      };
+    });
+  }, [compareStandardMode, ulnarComparison, scoreDoc]);
+
   const activeSimulationFocusSec = useMemo(() => {
     if (playback.playbackFrame) return playback.playbackFrame.scoreSec;
     if (activePracticeStep && !activePracticeStep.isGrace) return activePracticeStep.onsetSec;
@@ -587,7 +647,7 @@ export default function App({
   const activeSimulationProvider = useHandSimulationProvider(
     simulationProviderProp,
     scoreDoc,
-    solveResult,
+    displayedSolveResult,
     handSpanProfile,
     activeSimulationFocusSec,
     playback.playbackFrameChannel
@@ -747,6 +807,10 @@ export default function App({
           onChangeExportFormat={(fmt) => useStudioStore.getState().setExportFormat(fmt)}
           onDownload={() => void fileActions.handleDownload()}
           onOpenSettings={() => setSettingsOpen(true)}
+          showUlnarCompareToggle={hasActiveUlnarProfile && Boolean(solveResult)}
+          comparingStandard={compareStandardMode}
+          ulnarChangedCount={ulnarComparison?.changedNoteCount ?? 0}
+          onToggleCompareStandard={() => setCompareStandardMode((v) => !v)}
         >
           {!scoreDoc && transport}
         </FreeStudioHeader>
@@ -929,6 +993,25 @@ export default function App({
           data-testid="top-score-pane"
           className={scoreDoc ? "relative flex min-h-0 flex-1 flex-col overflow-hidden" : undefined}
         >
+          {compareStandardMode && ulnarComparison && (
+            <div
+              data-testid="ulnar-compare-banner"
+              className="flex items-center justify-between gap-2 border-b border-amber-200 bg-amber-50 px-3 py-1.5 text-xs text-amber-950"
+            >
+              <span>
+                正在预览<strong>「标准演奏版」</strong>指法与 3D 手势（与当前尺侧护手版共有{" "}
+                <strong>{ulnarComparison.changedNoteCount}</strong> 处差异，点击高亮音符可查看避让原因）
+              </span>
+              <button
+                type="button"
+                data-testid="ulnar-compare-return-btn"
+                onClick={() => setCompareStandardMode(false)}
+                className="shrink-0 rounded-md border border-amber-400 bg-white px-2.5 py-0.5 text-[11px] font-semibold text-amber-900 hover:bg-amber-100"
+              >
+                切回护手版
+              </button>
+            </div>
+          )}
           <ScoreViewer
             emptyState={
               <ScoreWelcome
@@ -946,7 +1029,7 @@ export default function App({
             noteEvents={scoreCtrl.noteEvents}
             measureRisks={scoreCtrl.measureRisks}
             anchoredNotes={scoreCtrl.anchoredNotes}
-            diffNotes={lastDiff}
+            diffNotes={compareStandardMode ? compareDiffNotes : lastDiff}
             selectedMeasureIndex={selectedMeasureIndex}
             selectedSliceId={selectedSliceId}
             selectedNoteUid={selectedNoteUid}
@@ -1023,13 +1106,20 @@ export default function App({
           {popoverOpen && scoreCtrl.selectedNote && (
             <NoteAnchorPopover
               note={scoreCtrl.selectedNote}
-              fingerByNoteUid={fingerByNoteUid}
+              fingerByNoteUid={
+                compareStandardMode && ulnarComparison
+                  ? ulnarComparison.standardResult.fingerByNoteUid
+                  : fingerByNoteUid
+              }
               anchors={anchors}
               removedRawAnchorUids={removedRawAnchorUids}
               repairedAnchorUids={solveResult?.repairedAnchorUids ?? []}
               ignoreExistingFingerings={ignoreExistingFingerings}
               isResolving={scoreCtrl.isResolving}
               anchorRect={popoverAnchorRect}
+              ulnarAdaptation={
+                ulnarComparison?.adaptedByNoteUid[scoreCtrl.selectedNote.noteUid] ?? null
+              }
               onSetAnchor={scoreCtrl.handleSetAnchor}
               onRemoveAnchor={scoreCtrl.handleRemoveAnchor}
               onPlayFromHere={waiting.handlePlayFromSlice}
@@ -1093,7 +1183,7 @@ export default function App({
           <UnifiedPiano88
             typingRange={typingRange}
             scoreDoc={scoreDoc}
-            solveResult={solveResult}
+            solveResult={displayedSolveResult}
             selectedSliceId={selectedSliceId}
             handSpanProfile={handSpanProfile}
             playbackFrame={playback.playbackFrame}
@@ -1263,11 +1353,29 @@ export default function App({
         onToggleShowPianoOverhead={() => setShowPianoOverhead((v) => !v)}
         onToggleShowFullPalm={() => setShowFullPalm((v) => !v)}
         onChangeHandSpanProfile={scoreCtrl.handleProfileChange}
+        onOpenUlnarCalibration={() => {
+          setSettingsOpen(false);
+          setCalibrationOpen(true);
+        }}
         onChangePriorMode={scoreCtrl.handlePriorModeChange}
         onChangePriorLambda={scoreCtrl.handlePriorLambdaChange}
         onChangeCustomModelBaseUrl={scoreCtrl.handleCustomModelBaseUrlChange}
         coachSettingsProps={coach.coachSettingsProps}
         onClose={() => setSettingsOpen(false)}
+      />
+      <UlnarCalibrationModal
+        open={calibrationOpen}
+        pressedMidis={playback.pressedMidis}
+        midiConnected={playback.midiState.status === "connected"}
+        initialProfiles={handSpanProfile.ulnarByHand}
+        onApplyCalibration={(ulnarByHand) => {
+          scoreCtrl.handleProfileChange({
+            ...handSpanProfile,
+            ulnarPreset: "custom",
+            ulnarByHand,
+          });
+        }}
+        onClose={() => setCalibrationOpen(false)}
       />
     </div>
   );

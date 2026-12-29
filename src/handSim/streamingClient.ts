@@ -77,6 +77,25 @@ export function interpolateHandSimFrames(
   const t = Math.max(0, Math.min(1, (timeSec - a.timeSec) / span));
   const nearest = t < 0.5 ? a : b;
 
+  const ulnarStrain =
+    a.ulnarStrain && b.ulnarStrain
+      ? {
+          LH: [
+            lerp(a.ulnarStrain.LH[0], b.ulnarStrain.LH[0], t),
+            lerp(a.ulnarStrain.LH[1], b.ulnarStrain.LH[1], t),
+          ] as [number, number],
+          RH: [
+            lerp(a.ulnarStrain.RH[0], b.ulnarStrain.RH[0], t),
+            lerp(a.ulnarStrain.RH[1], b.ulnarStrain.RH[1], t),
+          ] as [number, number],
+        }
+      : nearest.ulnarStrain
+        ? {
+            LH: [...nearest.ulnarStrain.LH] as [number, number],
+            RH: [...nearest.ulnarStrain.RH] as [number, number],
+          }
+        : undefined;
+
   return {
     timeSec,
     hands: {
@@ -85,6 +104,7 @@ export function interpolateHandSimFrames(
     },
     keyDepthsMm: a.keyDepthsMm.map((d, idx) => lerp(d, b.keyDepthsMm[idx] ?? d, t)),
     ...(nearest.extraMidis ? { extraMidis: [...nearest.extraMidis] } : {}),
+    ...(ulnarStrain ? { ulnarStrain } : {}),
   };
 }
 

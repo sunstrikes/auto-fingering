@@ -1,13 +1,18 @@
 import {
   DEFAULT_HAND_SPAN_PROFILE,
+  resolveHandUlnarProfile,
   type EarlyReleaseReason,
   type Finger,
   type Hand,
   type HandPosition,
   type HandSpanProfile,
+  type HandUlnarProfile,
   type HeldNoteRelease,
+  type NoteEvent,
   type OnsetSlice,
+  type PedalInterval,
   type PriorTable,
+  type SlurSpan,
   type SolveOptions,
   type SolveResult,
   type TransitionCue,
@@ -21,18 +26,22 @@ import {
   isStructuredPriorTable,
 } from "../prior/types";
 import {
+  buildScoreLegatoContext,
   computeHandRoot,
   computeHorizontalCost,
+  computeMicroLiftShiftMultiplier,
   evaluateDirectedNoteTransition,
   computeVerticalCost,
   generateSliceCandidates,
   resolveDepartureFingers,
+  type ScoreLegatoContext,
 } from "./costModel";
 import { analyzeHandHeldNotes, applyEffectiveHeldNotes } from "./heldNotes";
 import {
   getComfortSpan,
   getMaxSpan,
   getSpanScale,
+  isBlackKey,
   keyPos,
   toHandFramePos,
   whiteKeyIndex,
@@ -49,6 +58,212 @@ export const KINEMATIC_RELEASE_COST = 120.0;
 const EMPTY_ROLL_UIDS = new Set<string>();
 const EMPTY_HELD_MAP = new Map<Finger, number>();
 
+export const MASK_3_TO_4 = 1 << 0; // 0b0001
+export const MASK_4_TO_3 = 1 << 1; // 0b0010
+export const MASK_4_TO_5 = 1 << 2; // 0b0100
+export const MASK_5_TO_4 = 1 << 3; // 0b1000
+
+export function reverseUlnarMask(mask: number): number {
+  return ((mask & 0b0101) << 1) | ((mask & 0b1010) >> 1);
+}
+
+/**
+ * Linear-time O(T) static ulnar-risk pre-scan with backward envelope propagation.
+ * Detects outer ulnar compact/black-white chord intervals and rapid oscillatory/stepwise
+ * pitch contours, propagating risk `lookaheadSteps` backward to soften sharp expert priors
+ * and expand beam budget ahead of ulnar hazards.
+ */
+export function precomputeUlnarLookaheadRisk(
+  slices: readonly OnsetSlice[],
+  hand: Hand,
+  lookaheadSteps = 6,
+  decay = 0.82
+): Float32Array {
+  const T = slices.length;
+  const raw = new Float32Array(T);
+
+  for (let k = 0; k < T; k++) {
+    let risk = 0;
+    const notes = slices[k].notes;
+
+    // Feature A: multi-note chord outer ulnar interval (2..4 semitones) with black/white mismatch
+    if (notes.length >= 2) {
+      const outerA = hand === "RH" ? notes[notes.length - 2] : notes[0];
+      const outerB = hand === "RH" ? notes[notes.length - 1] : notes[1];
+      const semi = Math.abs(outerB.midi - outerA.midi);
+      const bwMismatch = isBlackKey(outerA.midi) !== isBlackKey(outerB.midi);
+      if (semi >= 2 && semi <= 4) {
+        risk = Math.max(risk, bwMismatch ? 0.85 : 0.5);
+      }
+    }
+
+    // Feature B: rapid 2nd/minor-3rd oscillation / trill contour across (k-2, k-1, k)
+    if (k >= 2 && slices[k].onsetSec - slices[k - 2].onsetSec < 0.7) {
+      const n0 = slices[k - 2].notes;
+      const n1 = slices[k - 1].notes;
+      const n2 = slices[k].notes;
+      if (n0.length > 0 && n1.length > 0 && n2.length > 0) {
+        const p0 = hand === "RH" ? n0[n0.length - 1].midi : n0[0].midi;
+        const p1 = hand === "RH" ? n1[n1.length - 1].midi : n1[0].midi;
+        const p2 = hand === "RH" ? n2[n2.length - 1].midi : n2[0].midi;
+        const step = Math.abs(p1 - p0);
+        if (p0 === p2 && step >= 1 && step <= 3) {
+          risk = Math.max(risk, 1.0);
+        }
+      }
+    }
+
+    // Feature C: rapid sequential mixed black/white step in outer voice (2..4 semitones)
+    if (k >= 1 && slices[k].onsetSec - slices[k - 1].onsetSec < 0.35) {
+      const prevNotes = slices[k - 1].notes;
+      if (prevNotes.length > 0 && notes.length > 0) {
+        const pPrev = hand === "RH" ? prevNotes[prevNotes.length - 1].midi : prevNotes[0].midi;
+        const pCurr = hand === "RH" ? notes[notes.length - 1].midi : notes[0].midi;
+        const semi = Math.abs(pCurr - pPrev);
+        if (semi >= 2 && semi <= 4 && isBlackKey(pPrev) !== isBlackKey(pCurr)) {
+          risk = Math.max(risk, 0.75);
+        }
+      }
+    }
+
+    raw[k] = risk;
+  }
+
+  const lookahead = new Float32Array(T);
+  for (let k = 0; k < T; k++) {
+    let maxR = 0;
+    const maxM = Math.min(lookaheadSteps, T - 1 - k);
+    let factor = 1.0;
+    for (let m = 0; m <= maxM; m++) {
+      const v = factor * raw[k + m];
+      if (v > maxR) maxR = v;
+      factor *= decay;
+    }
+    lookahead[k] = maxR;
+  }
+  return lookahead;
+}
+
+/**
+ * Extract 4-bit voice-aligned ulnar transition bitmask between consecutive slices.
+ * Prevents false pairing across independent polyphonic voices (e.g. a held high pinky
+ * above a moving inner melody) by matching equal-size voices by rank or unequal-size
+ * voices within a 5-semitone neighborhood while skipping still-held source notes.
+ */
+export function extractVoiceAlignedUlnarMask(
+  prevNotes: readonly Pick<NoteEvent, "midi" | "noteUid">[],
+  prevFingers: readonly Finger[],
+  currNotes: readonly Pick<NoteEvent, "midi" | "noteUid">[],
+  currFingers: readonly Finger[],
+  dt: number,
+  currHeldUids?: ReadonlySet<string>
+): number {
+  if (dt >= 0.45) return 0;
+
+  let mask = 0;
+  const recordPair = (f1: Finger, f2: Finger) => {
+    if (f1 === 3 && f2 === 4) mask |= MASK_3_TO_4;
+    else if (f1 === 4 && f2 === 3) mask |= MASK_4_TO_3;
+    else if (f1 === 4 && f2 === 5) mask |= MASK_4_TO_5;
+    else if (f1 === 5 && f2 === 4) mask |= MASK_5_TO_4;
+  };
+
+  if (prevNotes.length === currNotes.length) {
+    for (let i = 0; i < currNotes.length; i++) {
+      if (currHeldUids?.has(prevNotes[i].noteUid)) continue;
+      recordPair(prevFingers[i], currFingers[i]);
+    }
+  } else {
+    for (let j = 0; j < currNotes.length; j++) {
+      let bestIdx = -1;
+      let bestDist = 6;
+      for (let i = 0; i < prevNotes.length; i++) {
+        if (currHeldUids?.has(prevNotes[i].noteUid)) continue;
+        const d = Math.abs(currNotes[j].midi - prevNotes[i].midi);
+        if (d < bestDist) {
+          bestDist = d;
+          bestIdx = i;
+        }
+      }
+      if (bestIdx >= 0) {
+        recordPair(prevFingers[bestIdx], currFingers[j]);
+      }
+    }
+  }
+
+  return mask;
+}
+
+/**
+ * 2nd-order ulnar oscillation (`3-4-3`, `4-3-4`, `4-5-4`, `5-4-5`) and extreme-speed
+ * unidirectional ulnar roll (`3-4-5`, `5-4-3`) guardrail cost. Always non-negative (`>= 0`),
+ * preserving strict A* admissibility against the 1st-order backward DP heuristic.
+ */
+export function computeTrigramUlnarOscillationCost(
+  prevMask: number,
+  stepMask: number,
+  dtWindow: number,
+  ulnar?: HandUlnarProfile
+): number {
+  if (!ulnar || prevMask === 0 || stepMask === 0 || dtWindow >= 0.7) return 0;
+
+  const s34 = Math.max(0, Math.min(1, 1 - ulnar.flex34));
+  const s45 = Math.max(0, Math.min(1, 1 - ulnar.flex45));
+  if (s34 <= 0 && s45 <= 0) return 0;
+
+  let cost = 0;
+  const oscHits = prevMask & reverseUlnarMask(stepMask);
+  if (oscHits !== 0) {
+    const timeFactor = ((0.7 - dtWindow) / 0.7) * (1 / (dtWindow + 0.12));
+    if ((oscHits & (MASK_3_TO_4 | MASK_4_TO_3)) !== 0) {
+      cost += 2.6 * s34 * timeFactor;
+    }
+    if ((oscHits & (MASK_4_TO_5 | MASK_5_TO_4)) !== 0) {
+      cost += 2.0 * s45 * timeFactor;
+    }
+  }
+
+  if (dtWindow < 0.32) {
+    const fastRollUp =
+      (prevMask & MASK_3_TO_4) !== 0 && (stepMask & MASK_4_TO_5) !== 0;
+    const fastRollDown =
+      (prevMask & MASK_5_TO_4) !== 0 && (stepMask & MASK_4_TO_3) !== 0;
+    if (fastRollUp || fastRollDown) {
+      const s35 = 0.6 * s34 + 0.4 * s45;
+      cost += 0.75 * s35 * ((0.32 - dtWindow) / 0.32);
+    }
+  }
+
+  return cost;
+}
+
+export interface UlnarSolveContext {
+  ulnar: HandUlnarProfile;
+  maxStiff: number;
+  lookaheadRisks: Float32Array;
+  legatoCtx: ScoreLegatoContext;
+}
+
+function createUlnarSolveContext(
+  slices: readonly OnsetSlice[],
+  profile: HandSpanProfile,
+  slurSpans?: readonly SlurSpan[],
+  pedalIntervals?: readonly PedalInterval[]
+): UlnarSolveContext | null {
+  if (slices.length === 0) return null;
+  const hand = slices[0].hand;
+  const ulnar = resolveHandUlnarProfile(profile, hand);
+  if (!ulnar) return null;
+  const maxStiff = Math.max(0, 1 - ulnar.flex34, 1 - ulnar.flex45);
+  if (maxStiff <= 0) return null;
+  return {
+    ulnar,
+    maxStiff,
+    lookaheadRisks: precomputeUlnarLookaheadRisk(slices, hand),
+    legatoCtx: buildScoreLegatoContext(slices, slurSpans, pedalIntervals),
+  };
+}
+
 export interface BeamNode {
   fingers: Finger[];
   candidateIndex?: number;
@@ -58,6 +273,7 @@ export interface BeamNode {
   prevIdx: number;
   stateKey: string;
   releasedUids?: string[];
+  ulnarMask?: number;
 }
 
 export interface HeldReleaseOption {
@@ -111,7 +327,9 @@ function jointCost(
   }
   const evaluation = computeVerticalCost(slice, fingers, held, profile);
   if (held.size && evaluation.hasUnreachableSpan) return Infinity;
-  return evaluation.hasUnreachableSpan ? evaluation.cost : ergoWeight * evaluation.cost;
+  return evaluation.hasUnreachableSpan
+    ? evaluation.cost + evaluation.guardrailCost
+    : ergoWeight * evaluation.cost + evaluation.guardrailCost;
 }
 
 export interface HeldReservation {
@@ -254,35 +472,64 @@ export interface AnchorLookahead {
 // Edits and strength changes often keep every physical move except the
 // two sides of a lock. Key by the actual arguments of computeHorizontalCost,
 // including substitutions, rather than object identity across worker messages.
-const motionCache = new Map<string, number[][]>();
+interface CachedMotionEntry {
+  cost: number;
+  guardrailCost: number;
+}
+const motionCache = new Map<string, CachedMotionEntry[][]>();
 const MAX_MOTION_TABLES = 2048;
 
 function motionTable(
   prev: OnsetSlice, from: (Finger[] | null)[], next: OnsetSlice, to: (Finger[] | null)[],
   profile: HandSpanProfile, ignoreAnchors: boolean,
   prior?: PriorTable | null, ergoWeight = 1.0,
+  shiftMultiplier = 1.0,
 ) {
   const exits = from.map(shape => shape && resolveDepartureFingers(prev, shape, ignoreAnchors));
+  const ulnar = resolveHandUlnarProfile(profile, next.hand);
   const key = JSON.stringify([
     next.hand, profile.preset, profile.avoidThumbOnBlack, profile.preferStablePosition,
+    ...(ulnar
+      ? [
+          ulnar.flex34,
+          ulnar.flex45,
+          ulnar.measuredAltHz34 ?? 0,
+          ulnar.measuredAltHz45 ?? 0,
+          Math.round(shiftMultiplier * 1000),
+        ]
+      : []),
     next.onsetSec - prev.onsetSec, prev.notes.map(n => [n.midi, n.durationSec]),
     next.notes.map(n => n.midi), exits, to,
   ]);
   let costs = motionCache.get(key);
   if (!costs) {
-    costs = exits.map(f => to.map(g =>
-      f && g ? computeHorizontalCost(prev, f, next, g, profile, true).cost : Infinity
-    ));
+    costs = exits.map(f => to.map(g => {
+      if (!f || !g) return { cost: Infinity, guardrailCost: 0 };
+      const res = computeHorizontalCost(
+        prev,
+        f,
+        next,
+        g,
+        profile,
+        true,
+        DEFAULT_COST_WEIGHTS,
+        0,
+        shiftMultiplier
+      );
+      return { cost: res.cost, guardrailCost: res.guardrailCost };
+    }));
     if (motionCache.size >= MAX_MOTION_TABLES) motionCache.delete(motionCache.keys().next().value!);
     motionCache.set(key, costs);
   }
   const structuredTrans = prior && isStructuredPriorTable(prior)
     ? computeStructuredTransitionCosts(prev, exits, next, to, prior)
     : null;
-  return costs.map((row, r) => row.map((v, c) => {
-    if (!Number.isFinite(v)) return Infinity;
+  return costs.map((row, r) => row.map((entry, c) => {
+    if (!Number.isFinite(entry.cost)) return Infinity;
     const extra = structuredTrans ? structuredTrans[r][c] : 0;
-    return Number.isFinite(extra) ? ergoWeight * v + extra : Infinity;
+    return Number.isFinite(extra)
+      ? ergoWeight * entry.cost + entry.guardrailCost + extra
+      : Infinity;
   }));
 }
 
@@ -388,7 +635,8 @@ export function computeAnchorLookahead(
   prior?: PriorTable | null,
   shared: ReadonlyMap<string, Finger> = recurringRunFingers(slices, profile),
   exitCost?: (last: Finger[]) => number,
-  otherHandZones?: ReadonlyMap<string, OtherHandZone>
+  otherHandZones?: ReadonlyMap<string, OtherHandZone>,
+  ulnarCtx?: UlnarSolveContext | null
 ): AnchorLookahead {
   const nSlices = slices.length;
   const emptyHeld = new Map<Finger, number>();
@@ -408,22 +656,59 @@ export function computeAnchorLookahead(
   });
   const ergoWeight = getStructuredErgonomicWeight(prior);
   const structuredPrior = isStructuredPriorTable(prior);
+  // Protect multi-note chords from severe ergonomic distortion when a structured
+  // neural prior compresses base ergonomic costs (e.g. ergonomic=0.008 allowing a
+  // cramped 1-2-3 sixth chord to beat a comfortable 4-2-1 / 5-3-1 by a tiny logit tie).
+  // Only applies on unheld >=3-note chords so A* heuristics remain strictly admissible.
+  const CHORD_EXCESS_GUARD_FLOOR = 0.25;
+  const CHORD_EXCESS_COMFORT_CAP = 6.0;
+  const CHORD_EXCESS_THRESHOLD = 10.0;
   // Share the same finite preferences across backward DP, A* and local edits.
   const priorCosts = candidatesBySlice.map((cands, t) => {
     const slice = slices[t];
     const preferred = shared.get(slice.sliceId);
     const zone = otherHandZones?.get(slice.sliceId);
+    const unaryTemp = ulnarCtx
+      ? 1.0 + 0.6 * ulnarCtx.maxStiff * ulnarCtx.lookaheadRisks[t]
+      : 1.0;
     const structuredSlice = structuredPrior && prior
-      ? computeStructuredSliceCosts(slice, cands, prior)
+      ? computeStructuredSliceCosts(slice, cands, prior, unaryTemp)
       : null;
-    return cands.map(
-      (cand, idx) =>
-        (structuredSlice ? structuredSlice[idx] : computeCandidatePriorCost(slice, cand, prior, preferred)) +
+    const scores = vertical[t];
+    let minFeasibleVert = Infinity;
+    if (
+      structuredPrior &&
+      ergoWeight < CHORD_EXCESS_GUARD_FLOOR &&
+      slice.notes.length >= 3 &&
+      slice.heldNotes.length === 0
+    ) {
+      for (const s of scores) {
+        if (!s.hasUnreachableSpan && s.cost < minFeasibleVert) {
+          minFeasibleVert = s.cost;
+        }
+      }
+    }
+    const guardSlope =
+      minFeasibleVert < CHORD_EXCESS_COMFORT_CAP
+        ? CHORD_EXCESS_GUARD_FLOOR - ergoWeight
+        : 0;
+    return cands.map((cand, idx) => {
+      const score = scores[idx];
+      const excessGuard =
+        guardSlope > 0 && !score.hasUnreachableSpan
+          ? Math.max(0, score.cost - minFeasibleVert - CHORD_EXCESS_THRESHOLD) * guardSlope
+          : 0;
+      return (
+        (structuredSlice
+          ? structuredSlice[idx]
+          : computeCandidatePriorCost(slice, cand, prior, preferred, unaryTemp)) +
+        excessGuard +
         ergoWeight * (
           (preferred && cand[0] !== preferred ? DEFAULT_COST_WEIGHTS.vertical.repeatDeviation : 0) +
           computeCrossHandCrowdingCost(slice, cand, zone, profile)
         )
-    );
+      );
+    });
   });
   // The prior and neighbouring notes may only rank reachable shapes. Preserve
   // the original diagnostic path when the score itself has no feasible shape.
@@ -431,7 +716,9 @@ export function computeAnchorLookahead(
     const anyFeasible = scores.some(score => !score.hasUnreachableSpan);
     return scores.map((score, i) => anyFeasible && score.hasUnreachableSpan
       ? Infinity
-      : (score.hasUnreachableSpan ? score.cost : ergoWeight * score.cost) + priorCosts[t][i]);
+      : (score.hasUnreachableSpan
+          ? score.cost + score.guardrailCost
+          : ergoWeight * score.cost + score.guardrailCost) + priorCosts[t][i]);
   });
   // Leave indices intact for traceback but skip both incident edges of
   // a discarded shape. An all-infeasible slice retains its diagnostic costs.
@@ -454,8 +741,24 @@ export function computeAnchorLookahead(
   for (let t = nSlices - 2; t >= 0; t--) {
     const currCands = candidatesBySlice[t];
     const nextCands = candidatesBySlice[t + 1];
+    const shiftMult = ulnarCtx
+      ? computeMicroLiftShiftMultiplier(
+          t + 1,
+          ulnarCtx.legatoCtx,
+          ulnarCtx.lookaheadRisks[t + 1],
+          ulnarCtx.ulnar
+        )
+      : 1.0;
     horizontal[t] = motionTable(
-      slices[t], reachable[t], slices[t + 1], reachable[t + 1], profile, ignoreExistingFingerings, prior, ergoWeight
+      slices[t],
+      reachable[t],
+      slices[t + 1],
+      reachable[t + 1],
+      profile,
+      ignoreExistingFingerings,
+      prior,
+      ergoWeight,
+      shiftMult
     );
     for (let c = 0; c < currCands.length; c++) {
       const transitions = horizontal[t][c];
@@ -631,7 +934,8 @@ export function prepareSegmentBeamContext(
   prior?: PriorTable | null,
   shared?: ReadonlyMap<string, Finger>,
   exitCost?: (last: Finger[]) => number,
-  otherHandZones?: ReadonlyMap<string, OtherHandZone>
+  otherHandZones?: ReadonlyMap<string, OtherHandZone>,
+  ulnarCtx?: UlnarSolveContext | null
 ): SegmentBeamContext {
   const candidatesBySlice: Finger[][][] = [];
   let hasAnyAnchors = false;
@@ -666,7 +970,8 @@ export function prepareSegmentBeamContext(
           prior,
           shared,
           exitCost,
-          otherHandZones
+          otherHandZones,
+          ulnarCtx
         )
       : null;
 
@@ -687,10 +992,12 @@ export interface AdvanceBeamLayerOptions {
   prevPrefixFingers?: Finger[] | null;
   rollReleasableUids?: Set<string>;
   prior?: PriorTable | null;
+  ulnarCtx?: UlnarSolveContext | null;
 }
 
 /**
- * Expands and prunes one Beam Search DP layer (`BEAM_WIDTH`) for slice index `t`.
+ * Expands and prunes one Beam Search DP layer (`BEAM_WIDTH`, adaptively expanded on
+ * high-risk ulnar windows) for slice index `t`.
  */
 export function advanceBeamLayer(opts: AdvanceBeamLayerOptions): BeamNode[] {
   const {
@@ -707,16 +1014,23 @@ export function advanceBeamLayer(opts: AdvanceBeamLayerOptions): BeamNode[] {
     prevPrefixFingers,
     rollReleasableUids = EMPTY_ROLL_UIDS,
     prior,
+    ulnarCtx,
   } = opts;
 
   const slice = slices[t];
   const nextBeam: BeamNode[] = [];
   const ergoWeight = getStructuredErgonomicWeight(prior);
+  const unaryTemp = ulnarCtx
+    ? 1.0 + 0.6 * ulnarCtx.maxStiff * ulnarCtx.lookaheadRisks[t]
+    : 1.0;
   const cachedPriorCosts = lookahead?.priorCosts[t] ?? (prior
     ? (isStructuredPriorTable(prior)
-        ? computeStructuredSliceCosts(slice, candidates, prior)
-        : candidates.map((cand) => computeCandidatePriorCost(slice, cand, prior)))
+        ? computeStructuredSliceCosts(slice, candidates, prior, unaryTemp)
+        : candidates.map((cand) => computeCandidatePriorCost(slice, cand, prior, undefined, unaryTemp)))
     : null);
+  const activeBeamWidth = ulnarCtx
+    ? Math.round(BEAM_WIDTH * (1 + 1.5 * ulnarCtx.maxStiff * ulnarCtx.lookaheadRisks[t]))
+    : BEAM_WIDTH;
 
   if (t === 0) {
     const heldFingerByUid = buildHeldFingerByUidFromBeam(
@@ -733,17 +1047,18 @@ export function advanceBeamLayer(opts: AdvanceBeamLayerOptions): BeamNode[] {
         const cand = candidates[cIdx];
         const vertCost = jointCost(slice, cand, relOpt.heldFingers, profile, ergoWeight);
         const priorCost = cachedPriorCosts !== null ? cachedPriorCosts[cIdx] : 0;
-        const horizCost =
-          prevPrefixSlice && prevPrefixFingers
-            ? ergoWeight * computeHorizontalCost(
-                prevPrefixSlice,
-                prevPrefixFingers,
-                slice,
-                cand,
-                profile,
-                ignoreExistingFingerings
-              ).cost
-            : 0;
+        let horizCost = 0;
+        if (prevPrefixSlice && prevPrefixFingers) {
+          const hRes = computeHorizontalCost(
+            prevPrefixSlice,
+            prevPrefixFingers,
+            slice,
+            cand,
+            profile,
+            ignoreExistingFingerings
+          );
+          horizCost = ergoWeight * hRes.cost + hRes.guardrailCost;
+        }
         if (!Number.isFinite(vertCost) || lookahead?.vertical[t][cIdx] === Infinity) continue;
         const totalCost = vertCost + priorCost + horizCost + relOpt.releaseCost;
         const { stateKey, penalty } = buildStateKeyAndLookaheadPenalty(
@@ -767,17 +1082,35 @@ export function advanceBeamLayer(opts: AdvanceBeamLayerOptions): BeamNode[] {
           prevIdx: -1,
           stateKey,
           releasedUids: relOpt.releasedUids,
+          ulnarMask: 0,
         });
       }
     }
   } else {
     const prevBeam = layers[t - 1];
     const prevSlice = slices[t - 1];
+    const dt = Math.max(0.05, slice.onsetSec - prevSlice.onsetSec);
+    const dtWindow =
+      t >= 2 ? Math.max(0.05, slice.onsetSec - slices[t - 2].onsetSec) : Infinity;
+    const currHeldUids =
+      ulnarCtx && slice.heldNotes.length > 0
+        ? new Set(slice.heldNotes.map((h) => h.noteUid))
+        : undefined;
+    const shiftMult = ulnarCtx
+      ? computeMicroLiftShiftMultiplier(
+          t,
+          ulnarCtx.legatoCtx,
+          ulnarCtx.lookaheadRisks[t],
+          ulnarCtx.ulnar
+        )
+      : 1.0;
     const cachedVertCosts =
       slice.heldNotes.length === 0
         ? candidates.map((cand) => {
             const ev = computeVerticalCost(slice, cand, EMPTY_HELD_MAP, profile);
-            return ev.hasUnreachableSpan ? ev.cost : ergoWeight * ev.cost;
+            return ev.hasUnreachableSpan
+              ? ev.cost + ev.guardrailCost
+              : ergoWeight * ev.cost + ev.guardrailCost;
           })
         : null;
 
@@ -785,6 +1118,9 @@ export function advanceBeamLayer(opts: AdvanceBeamLayerOptions): BeamNode[] {
       const prevNode = prevBeam[pIdx];
       const transitions = prevNode.candidateIndex !== undefined
         ? lookahead?.horizontal[t - 1][prevNode.candidateIndex] : undefined;
+      const prevExitFingers = ulnarCtx
+        ? resolveDepartureFingers(prevSlice, prevNode.fingers, ignoreExistingFingerings)
+        : prevNode.fingers;
       const releaseOptions =
         slice.heldNotes.length > 0
           ? buildHeldReleaseOptions(
@@ -810,16 +1146,45 @@ export function advanceBeamLayer(opts: AdvanceBeamLayerOptions): BeamNode[] {
               : jointCost(slice, cand, relOpt.heldFingers, profile, ergoWeight);
           const priorCost = cachedPriorCosts !== null ? cachedPriorCosts[cIdx] : 0;
           if (!Number.isFinite(vertCost) || lookahead?.vertical[t][cIdx] === Infinity) continue;
-          const horiz = transitions?.[cIdx] ?? ergoWeight * computeHorizontalCost(
-            prevSlice,
-            prevNode.fingers,
-            slice,
-            cand,
-            profile,
-            ignoreExistingFingerings
-          ).cost;
+          let horiz: number;
+          if (transitions !== undefined) {
+            horiz = transitions[cIdx];
+          } else {
+            const hRes = computeHorizontalCost(
+              prevSlice,
+              prevNode.fingers,
+              slice,
+              cand,
+              profile,
+              ignoreExistingFingerings,
+              DEFAULT_COST_WEIGHTS,
+              0,
+              shiftMult
+            );
+            horiz = ergoWeight * hRes.cost + hRes.guardrailCost;
+          }
+          let stepMask = 0;
+          let oscCost = 0;
+          if (ulnarCtx) {
+            stepMask = extractVoiceAlignedUlnarMask(
+              prevSlice.notes,
+              prevExitFingers,
+              slice.notes,
+              cand,
+              dt,
+              currHeldUids
+            );
+            if (t >= 2) {
+              oscCost = computeTrigramUlnarOscillationCost(
+                prevNode.ulnarMask ?? 0,
+                stepMask,
+                dtWindow,
+                ulnarCtx.ulnar
+              );
+            }
+          }
           const totalCost =
-            prevNode.totalCost + vertCost + priorCost + horiz + relOpt.releaseCost;
+            prevNode.totalCost + vertCost + priorCost + horiz + oscCost + relOpt.releaseCost;
           const { stateKey, penalty } = buildStateKeyAndLookaheadPenalty(
             slice,
             cand,
@@ -832,6 +1197,7 @@ export function advanceBeamLayer(opts: AdvanceBeamLayerOptions): BeamNode[] {
             lookahead,
             relOpt.releasedUids
           );
+          const fullStateKey = stepMask !== 0 ? `${stateKey}|u:${stepMask}` : stateKey;
           nextBeam.push({
             fingers: cand,
             candidateIndex: cIdx,
@@ -839,15 +1205,16 @@ export function advanceBeamLayer(opts: AdvanceBeamLayerOptions): BeamNode[] {
             losses: prevNode.losses + (relOpt.releasedUids?.length ?? 0),
             rankScore: totalCost + penalty,
             prevIdx: pIdx,
-            stateKey,
+            stateKey: fullStateKey,
             releasedUids: relOpt.releasedUids,
+            ulnarMask: stepMask,
           });
         }
       }
     }
   }
 
-  // Deduplicate dominated Markov states before pruning to BEAM_WIDTH
+  // Deduplicate dominated Markov states before pruning to activeBeamWidth
   nextBeam.sort((a, b) => a.losses - b.losses || a.rankScore - b.rankScore || a.totalCost - b.totalCost);
   const deduped: BeamNode[] = [];
   const seenStates = new Set<string>();
@@ -855,7 +1222,7 @@ export function advanceBeamLayer(opts: AdvanceBeamLayerOptions): BeamNode[] {
     if (seenStates.has(node.stateKey)) continue;
     seenStates.add(node.stateKey);
     deduped.push(node);
-    if (deduped.length >= BEAM_WIDTH) break;
+    if (deduped.length >= activeBeamWidth) break;
   }
   return deduped;
 }
@@ -870,6 +1237,7 @@ interface AStarNode {
   nextHeldByUid: Map<string, Finger>;
   stateKey: string;
   releasedUids?: string[];
+  ulnarMask: number;
 }
 
 class MinNodeHeap {
@@ -995,6 +1363,118 @@ export function traceUnheldPath(
   return { chosen, releasesBySlice: new Array(chosen.length), totalCost };
 }
 
+/**
+ * Sparse exact 2nd-order forward DP for unheld segments when beginner ulnar guardrails
+ * are active. Tracks `(cIdx, ulnarMask)` so rapid monophonic `3-4-3` / `4-5-4` trills
+ * and parallel double-note oscillations never bypass 2nd-order oscillation penalties.
+ */
+export function solveUnheldSegmentSecondOrderDP(
+  slices: OnsetSlice[],
+  candidatesBySlice: Finger[][][],
+  lookahead: AnchorLookahead,
+  ulnarCtx: UlnarSolveContext,
+  ignoreExistingFingerings = false,
+  entryCost?: (first: Finger[]) => number,
+  exitCost?: (last: Finger[]) => number
+): SegmentSolveOutput {
+  const nSlices = slices.length;
+  interface DpCell {
+    g: number;
+    prevKey: number;
+    cIdx: number;
+    mask: number;
+  }
+
+  const exitsBySlice: Finger[][][] = slices.map((slice, t) =>
+    candidatesBySlice[t].map((cand) =>
+      resolveDepartureFingers(slice, cand, ignoreExistingFingerings)
+    )
+  );
+
+  const layers: Array<Map<number, DpCell>> = Array.from(
+    { length: nSlices },
+    () => new Map<number, DpCell>()
+  );
+
+  for (let cIdx = 0; cIdx < candidatesBySlice[0].length; cIdx++) {
+    const base = lookahead.vertical[0][cIdx];
+    if (!Number.isFinite(base)) continue;
+    const g = base + (entryCost?.(candidatesBySlice[0][cIdx]) ?? 0);
+    if (!Number.isFinite(g)) continue;
+    layers[0].set(cIdx << 4, { g, prevKey: -1, cIdx, mask: 0 });
+  }
+
+  for (let t = 1; t < nSlices; t++) {
+    const prevLayer = layers[t - 1];
+    const currLayer = layers[t];
+    const prevSlice = slices[t - 1];
+    const currSlice = slices[t];
+    const currCands = candidatesBySlice[t];
+    const dt = Math.max(0.05, currSlice.onsetSec - prevSlice.onsetSec);
+    const dtWindow =
+      t >= 2 ? Math.max(0.05, currSlice.onsetSec - slices[t - 2].onsetSec) : Infinity;
+
+    for (const [prevKey, prevCell] of prevLayer.entries()) {
+      const transitions = lookahead.horizontal[t - 1][prevCell.cIdx];
+      const prevExit = exitsBySlice[t - 1][prevCell.cIdx];
+      for (let cIdx = 0; cIdx < currCands.length; cIdx++) {
+        const vert = lookahead.vertical[t][cIdx];
+        const trans = transitions[cIdx];
+        if (!Number.isFinite(vert) || !Number.isFinite(trans)) continue;
+
+        const stepMask = extractVoiceAlignedUlnarMask(
+          prevSlice.notes,
+          prevExit,
+          currSlice.notes,
+          currCands[cIdx],
+          dt
+        );
+        const oscCost =
+          t >= 2
+            ? computeTrigramUlnarOscillationCost(
+                prevCell.mask,
+                stepMask,
+                dtWindow,
+                ulnarCtx.ulnar
+              )
+            : 0;
+
+        const g = prevCell.g + vert + trans + oscCost;
+        const key = (cIdx << 4) | stepMask;
+        const existing = currLayer.get(key);
+        if (!existing || g < existing.g) {
+          currLayer.set(key, { g, prevKey, cIdx, mask: stepMask });
+        }
+      }
+    }
+  }
+
+  const last = nSlices - 1;
+  let bestKey = -1;
+  let bestTotal = Infinity;
+  for (const [key, cell] of layers[last].entries()) {
+    const total = cell.g + (exitCost?.(candidatesBySlice[last][cell.cIdx]) ?? 0);
+    if (total < bestTotal) {
+      bestTotal = total;
+      bestKey = key;
+    }
+  }
+
+  if (bestKey < 0) {
+    return traceUnheldPath(candidatesBySlice, lookahead, entryCost);
+  }
+
+  const chosen: Finger[][] = new Array(nSlices);
+  let cursor = bestKey;
+  for (let t = last; t >= 0; t--) {
+    const cell = layers[t].get(cursor)!;
+    chosen[t] = candidatesBySlice[t][cell.cIdx];
+    cursor = cell.prevKey;
+  }
+
+  return { chosen, releasesBySlice: new Array(nSlices), totalCost: bestTotal };
+}
+
 function solvePhraseSegmentBeamFallback(
   slices: OnsetSlice[],
   candidatesBySlice: Finger[][][],
@@ -1002,7 +1482,8 @@ function solvePhraseSegmentBeamFallback(
   profile: HandSpanProfile,
   ignoreExistingFingerings: boolean,
   rollReleasableUids: Set<string> = EMPTY_ROLL_UIDS,
-  prior?: PriorTable | null
+  prior?: PriorTable | null,
+  ulnarCtx?: UlnarSolveContext | null
 ): SegmentSolveOutput {
   const layers: BeamNode[][] = [];
 
@@ -1021,6 +1502,7 @@ function solvePhraseSegmentBeamFallback(
         ignoreExistingFingerings,
         rollReleasableUids,
         prior,
+        ulnarCtx,
       })
     );
   }
@@ -1101,18 +1583,37 @@ function solvePhraseSegmentAStar(
   lookahead: AnchorLookahead,
   profile: HandSpanProfile,
   rollReleasableUids: Set<string> = EMPTY_ROLL_UIDS,
-  ergoWeight = 1.0
+  ergoWeight = 1.0,
+  ulnarCtx?: UlnarSolveContext | null,
+  ignoreExistingFingerings = false
 ): SegmentSolveOutput | null {
   const nSlices = slices.length;
+  let expansionPerSlice = ASTAR_MAX_EXPANSIONS_PER_SLICE;
+  if (ulnarCtx) {
+    let maxRisk = 0;
+    for (let i = 0; i < ulnarCtx.lookaheadRisks.length; i++) {
+      if (ulnarCtx.lookaheadRisks[i] > maxRisk) maxRisk = ulnarCtx.lookaheadRisks[i];
+    }
+    if (maxRisk > 0) {
+      expansionPerSlice = Math.round(
+        ASTAR_MAX_EXPANSIONS_PER_SLICE * (1 + ulnarCtx.maxStiff * maxRisk)
+      );
+    }
+  }
   const maxExpansions = Math.max(
     ASTAR_MIN_EXPANSION_BUDGET,
-    nSlices * ASTAR_MAX_EXPANSIONS_PER_SLICE
+    nSlices * expansionPerSlice
   );
   const emptyHeld = EMPTY_HELD_MAP;
 
   const nextHeldUidsBySlice: string[][] = slices.map((_, t) =>
     t + 1 < nSlices ? slices[t + 1].heldNotes.map((h) => h.noteUid) : []
   );
+  const heldUidSetBySlice: Array<Set<string> | undefined> = ulnarCtx
+    ? slices.map((s) =>
+        s.heldNotes.length > 0 ? new Set(s.heldNotes.map((h) => h.noteUid)) : undefined
+      )
+    : [];
 
   const nodes: AStarNode[] = [];
   const heap = new MinNodeHeap(nodes);
@@ -1150,6 +1651,7 @@ function solvePhraseSegmentAStar(
       parentIdx: -1,
       nextHeldByUid,
       stateKey,
+      ulnarMask: 0,
     });
     heap.push(nodeIdx);
   }
@@ -1183,8 +1685,21 @@ function solvePhraseSegmentAStar(
 
     const nextT = node.t + 1;
     const transitions = lookahead.horizontal[node.t][node.cIdx];
+    const prevSlice = slices[node.t];
     const currSlice = slices[nextT];
     const currCands = candidatesBySlice[nextT];
+    const dt = ulnarCtx ? Math.max(0.05, currSlice.onsetSec - prevSlice.onsetSec) : 0;
+    const dtWindow =
+      ulnarCtx && nextT >= 2
+        ? Math.max(0.05, currSlice.onsetSec - slices[nextT - 2].onsetSec)
+        : Infinity;
+    const prevExitFingers = ulnarCtx
+      ? resolveDepartureFingers(
+          prevSlice,
+          candidatesBySlice[node.t][node.cIdx],
+          ignoreExistingFingerings
+        )
+      : candidatesBySlice[node.t][node.cIdx];
 
     const releaseOptions =
       currSlice.heldNotes.length > 0
@@ -1204,8 +1719,30 @@ function solvePhraseSegmentAStar(
           ? jointCost(currSlice, cand, relOpt.heldFingers, profile, ergoWeight) + cachedPrior[cIdx]
           : cachedVert[cIdx];
         if (!Number.isFinite(vertical)) continue;
+
+        let stepMask = 0;
+        let oscCost = 0;
+        if (ulnarCtx) {
+          stepMask = extractVoiceAlignedUlnarMask(
+            prevSlice.notes,
+            prevExitFingers,
+            currSlice.notes,
+            cand,
+            dt,
+            heldUidSetBySlice[nextT]
+          );
+          if (nextT >= 2) {
+            oscCost = computeTrigramUlnarOscillationCost(
+              node.ulnarMask,
+              stepMask,
+              dtWindow,
+              ulnarCtx.ulnar
+            );
+          }
+        }
+
         const losses = node.losses + (relOpt.releasedUids?.length ?? 0);
-        const g = node.g + vertical + transitions[cIdx] + relOpt.releaseCost;
+        const g = node.g + vertical + transitions[cIdx] + oscCost + relOpt.releaseCost;
 
         const { nextHeldByUid, stateKey, heuristic } = buildNextHeldState(
           currSlice,
@@ -1217,12 +1754,13 @@ function solvePhraseSegmentAStar(
           cIdx,
           relOpt.releasedUids
         );
-        const prevBest = bestLayerMap.get(stateKey);
+        const fullStateKey = stepMask !== 0 ? `${stateKey}|u:${stepMask}` : stateKey;
+        const prevBest = bestLayerMap.get(fullStateKey);
         if (prevBest !== undefined) {
           const best = nodes[prevBest];
           if (best.losses < losses || (best.losses === losses && best.g <= g)) continue;
         }
-        bestLayerMap.set(stateKey, nodes.length);
+        bestLayerMap.set(fullStateKey, nodes.length);
         const childIdx = nodes.length;
         nodes.push({
           t: nextT,
@@ -1232,8 +1770,9 @@ function solvePhraseSegmentAStar(
           f: g + heuristic,
           parentIdx: nodeIdx,
           nextHeldByUid,
-          stateKey,
+          stateKey: fullStateKey,
           releasedUids: relOpt.releasedUids,
+          ulnarMask: stepMask,
         });
         heap.push(childIdx);
       }
@@ -1347,11 +1886,20 @@ function solvePhraseSegment(
   earlyReleasesByNoteUid: Record<string, HeldNoteRelease>,
   ignoreExistingFingerings = false,
   prior?: PriorTable | null,
-  otherHandZones?: ReadonlyMap<string, OtherHandZone>
+  otherHandZones?: ReadonlyMap<string, OtherHandZone>,
+  slurSpans?: readonly SlurSpan[],
+  pedalIntervals?: readonly PedalInterval[]
 ): number {
   if (slices.length === 0) return 0;
 
   recordStaticHeldReleases(slices, heldAnalysis.releasedHeldBySlice, earlyReleasesByNoteUid);
+
+  const ulnarCtx = createUlnarSolveContext(
+    effectiveSlices,
+    profile,
+    slurSpans,
+    pedalIntervals
+  );
 
   const { candidatesBySlice, lookahead } = prepareSegmentBeamContext(
     effectiveSlices,
@@ -1361,14 +1909,24 @@ function solvePhraseSegment(
     prior,
     shared,
     undefined,
-    otherHandZones
+    otherHandZones,
+    ulnarCtx
   );
 
   const hasHeldNotes = effectiveSlices.some((s) => s.heldNotes.length > 0);
   let output: SegmentSolveOutput | null = null;
 
   if (!hasHeldNotes && lookahead) {
-    output = traceUnheldPath(candidatesBySlice, lookahead);
+    output =
+      ulnarCtx && effectiveSlices.length >= 3
+        ? solveUnheldSegmentSecondOrderDP(
+            effectiveSlices,
+            candidatesBySlice,
+            lookahead,
+            ulnarCtx,
+            ignoreExistingFingerings
+          )
+        : traceUnheldPath(candidatesBySlice, lookahead);
   } else if (lookahead) {
     // Polyphonic / held-note segment: admissible A* with anytime Beam fallback
     output = solvePhraseSegmentAStar(
@@ -1377,7 +1935,9 @@ function solvePhraseSegment(
       lookahead,
       profile,
       heldAnalysis.rollReleasableUids,
-      getStructuredErgonomicWeight(prior)
+      getStructuredErgonomicWeight(prior),
+      ulnarCtx,
+      ignoreExistingFingerings
     );
   }
 
@@ -1389,7 +1949,8 @@ function solvePhraseSegment(
       profile,
       ignoreExistingFingerings,
       heldAnalysis.rollReleasableUids,
-      prior
+      prior,
+      ulnarCtx
     );
   }
 
@@ -1471,6 +2032,7 @@ export function derivePositionsAndCues(
   for (const hand of ["RH", "LH"] as Hand[]) {
     const handSlices = slices.filter((s) => s.hand === hand);
     if (handSlices.length === 0) continue;
+    const handUlnar = resolveHandUlnarProfile(profile, hand);
 
     let currentPos: HandPosition | null = null;
     let anchorThumbKey = 0;
@@ -1596,6 +2158,30 @@ export function derivePositionsAndCues(
           cost: h.endTick - slice.onsetTick,
           label: `${pitch} · ${fingerByNoteUid[h.noteUid]} 指提前松键（${reason}）`,
         });
+      }
+
+      if (handUlnar && (slice.notes.length >= 2 || activeHeld.length > 0)) {
+        const heldMap = new Map<Finger, number>();
+        for (const h of activeHeld) {
+          const hf = fingerByNoteUid[h.noteUid];
+          if (hf) heldMap.set(hf, h.midi);
+        }
+        const vertEval = computeVerticalCost(slice, fingers, heldMap, profile);
+        const alreadyUnreachable = transitionCues.some(
+          (c) => c.sliceId === slice.sliceId && c.type === "unreachable-span"
+        );
+        if (vertEval.ulnarStrainSeverity >= 0.85 && !alreadyUnreachable) {
+          transitionCues.push({
+            sliceId: slice.sliceId,
+            hand,
+            measureIndex: slice.measureIndex,
+            type: "ulnar-strain",
+            severity: "warn",
+            cost: vertEval.guardrailCost,
+            label: "Ulnar coupling strain (3-4 / 4-5)",
+            spanContext: heldMap.size > 0 ? "held" : undefined,
+          });
+        }
       }
 
       let hadCrossingOrShift = false;
@@ -1775,7 +2361,9 @@ function runSinglePassSegments(
   profile: HandSpanProfile,
   ignoreExistingFingerings: boolean,
   prior?: PriorTable | null,
-  otherHandZones?: ReadonlyMap<string, OtherHandZone>
+  otherHandZones?: ReadonlyMap<string, OtherHandZone>,
+  slurSpans?: readonly SlurSpan[],
+  pedalIntervals?: readonly PedalInterval[]
 ): SinglePassSolveState {
   const fingerByNoteUid: Record<string, Finger> = {};
   const repairedAnchorUids: string[] = [];
@@ -1793,7 +2381,9 @@ function runSinglePassSegments(
       earlyReleasesByNoteUid,
       ignoreExistingFingerings,
       prior,
-      otherHandZones
+      otherHandZones,
+      slurSpans,
+      pedalIntervals
     );
   }
 
@@ -1836,7 +2426,15 @@ export function solveFingering(
   const phrases = Array.from(segmentMap.values(), slices => preparePhrase(slices, profile));
   const otherHandZones = buildOtherHandZones(onsetSlices);
   const solvePass = (prior: PriorTable | null) =>
-    runSinglePassSegments(phrases, profile, ignoreExistingFingerings, prior, otherHandZones);
+    runSinglePassSegments(
+      phrases,
+      profile,
+      ignoreExistingFingerings,
+      prior,
+      otherHandZones,
+      options?.slurSpans,
+      options?.pedalIntervals
+    );
 
   let chosenPass: SinglePassSolveState | null = null;
   let priorUsed = false;
@@ -1923,7 +2521,11 @@ export function solveFingering(
   const warnings = transitionCues.filter(
     (c) => c.severity === "warn" || c.severity === "danger"
   );
-  const repairSuggestions = analyzeScoreRepairSuggestions(onsetSlices, profile);
+  const repairSuggestions = analyzeScoreRepairSuggestions(
+    onsetSlices,
+    profile,
+    fingerByNoteUid
+  );
   const end = typeof performance !== "undefined" ? performance.now() : Date.now();
 
   return {

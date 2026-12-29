@@ -42,6 +42,10 @@ export interface FreeStudioHeaderProps {
   onChangeExportFormat: (format: ExportFormat) => void;
   onDownload: () => void;
   onOpenSettings: () => void;
+  showUlnarCompareToggle?: boolean;
+  comparingStandard?: boolean;
+  ulnarChangedCount?: number;
+  onToggleCompareStandard?: () => void;
 }
 
 export function FreeStudioHeader({
@@ -78,6 +82,10 @@ export function FreeStudioHeader({
   onChangeExportFormat,
   onDownload,
   onOpenSettings,
+  showUlnarCompareToggle = false,
+  comparingStandard = false,
+  ulnarChangedCount = 0,
+  onToggleCompareStandard,
 }: FreeStudioHeaderProps) {
   return (
     <header className="studio-header">
@@ -228,6 +236,26 @@ export function FreeStudioHeader({
               <StudioIcon name="download" /><span className="hidden xl:inline">下载</span>
             </button>
           </div>
+          {hasScore && showUlnarCompareToggle && onToggleCompareStandard && (
+            <button
+              type="button"
+              data-testid="toggle-standard-compare-btn"
+              aria-pressed={comparingStandard}
+              onClick={onToggleCompareStandard}
+              title="一键对比标准演奏指法与当前尺侧护手方案（不改动原谱指法）"
+              className={`nav-action ${
+                comparingStandard
+                  ? "!border-amber-400 !bg-amber-50 !text-amber-900"
+                  : ""
+              }`}
+            >
+              <span>
+                {comparingStandard
+                  ? "返回护手版"
+                  : `对比标准版${ulnarChangedCount > 0 ? ` (${ulnarChangedCount})` : ""}`}
+              </span>
+            </button>
+          )}
           {children}
         </div>
 

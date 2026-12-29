@@ -17,6 +17,8 @@ from .protocol import (
     HandSimFrame,
     HandSimHandState,
     HandSimHands,
+    HandSimUlnarProfile,
+    HandSimUlnarStrain,
     KeyContactInput,
     Vec3Mm,
     is_black_key,
@@ -260,6 +262,88 @@ def evaluate_step_validation(
     )
 
 
+def compute_frame_ulnar_strain(
+    rig_index: PianoRigIndex,
+    data: mujoco.MjData,
+    contacts: list[KeyContactInput],
+    time_sec: float,
+    ulnar_profile: HandSimUlnarProfile | None,
+) -> HandSimUlnarStrain | None:
+    """Estimate normalized `[s34, s45]` ulnar joint strain in `[0, 1]` from live 3D MuJoCo pose."""
+    if ulnar_profile is None:
+        return None
+    if (
+        ulnar_profile.LH.flex34 >= 1.0
+        and ulnar_profile.LH.flex45 >= 1.0
+        and ulnar_profile.RH.flex34 >= 1.0
+        and ulnar_profile.RH.flex45 >= 1.0
+    ):
+        return None
+
+    active_by_hand: dict[Hand, set[int]] = {"LH": set(), "RH": set()}
+    for c in contacts:
+        if float(c.startSec) - 0.02 <= time_sec <= float(c.endSec) + 0.02:
+            active_by_hand[c.hand].add(int(c.finger))
+
+    def _pair_strain(
+        stiff: float,
+        active_set: set[int],
+        fa: int,
+        fb: int,
+        tip_a_x_m: float,
+        tip_b_x_m: float,
+        mcp_a_rad: float,
+        mcp_b_rad: float,
+        base_max_wk: float,
+        base_comf_wk: float,
+        comf_floor: float,
+        comf_slope: float,
+    ) -> float:
+        if stiff <= 0.0 or (fa not in active_set and fb not in active_set):
+            return 0.0
+        dx_wk = abs(tip_b_x_m - tip_a_x_m) * 1000.0 / 23.5
+        guard_wk = max(1.1, base_max_wk - 0.95 * stiff)
+        comf_wk = max(comf_floor, base_comf_wk - comf_slope * stiff)
+        if dx_wk > guard_wk:
+            spread_s = min(1.0, 0.55 + (dx_wk - guard_wk) / max(0.35, guard_wk * 0.35))
+        elif dx_wk > comf_wk:
+            spread_s = min(0.54, 0.55 * (dx_wk - comf_wk) / max(0.2, guard_wk - comf_wk))
+        else:
+            spread_s = 0.0
+
+        mcp_diff = abs(mcp_b_rad - mcp_a_rad)
+        one_active = (fa in active_set) != (fb in active_set)
+        ext_s = 0.0
+        if one_active and mcp_diff > 0.32:
+            ext_s = min(1.0, stiff * (mcp_diff - 0.32) / 0.48)
+        return round(max(0.0, min(1.0, max(spread_s, ext_s))), 3)
+
+    out: dict[Hand, list[float]] = {}
+    for hand in ("LH", "RH"):
+        rig = rig_index.hands[hand]
+        side = ulnar_profile.LH if hand == "LH" else ulnar_profile.RH
+        s34_stiff = max(0.0, min(1.0, 1.0 - float(side.flex34)))
+        s45_stiff = max(0.0, min(1.0, 1.0 - float(side.flex45)))
+        q_hand = data.qpos[rig.qpos_idx]
+        tips = [data.site_xpos[sid] for sid in rig.tip_site_ids]
+        act = active_by_hand[hand]
+        s34 = _pair_strain(
+            s34_stiff, act, 3, 4,
+            float(tips[2][0]), float(tips[3][0]),
+            float(q_hand[17]), float(q_hand[21]),
+            2.40, 1.65, 1.10, 0.55,
+        )
+        s45 = _pair_strain(
+            s45_stiff, act, 4, 5,
+            float(tips[3][0]), float(tips[4][0]),
+            float(q_hand[21]), float(q_hand[25]),
+            2.60, 1.80, 1.15, 0.60,
+        )
+        out[hand] = [s34, s45]
+
+    return HandSimUlnarStrain(LH=out["LH"], RH=out["RH"])
+
+
 def build_validated_frame(
     model: mujoco.MjModel,
     data: mujoco.MjData,
@@ -267,6 +351,7 @@ def build_validated_frame(
     contacts: list[KeyContactInput],
     time_sec: float,
     last_pad_contact_sec: dict[tuple[Hand, int, int], float] | None = None,
+    ulnar_profile: HandSimUlnarProfile | None = None,
 ) -> HandSimFrame:
     """Construct a complete `HandSimFrame` exclusively from MuJoCo `MjData` + contact diagnostics."""
     step = evaluate_step_validation(
@@ -307,11 +392,20 @@ def build_validated_frame(
             distalJointPositionsMm=distal_positions,
         )
 
+    ulnar_strain = compute_frame_ulnar_strain(
+        rig_index,
+        data,
+        contacts,
+        step.time_sec,
+        ulnar_profile,
+    )
+
     return HandSimFrame(
         timeSec=round(step.time_sec, 6),
         hands=HandSimHands(LH=hand_states["LH"], RH=hand_states["RH"]),
         keyDepthsMm=step.key_depths_mm,
         extraMidis=step.extra_midis if step.extra_midis else None,
+        ulnarStrain=ulnar_strain,
     )
 
 

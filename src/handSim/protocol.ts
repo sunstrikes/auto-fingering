@@ -160,6 +160,18 @@ export interface HandSimCacheStats {
   cachedScores?: number;
 }
 
+export interface HandSimUlnarSide {
+  flex34: number;
+  flex45: number;
+}
+
+export interface HandSimUlnarProfile {
+  LH: HandSimUlnarSide;
+  RH: HandSimUlnarSide;
+}
+
+export type HandSimUlnarStrain = Record<Hand, [number, number]>;
+
 export interface HandSimRequest {
   protocolVersion: number;
   contactsHash: string;
@@ -168,6 +180,7 @@ export interface HandSimRequest {
   windowEndSec?: number;
   sampleRateHz?: number;
   handSpanProfile?: SpanPreset;
+  ulnarProfile?: HandSimUlnarProfile;
   invalidatedPhraseIds?: number[];
   focusSec?: number;
   previousContactsHash?: string;
@@ -192,6 +205,8 @@ export interface HandSimFrame {
   hands: Record<Hand, HandSimHandState>;
   keyDepthsMm: number[];
   extraMidis?: number[];
+  /** Normalized `[s34, s45]` joint strain per hand in `[0, 1]` when non-standard ulnarProfile is active. */
+  ulnarStrain?: HandSimUlnarStrain;
 }
 
 export interface HandSimResponse {
@@ -316,16 +331,45 @@ export function extractKeyContacts(postureIndex: HandPostureIndex): KeyContactIn
   return contacts;
 }
 
+function normalizeUlnarProfileForHash(
+  ulnarProfile?: HandSimUlnarProfile | null
+): HandSimUlnarProfile | undefined {
+  if (!ulnarProfile) return undefined;
+  const q = (v: number) => Math.round(Math.max(0, Math.min(1, v)) * 20) / 20;
+  const lh34 = q(ulnarProfile.LH.flex34);
+  const lh45 = q(ulnarProfile.LH.flex45);
+  const rh34 = q(ulnarProfile.RH.flex34);
+  const rh45 = q(ulnarProfile.RH.flex45);
+  if (lh34 >= 1 && lh45 >= 1 && rh34 >= 1 && rh45 >= 1) return undefined;
+  return {
+    LH: { flex34: lh34, flex45: lh45 },
+    RH: { flex34: rh34, flex45: rh45 },
+  };
+}
+
 /**
- * Computes a deterministic SHA-256 content hash over a set of `KeyContactInput` records.
+ * Computes a deterministic SHA-256 content hash over a set of `KeyContactInput` records
+ * (and optional non-standard `ulnarProfile`, quantized to 0.05 for cache sharing).
  */
-export function computeKeyContactsHash(contacts: readonly KeyContactInput[]): string {
+export function computeKeyContactsHash(
+  contacts: readonly KeyContactInput[],
+  ulnarProfile?: HandSimUlnarProfile | null
+): string {
   const canonical = contacts.map(canonicalContactTuple).sort(compareContacts);
+  const normUlnar = normalizeUlnarProfileForHash(ulnarProfile);
   return sha256(
-    JSON.stringify({
-      protocolVersion: HAND_SIM_PROTOCOL_VERSION,
-      contacts: canonical,
-    })
+    JSON.stringify(
+      normUlnar
+        ? {
+            protocolVersion: HAND_SIM_PROTOCOL_VERSION,
+            contacts: canonical,
+            ulnarProfile: normUlnar,
+          }
+        : {
+            protocolVersion: HAND_SIM_PROTOCOL_VERSION,
+            contacts: canonical,
+          }
+    )
   );
 }
 
@@ -375,6 +419,7 @@ export function createHandSimRequest(
     windowEndSec?: number;
     sampleRateHz?: number;
     handSpanProfile?: SpanPreset;
+    ulnarProfile?: HandSimUlnarProfile;
     invalidatedPhraseIds?: number[];
     focusSec?: number;
     previousContactsHash?: string;
@@ -383,15 +428,17 @@ export function createHandSimRequest(
   } = {}
 ): HandSimRequest {
   const copy = contacts.map((c) => ({ ...c }));
+  const normUlnar = normalizeUlnarProfileForHash(options.ulnarProfile);
   const request: HandSimRequest = {
     protocolVersion: HAND_SIM_PROTOCOL_VERSION,
-    contactsHash: options.contactsHash ?? computeKeyContactsHash(copy),
+    contactsHash: options.contactsHash ?? computeKeyContactsHash(copy, normUlnar),
     contacts: copy,
   };
   if (options.windowStartSec !== undefined) request.windowStartSec = options.windowStartSec;
   if (options.windowEndSec !== undefined) request.windowEndSec = options.windowEndSec;
   if (options.sampleRateHz !== undefined) request.sampleRateHz = options.sampleRateHz;
   if (options.handSpanProfile !== undefined) request.handSpanProfile = options.handSpanProfile;
+  if (normUlnar !== undefined) request.ulnarProfile = normUlnar;
   if (options.invalidatedPhraseIds !== undefined) {
     request.invalidatedPhraseIds = [...options.invalidatedPhraseIds];
   }
@@ -583,6 +630,25 @@ function parseFrame(raw: unknown, idx: number): HandSimFrame {
       assertFiniteNumber(m, `frames[${idx}].extraMidis[${k}]`)
     );
   }
+  if (obj.ulnarStrain !== undefined && obj.ulnarStrain !== null) {
+    if (typeof obj.ulnarStrain !== "object") {
+      throw new Error(`Invalid frames[${idx}].ulnarStrain: expected object`);
+    }
+    const us = obj.ulnarStrain as Record<string, unknown>;
+    const parsePair = (rawPair: unknown, label: string): [number, number] => {
+      if (!Array.isArray(rawPair) || rawPair.length !== 2) {
+        throw new Error(`Invalid ${label}: expected [s34, s45]`);
+      }
+      return [
+        assertFiniteNumber(rawPair[0], `${label}[0]`),
+        assertFiniteNumber(rawPair[1], `${label}[1]`),
+      ];
+    };
+    frame.ulnarStrain = {
+      LH: parsePair(us.LH, `frames[${idx}].ulnarStrain.LH`),
+      RH: parsePair(us.RH, `frames[${idx}].ulnarStrain.RH`),
+    };
+  }
   return frame;
 }
 
@@ -631,6 +697,26 @@ export function parseHandSimRequest(input: string | unknown): HandSimRequest {
       throw new Error("Invalid HandSimRequest.handSpanProfile");
     }
     parsed.handSpanProfile = obj.handSpanProfile;
+  }
+  if (obj.ulnarProfile !== undefined && obj.ulnarProfile !== null) {
+    if (typeof obj.ulnarProfile !== "object") {
+      throw new Error("Invalid HandSimRequest.ulnarProfile");
+    }
+    const up = obj.ulnarProfile as Record<string, unknown>;
+    const parseSide = (rawSide: unknown, label: string): HandSimUlnarSide => {
+      if (!rawSide || typeof rawSide !== "object") {
+        throw new Error(`Invalid ${label}`);
+      }
+      const s = rawSide as Record<string, unknown>;
+      return {
+        flex34: assertFiniteNumber(s.flex34, `${label}.flex34`),
+        flex45: assertFiniteNumber(s.flex45, `${label}.flex45`),
+      };
+    };
+    parsed.ulnarProfile = {
+      LH: parseSide(up.LH, "ulnarProfile.LH"),
+      RH: parseSide(up.RH, "ulnarProfile.RH"),
+    };
   }
   if (obj.invalidatedPhraseIds !== undefined) {
     if (!Array.isArray(obj.invalidatedPhraseIds)) {

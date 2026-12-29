@@ -374,3 +374,142 @@ def test_cross_hand_role_flip_avoids_same_plane_collision() -> None:
             f"{c.hand} f{c.finger} midi={c.midi} at t={mid:.3f}s missed key: depth={fr.keyDepthsMm[c.midi - HAND_SIM_MIN_MIDI]:.1f}mm reasons={hs.reasons}"
         )
         assert not hs.hidden, f"{c.hand} hidden at t={mid:.3f}s: reasons={hs.reasons}"
+
+
+def test_mixed_black_thumb_index_chords_preserve_monotonic_abduction_and_clearance(
+    simulator: MuJoCoHandSimulator,
+) -> None:
+    """Mixed black-thumb+index white-outer chords must press cleanly without finger scissoring or f4/f5 X-inversion."""
+    idx_yaw = M_HAND_JOINT_NAMES.index("wrist_yaw")
+    idx_abds = [M_HAND_JOINT_NAMES.index(f"f{f}_mcp_abd") for f in (2, 3, 4, 5)]
+
+    # 1. LH Ab3(5)-Eb4(2)-Bb4(1) -> C4(4)-Eb4(2)-Ab4(1) transition (4-2-1)
+    seq_421 = [
+        KeyContactInput(hand="LH", finger=5, midi=56, startSec=0.0, endSec=0.45, phraseId=0),
+        KeyContactInput(hand="LH", finger=2, midi=63, startSec=0.0, endSec=0.45, phraseId=0),
+        KeyContactInput(hand="LH", finger=1, midi=70, startSec=0.0, endSec=0.45, phraseId=0),
+        KeyContactInput(hand="LH", finger=4, midi=60, startSec=0.45, endSec=1.05, phraseId=0),
+        KeyContactInput(hand="LH", finger=2, midi=63, startSec=0.45, endSec=1.05, phraseId=0),
+        KeyContactInput(hand="LH", finger=1, midi=68, startSec=0.45, endSec=1.05, phraseId=0),
+    ]
+    res_421 = simulator.simulate(
+        HandSimRequest(
+            protocolVersion=HAND_SIM_PROTOCOL_VERSION,
+            contactsHash="lh-mixed-421-regression",
+            contacts=seq_421,
+            windowStartSec=0.0,
+            windowEndSec=1.10,
+            sampleRateHz=60.0,
+        )
+    )
+    hold_421 = [f for f in res_421.frames if 0.55 <= f.timeSec <= 0.98]
+    assert hold_421
+    for fr in hold_421:
+        lh = fr.hands.LH
+        assert not lh.hidden and not lh.timingDeviation, f"4-2-1 t={fr.timeSec:.3f}s invalid: {lh.reasons}"
+        assert fr.extraMidis is None, f"4-2-1 t={fr.timeSec:.3f}s extra={fr.extraMidis}"
+        assert lh.maxOverlapMm <= HAND_SIM_MAX_OVERLAP_MM
+        assert fr.keyDepthsMm[60 - HAND_SIM_MIN_MIDI] >= WHITE_STRIKE_THRESHOLD_MM
+        assert fr.keyDepthsMm[63 - HAND_SIM_MIN_MIDI] >= BLACK_STRIKE_THRESHOLD_MM
+        assert fr.keyDepthsMm[68 - HAND_SIM_MIN_MIDI] >= BLACK_STRIKE_THRESHOLD_MM
+    mid_421 = hold_421[len(hold_421) // 2].hands.LH
+    assert abs(mid_421.jointAngles[idx_yaw]) < np.deg2rad(15.0)
+    abds_421 = [mid_421.jointAngles[i] for i in idx_abds]
+    assert abds_421[0] <= abds_421[1] + 0.03 and abds_421[1] <= abds_421[2] + 0.03 and abds_421[2] <= abds_421[3] + 0.03
+    assert mid_421.tipPositionsMm[3][0] > mid_421.tipPositionsMm[4][0]  # f4 stays right of f5 on LH
+
+    # 2. Manual-anchor 3-2-1 on C4(3)-Eb4(2)-Ab4(1): monotonic f3<=f4<=f5 and no f4/f5 X-inversion
+    chord_321 = [
+        KeyContactInput(hand="LH", finger=3, midi=60, startSec=0.10, endSec=0.60, phraseId=0),
+        KeyContactInput(hand="LH", finger=2, midi=63, startSec=0.10, endSec=0.60, phraseId=0),
+        KeyContactInput(hand="LH", finger=1, midi=68, startSec=0.10, endSec=0.60, phraseId=0),
+    ]
+    res_321 = simulator.simulate(
+        HandSimRequest(
+            protocolVersion=HAND_SIM_PROTOCOL_VERSION,
+            contactsHash="lh-mixed-321-regression",
+            contacts=chord_321,
+            windowStartSec=0.0,
+            windowEndSec=0.65,
+            sampleRateHz=60.0,
+        )
+    )
+    mid_321 = min(res_321.frames, key=lambda f: abs(f.timeSec - 0.35))
+    assert not mid_321.hands.LH.hidden
+    assert mid_321.extraMidis is None
+    abds_321 = [mid_321.hands.LH.jointAngles[i] for i in idx_abds]
+    assert abds_321[1] <= abds_321[2] + 0.04 and abds_321[2] <= abds_321[3] + 0.04
+    assert mid_321.hands.LH.tipPositionsMm[3][0] > mid_321.hands.LH.tipPositionsMm[4][0]
+
+    # 3. LH 5-3-1 chord (C3-Eb3-Ab3): inactive f4 must remain between f3 and active f5 in X
+    chord_531 = [
+        KeyContactInput(hand="LH", finger=5, midi=48, startSec=0.10, endSec=0.60, phraseId=0),
+        KeyContactInput(hand="LH", finger=3, midi=51, startSec=0.10, endSec=0.60, phraseId=0),
+        KeyContactInput(hand="LH", finger=1, midi=56, startSec=0.10, endSec=0.60, phraseId=0),
+    ]
+    res_531 = simulator.simulate(
+        HandSimRequest(
+            protocolVersion=HAND_SIM_PROTOCOL_VERSION,
+            contactsHash="lh-mixed-531-regression",
+            contacts=chord_531,
+            windowStartSec=0.0,
+            windowEndSec=0.65,
+            sampleRateHz=60.0,
+        )
+    )
+    mid_531 = min(res_531.frames, key=lambda f: abs(f.timeSec - 0.35))
+    assert not mid_531.hands.LH.hidden
+    assert mid_531.hands.LH.tipPositionsMm[2][0] > mid_531.hands.LH.tipPositionsMm[3][0] > mid_531.hands.LH.tipPositionsMm[4][0]
+
+
+def test_key_surface_region_ik_bounds_lever_scaling_and_adaptive_depth(
+    simulator: MuJoCoHandSimulator,
+) -> None:
+    """Augmented OSQP region IK must keep contact points inside MJCF key boxes, obey lever-arm Z slope,
+    and automatically adapt white/black contact depth on mixed chords without chord-pattern heuristics."""
+    _, _, rig_index, ik_solver = simulator._ensure_loaded()
+    assert len(rig_index.key_geoms) == 88
+    c4_geom = rig_index.key_geoms[60 - HAND_SIM_MIN_MIDI]
+    assert not c4_geom.is_black
+    assert len(c4_geom.neighbor_black_x) == 1  # C#4 flanks C4 on the right
+    assert c4_geom.rear_avail_radius_m > 0.0072  # C4 upper strip fits non-thumb pads cleanly
+    d4_geom = rig_index.key_geoms[62 - HAND_SIM_MIN_MIDI]
+    assert len(d4_geom.neighbor_black_x) == 2  # C#4 and D#4 flank D4
+    g4_geom = rig_index.key_geoms[67 - HAND_SIM_MIN_MIDI]
+    assert g4_geom.rear_avail_radius_m < 0.0060  # G4 canyon is narrower than finger pads
+
+    # Hinged key lever-arm law: contact_z rises monotonically as contact moves deeper (+Y toward hinge).
+    regs_c4, _ = ik_solver.build_key_regions("LH", [(4, 60)])
+    reg_c4 = regs_c4[4]
+    assert reg_c4.contact_z(reg_c4.y_max) > reg_c4.contact_z(reg_c4.y_min)
+    assert reg_c4.z_slope_y() > 0.0
+
+    # Mixed chords: OSQP must keep every chosen (c_x, c_y) inside its KeySurfaceRegion box,
+    # automatically slide white-key outer fingers inward (+Y) to relieve wrist yaw, and keep wrist_z >= 40 mm.
+    for hand, notes in [
+        ("LH", [(4, 60), (2, 63), (1, 68)]),
+        ("LH", [(3, 60), (2, 63), (1, 68)]),
+        ("RH", [(1, 77), (2, 80), (5, 89)]),
+    ]:
+        regions, has_black = ik_solver.build_key_regions(hand, notes)
+        q_c, chosen_xy = ik_solver.solve_ik_with_regions(hand, notes, regions, has_black=has_black)
+        assert float(q_c[2]) >= 0.0399, f"{hand} {notes} collapsed wrist_z={q_c[2]*1000:.1f}mm"
+        for f, _ in notes:
+            reg = regions[f]
+            cx, cy = chosen_xy[f]
+            assert reg.x_min - 1e-6 <= cx <= reg.x_max + 1e-6
+            assert reg.y_min - 1e-6 <= cy <= reg.y_max + 1e-6
+        if hand == "LH" and (4, 60) in notes:
+            # White f4 automatically shifts >= 5 mm deeper (+Y) than nominal -143 mm to align with black f1/f2.
+            assert chosen_xy[4][1] - regions[4].y_pref >= 0.005
+            assert abs(float(q_c[5])) < np.deg2rad(10.0)
+
+    # Phase-2 two-zone white-key L-shape: straight-aligned f4 on C4 (LH 4-2-1) steps into C4's upper strip
+    # beside C#4, while diagonally splayed octave f5 on F6 (RH 1-2-5) stays safely on the wide front pad.
+    _, _, qc_421, _ = ik_solver.get_posture_pack("LH", [(4, 60), (2, 63), (1, 68)])
+    xy_421 = dict((f, (x, y)) for f, x, y in ik_solver.measure_tip_xy("LH", qc_421, [(4, 60), (2, 63), (1, 68)]))
+    assert xy_421[4][1] > -0.115, f"Expected f4 in C4 upper corridor, got y={xy_421[4][1]*1000:.1f}mm"
+    assert abs(float(qc_421[5])) < np.deg2rad(5.0)
+    _, _, qc_125, _ = ik_solver.get_posture_pack("RH", [(1, 77), (2, 80), (5, 89)])
+    xy_125 = dict((f, (x, y)) for f, x, y in ik_solver.measure_tip_xy("RH", qc_125, [(1, 77), (2, 80), (5, 89)]))
+    assert xy_125[5][1] < -0.125, f"Expected splayed octave f5 to stay on F6 front pad, got y={xy_125[5][1]*1000:.1f}mm"

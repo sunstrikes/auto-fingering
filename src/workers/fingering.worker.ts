@@ -63,6 +63,8 @@ export function handleWorkerRequest(
             ignoreExistingFingerings: req.ignoreExistingFingerings,
             priorModel: activePrior,
             priorLambda: req.lambda,
+            slurSpans: req.slurSpans,
+            pedalIntervals: req.pedalIntervals,
           });
     return {
       requestId: req.requestId,
