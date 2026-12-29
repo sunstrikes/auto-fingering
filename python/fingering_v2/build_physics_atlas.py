@@ -21,6 +21,7 @@ Extracted tensors (all in unified Right-Hand frame, D4-symmetric):
 
 from __future__ import annotations
 
+import argparse
 import os
 import sys
 import time
@@ -36,6 +37,7 @@ if str(ROOT) not in sys.path:
 DS_MIN = -18
 DS_MAX = 18
 N_DS = DS_MAX - DS_MIN + 1  # 37
+ULNAR_GRID = (0.0, 0.5, 1.0)
 
 # Joint weights emphasizing wrist rotation (3..5), CMC arch (6..7), thumb CMC1 (8..11),
 # and finger abduction/flexion (12..27), excluding free keyboard translation q[0].
@@ -95,9 +97,11 @@ def _eval_pose_metrics(
     notes: list[tuple[int, int]],
     contact_tgts: dict[int, np.ndarray],
     q: np.ndarray,
+    ulnar_flex: tuple[float, float] | None = None,
 ) -> tuple[float, float, float, float, float, float]:
     """Return (tip_err_mm, joint_effort, wrist_rot_strain, min_clear_mm, wrist_x_m, wrist_y_m)."""
     import mujoco
+    from services.hand_physics.app.controller import compute_ulnar_tendon_energy
 
     rig = _WORKER_RIG.hands["RH"]
     _WORKER_IK.d_ik.qpos[rig.qpos_idx] = q
@@ -108,7 +112,9 @@ def _eval_pose_metrics(
         for f, _ in notes
     ) * 1000.0
     dq = q - rig.ref_qpos
-    joint_effort = float(np.sqrt(np.sum(_JOINT_W * (dq ** 2))))
+    active_fs = {f for f, _ in notes}
+    tendon_e = compute_ulnar_tendon_energy(q, ulnar_flex, active_fingers=active_fs)
+    joint_effort = float(np.sqrt(np.sum(_JOINT_W * (dq ** 2)) + 4.0 * tendon_e))
     wrist_rot = float(np.linalg.norm(dq[3:6]))
 
     tips = [_WORKER_IK.d_ik.site_xpos[rig.tip_site_ids[f - 1]] for f in range(1, 6)]
@@ -120,9 +126,12 @@ def _eval_pose_metrics(
     return tip_err_mm, joint_effort, wrist_rot, min_clear_mm, float(q[0]), float(q[1])
 
 
-def _solve_static_chunk(tasks: list[tuple[int, int, int, int, int]]) -> list[tuple[tuple[int, int, int, int, int], np.ndarray]]:
+def _solve_static_chunk(
+    args: tuple[list[tuple[int, int, int, int, int]], tuple[float, float] | None]
+) -> list[tuple[tuple[int, int, int, int, int], np.ndarray]]:
     from services.hand_physics.app.protocol import key_x_mm
 
+    tasks, ulnar_flex = args
     results = []
     for fa, fb, ba, bb, ds in tasks:
         pair = _find_canonical_pair(ba, bb, ds)
@@ -132,8 +141,10 @@ def _solve_static_chunk(tasks: list[tuple[int, int, int, int, int]]) -> list[tup
         ma, mb = pair
         notes = [(fa, ma), (fb, mb)]
         _, _, contact_tgts, _, has_blk = _WORKER_IK.build_targets("RH", notes)
-        q = _WORKER_IK.solve_ik("RH", notes, contact_tgts, has_black=has_blk, max_iters=12)
-        tip_err, jeff, wrot, min_clr, wx, wy = _eval_pose_metrics(notes, contact_tgts, q)
+        q = _WORKER_IK.solve_ik(
+            "RH", notes, contact_tgts, has_black=has_blk, max_iters=12, ulnar_flex=ulnar_flex
+        )
+        tip_err, jeff, wrot, min_clr, wx, wy = _eval_pose_metrics(notes, contact_tgts, q, ulnar_flex=ulnar_flex)
         key_a_x_m = key_x_mm(ma) / 1000.0
         vec = np.array([tip_err, jeff, wrot, min_clr, wx - key_a_x_m, wy], dtype=np.float32)
         results.append(((fa, fb, ba, bb, ds), vec))
@@ -141,12 +152,12 @@ def _solve_static_chunk(tasks: list[tuple[int, int, int, int, int]]) -> list[tup
 
 
 def _solve_trans_chunk(
-    args: tuple[list[tuple[int, int, int, int, int]], np.ndarray]
+    args: tuple[list[tuple[int, int, int, int, int]], np.ndarray, tuple[float, float] | None]
 ) -> list[tuple[tuple[int, int, int, int, int], np.ndarray]]:
+    from services.hand_physics.app.controller import compute_ulnar_tendon_energy
     from services.hand_physics.app.protocol import key_x_mm
 
-    tasks, single_q = args
-    rig = _WORKER_RIG.hands["RH"]
+    tasks, single_q, ulnar_flex = args
     results = []
     for fp, fc, bp, bc, ds in tasks:
         pair = _find_canonical_pair(bp, bc, ds)
@@ -172,8 +183,9 @@ def _solve_trans_chunk(
             wrist_prior=q_prev[0:3],
             wrist_prior_xy_weight=18.0,
             max_iters=8,
+            ulnar_flex=ulnar_flex,
         )
-        cont_tip_err, _, _, _, _, _ = _eval_pose_metrics(notes_c, tgts_c, q_cont)
+        cont_tip_err, _, _, _, _, _ = _eval_pose_metrics(notes_c, tgts_c, q_cont, ulnar_flex=ulnar_flex)
 
         # Then solve natural optimal transition target pose (light wrist continuity prior)
         q_curr = _WORKER_IK.solve_ik(
@@ -185,8 +197,9 @@ def _solve_trans_chunk(
             wrist_prior=q_prev[0:3],
             wrist_prior_xy_weight=2.0,
             max_iters=10,
+            ulnar_flex=ulnar_flex,
         )
-        _, curr_eff, _, _, _, _ = _eval_pose_metrics(notes_c, tgts_c, q_curr)
+        _, curr_eff, _, _, _, _ = _eval_pose_metrics(notes_c, tgts_c, q_curr, ulnar_flex=ulnar_flex)
 
         dq = q_curr - q_prev
         # Include lateral wrist translation work (scaled in decimeters -> radians equivalent)
@@ -194,7 +207,8 @@ def _solve_trans_chunk(
         dq_w[0] = dq[0] * 10.0  # 10cm shift ~ 1.0 unit
         w_vec = _JOINT_W.copy()
         w_vec[0] = 2.5
-        dq_work = float(np.sqrt(np.sum(w_vec * (dq_w ** 2))))
+        trans_tendon = compute_ulnar_tendon_energy(q_curr, ulnar_flex, active_fingers={fp, fc})
+        dq_work = float(np.sqrt(np.sum(w_vec * (dq_w ** 2)) + 3.0 * trans_tendon))
         wrist_dx = float(q_curr[0] - q_prev[0])
         wrist_dy = float(q_curr[1] - q_prev[1])
         wrist_drot = float(np.linalg.norm(dq[3:6]))
@@ -204,96 +218,92 @@ def _solve_trans_chunk(
     return results
 
 
-def main() -> None:
-    t0 = time.perf_counter()
-    _init_worker()
+def _bake_single_point(
+    pool: ProcessPoolExecutor,
+    n_workers: int,
+    ulnar_flex: tuple[float, float] | None,
+    *,
+    ulnar_only_pairs: bool = False,
+    base_tensors: dict[str, np.ndarray] | None = None,
+) -> dict[str, np.ndarray]:
+    """Bake all static & transition 3D MuJoCo tables for one `(flex34, flex45)` point."""
     from services.hand_physics.app.protocol import key_x_mm
 
     # 1. Single-finger postures (5 x 2)
-    single_q = np.zeros((5, 2, 28), dtype=np.float64)
-    single_wrist_rel = np.zeros((5, 2, 4), dtype=np.float32)
-    single_effort = np.zeros((5, 2, 3), dtype=np.float32)
-    for f in range(1, 6):
+    if base_tensors is not None:
+        single_q = base_tensors["single_q"].astype(np.float64).copy()
+        single_wrist_rel = base_tensors["single_wrist_rel"].astype(np.float32).copy()
+        single_effort = base_tensors["single_effort"].astype(np.float32).copy()
+        pair_static = base_tensors["pair_static"].astype(np.float32).copy()
+        pair_trans = base_tensors["pair_trans"].astype(np.float32).copy()
+    else:
+        single_q = np.zeros((5, 2, 28), dtype=np.float64)
+        single_wrist_rel = np.zeros((5, 2, 4), dtype=np.float32)
+        single_effort = np.zeros((5, 2, 3), dtype=np.float32)
+        pair_static = np.zeros((5, 5, 2, 2, N_DS, 6), dtype=np.float32)
+        pair_static[..., 0] = 35.0
+        pair_static[..., 1] = 6.0
+        pair_static[..., 2] = 1.2
+        pair_static[..., 3] = 5.0
+        pair_trans = np.zeros((5, 5, 2, 2, N_DS, 6), dtype=np.float32)
+
+    fingers_single = (3, 4, 5) if ulnar_only_pairs else (1, 2, 3, 4, 5)
+    for f in fingers_single:
         for blk in (0, 1):
             midi = 62 if blk == 0 else 61
             notes = [(f, midi)]
             _, _, tgts, _, has_blk = _WORKER_IK.build_targets("RH", notes)
-            q = _WORKER_IK.solve_ik("RH", notes, tgts, has_black=has_blk, max_iters=16)
-            tip_err, jeff, wrot, _, wx, wy = _eval_pose_metrics(notes, tgts, q)
+            q = _WORKER_IK.solve_ik("RH", notes, tgts, has_black=has_blk, max_iters=16, ulnar_flex=ulnar_flex)
+            tip_err, jeff, wrot, _, wx, wy = _eval_pose_metrics(notes, tgts, q, ulnar_flex=ulnar_flex)
             key_x_m = key_x_mm(midi) / 1000.0
             single_q[f - 1, blk] = q
             single_wrist_rel[f - 1, blk] = [wx - key_x_m, wy, float(q[2]), float(q[5])]
             single_effort[f - 1, blk] = [tip_err, jeff, wrot]
 
-    print("Single-finger MuJoCo 3D postures solved:", flush=True)
-    for f in range(1, 6):
-        w_w = single_wrist_rel[f - 1, 0]
-        w_b = single_wrist_rel[f - 1, 1]
-        e_w = single_effort[f - 1, 0]
-        e_b = single_effort[f - 1, 1]
-        print(
-            f"  f={f}: white(dx={w_w[0]*1000:+5.1f}mm, y={w_w[1]*1000:+5.1f}mm, eff={e_w[1]:.2f}) | "
-            f"black(dx={w_b[0]*1000:+5.1f}mm, y={w_b[1]*1000:+5.1f}mm, eff={e_b[1]:.2f})",
-            flush=True,
-        )
-
-    # 2. Static pair postures: solve for fa < fb, ds in [-8..+18], fill symmetric (fb, fa, -ds)
+    # 2. Static pair postures: fa < fb
     static_tasks = []
     for fa in range(1, 6):
         for fb in range(fa + 1, 6):
+            if ulnar_only_pairs and fa < 3 and fb < 3:
+                continue
             for ba in (0, 1):
                 for bb in (0, 1):
                     for ds in range(-8, DS_MAX + 1):
                         static_tasks.append((fa, fb, ba, bb, ds))
 
-    # 3. Transition postures: all 25 (fp, fc) x 4 (bp, bc) x 37 ds = 3,700
+    # 3. Transition postures
     trans_tasks = []
     for fp in range(1, 6):
         for fc in range(1, 6):
+            if ulnar_only_pairs and fp < 3 and fc < 3:
+                continue
             for bp in (0, 1):
                 for bc in (0, 1):
                     for ds in range(DS_MIN, DS_MAX + 1):
                         trans_tasks.append((fp, fc, bp, bc, ds))
 
-    n_workers = min(16, max(1, (os.cpu_count() or 4) // 2))
-    print(
-        f"Solving {len(static_tasks)} static 3D pairs + {len(trans_tasks)} dynamic 3D transitions "
-        f"across {n_workers} workers...",
-        flush=True,
-    )
-
-    pair_static = np.zeros((5, 5, 2, 2, N_DS, 6), dtype=np.float32)
-    # Default high penalty for diagonal/extreme inversions
-    pair_static[..., 0] = 35.0
-    pair_static[..., 1] = 6.0
-    pair_static[..., 2] = 1.2
-    pair_static[..., 3] = 5.0
-
     chunk_sz = max(1, (len(static_tasks) + n_workers * 2 - 1) // (n_workers * 2))
-    s_chunks = [static_tasks[i : i + chunk_sz] for i in range(0, len(static_tasks), chunk_sz)]
+    s_chunks = [(static_tasks[i : i + chunk_sz], ulnar_flex) for i in range(0, len(static_tasks), chunk_sz)]
     t_chunk_sz = max(1, (len(trans_tasks) + n_workers * 2 - 1) // (n_workers * 2))
-    t_chunks = [(trans_tasks[i : i + t_chunk_sz], single_q) for i in range(0, len(trans_tasks), t_chunk_sz)]
+    t_chunks = [
+        (trans_tasks[i : i + t_chunk_sz], single_q, ulnar_flex)
+        for i in range(0, len(trans_tasks), t_chunk_sz)
+    ]
 
-    pair_trans = np.zeros((5, 5, 2, 2, N_DS, 6), dtype=np.float32)
+    for res_list in pool.map(_solve_static_chunk, s_chunks):
+        for (fa, fb, ba, bb, ds), vec in res_list:
+            idx = ds - DS_MIN
+            pair_static[fa - 1, fb - 1, ba, bb, idx] = vec
+            neg_ds = -ds
+            if DS_MIN <= neg_ds <= DS_MAX:
+                sym_vec = vec.copy()
+                sym_vec[4] = -vec[4]
+                pair_static[fb - 1, fa - 1, bb, ba, neg_ds - DS_MIN] = sym_vec
 
-    with ProcessPoolExecutor(max_workers=n_workers, initializer=_init_worker) as pool:
-        for res_list in pool.map(_solve_static_chunk, s_chunks):
-            for (fa, fb, ba, bb, ds), vec in res_list:
-                idx = ds - DS_MIN
-                pair_static[fa - 1, fb - 1, ba, bb, idx] = vec
-                # Symmetric fill for (fb, fa, bb, ba, -ds)
-                neg_ds = -ds
-                if DS_MIN <= neg_ds <= DS_MAX:
-                    # Relative wrist X shifts by key_a - key_b (~ -ds * white_key_approx), keep same strain metrics
-                    sym_vec = vec.copy()
-                    sym_vec[4] = -vec[4]
-                    pair_static[fb - 1, fa - 1, bb, ba, neg_ds - DS_MIN] = sym_vec
+    for res_list in pool.map(_solve_trans_chunk, t_chunks):
+        for (fp, fc, bp, bc, ds), vec in res_list:
+            pair_trans[fp - 1, fc - 1, bp, bc, ds - DS_MIN] = vec
 
-        for res_list in pool.map(_solve_trans_chunk, t_chunks):
-            for (fp, fc, bp, bc, ds), vec in res_list:
-                pair_trans[fp - 1, fc - 1, bp, bc, ds - DS_MIN] = vec
-
-    # Fill same-finger static (physically valid ONLY when ds == 0 & ba == bb; otherwise invalid!)
     for f in range(5):
         for b in (0, 1):
             pair_static[f, f, b, b, 0 - DS_MIN] = [
@@ -305,20 +315,108 @@ def main() -> None:
                 single_wrist_rel[f, b, 1],
             ]
 
-    out_path = ROOT / "python" / "fingering_v2" / "mujoco_physics_atlas.npz"
-    np.savez_compressed(
-        out_path,
-        ds_min=np.int32(DS_MIN),
-        ds_max=np.int32(DS_MAX),
-        single_q=single_q.astype(np.float32),
-        single_wrist_rel=single_wrist_rel,
-        single_effort=single_effort,
-        pair_static=pair_static,
-        pair_trans=pair_trans,
-    )
-    elapsed = time.perf_counter() - t0
-    sz_kb = out_path.stat().st_size / 1024.0
-    print(f"Saved MuJoCo 3D Physics Atlas -> {out_path} ({sz_kb:.1f} KB) in {elapsed:.1f}s", flush=True)
+    return {
+        "single_q": single_q.astype(np.float32),
+        "single_wrist_rel": single_wrist_rel,
+        "single_effort": single_effort,
+        "pair_static": pair_static,
+        "pair_trans": pair_trans,
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Bake 3D MuJoCo M-Hand Physics Atlas (+ optional 3x3 ulnar grid).")
+    parser.add_argument("--ulnar-grid", action="store_true", help="Bake 3x3 (flex34, flex45) delta atlas.")
+    parser.add_argument("--rebuild-base", action="store_true", help="Rebuild standard (1.0, 1.0) base atlas.")
+    parser.add_argument("--workers", type=int, default=0, help="Worker process count (0=auto).")
+    args = parser.parse_args()
+
+    t0 = time.perf_counter()
+    _init_worker()
+    n_workers = args.workers if args.workers > 0 else min(16, max(1, (os.cpu_count() or 4) // 2))
+    base_path = ROOT / "python" / "fingering_v2" / "mujoco_physics_atlas.npz"
+
+    with ProcessPoolExecutor(max_workers=n_workers, initializer=_init_worker) as pool:
+        if args.rebuild_base or not base_path.exists() or not args.ulnar_grid:
+            print(f"Baking standard (1.0, 1.0) MuJoCo 3D atlas across {n_workers} workers...", flush=True)
+            base = _bake_single_point(pool, n_workers, None, ulnar_only_pairs=False)
+            np.savez_compressed(
+                base_path,
+                ds_min=np.int32(DS_MIN),
+                ds_max=np.int32(DS_MAX),
+                single_q=base["single_q"],
+                single_wrist_rel=base["single_wrist_rel"],
+                single_effort=base["single_effort"],
+                pair_static=base["pair_static"],
+                pair_trans=base["pair_trans"],
+            )
+            sz_kb = base_path.stat().st_size / 1024.0
+            print(f"Saved base atlas -> {base_path} ({sz_kb:.1f} KB) in {time.perf_counter() - t0:.1f}s", flush=True)
+        else:
+            raw_b = np.load(base_path)
+            base = {k: raw_b[k] for k in ("single_q", "single_wrist_rel", "single_effort", "pair_static", "pair_trans")}
+            print(f"Loaded existing base atlas from {base_path} as (1.0, 1.0) anchor.", flush=True)
+
+        if args.ulnar_grid:
+            g_n = len(ULNAR_GRID)
+            se_delta = np.zeros((g_n, g_n, 5, 2, 3), dtype=np.float16)
+            sw_delta = np.zeros((g_n, g_n, 5, 2, 4), dtype=np.float16)
+            ps_delta = np.zeros((g_n, g_n, 5, 5, 2, 2, N_DS, 6), dtype=np.float16)
+            pt_delta = np.zeros((g_n, g_n, 5, 5, 2, 2, N_DS, 6), dtype=np.float16)
+
+            for i, f34 in enumerate(ULNAR_GRID):
+                for j, f45 in enumerate(ULNAR_GRID):
+                    if f34 >= 1.0 - 1e-6 and f45 >= 1.0 - 1e-6:
+                        # Exact zero delta at standard anchor (1.0, 1.0)
+                        continue
+                    tg = time.perf_counter()
+                    pt = _bake_single_point(
+                        pool,
+                        n_workers,
+                        (f34, f45),
+                        ulnar_only_pairs=True,
+                        base_tensors=base,
+                    )
+                    d_se = pt["single_effort"] - base["single_effort"]
+                    d_sw = pt["single_wrist_rel"] - base["single_wrist_rel"]
+                    d_ps = pt["pair_static"] - base["pair_static"]
+                    d_pt = pt["pair_trans"] - base["pair_trans"]
+                    # Zero out tiny numerical noise (< 1e-4) to maximize zlib delta compression
+                    d_se[np.abs(d_se) < 1e-4] = 0.0
+                    d_sw[np.abs(d_sw) < 1e-4] = 0.0
+                    d_ps[np.abs(d_ps) < 1e-4] = 0.0
+                    d_pt[np.abs(d_pt) < 1e-4] = 0.0
+                    se_delta[i, j] = d_se.astype(np.float16)
+                    sw_delta[i, j] = d_sw.astype(np.float16)
+                    ps_delta[i, j] = d_ps.astype(np.float16)
+                    pt_delta[i, j] = d_pt.astype(np.float16)
+                    # Quick sanity stats on RH 3-4 M3 (ds=+4, w-w)
+                    ds4 = 4 - DS_MIN
+                    m3_tip_d = float(ps_delta[i, j, 2, 3, 0, 0, ds4, 0])
+                    m3_eff_d = float(ps_delta[i, j, 2, 3, 0, 0, ds4, 1])
+                    print(
+                        f"  Grid ({f34:.1f}, {f45:.1f}) baked in {time.perf_counter() - tg:.1f}s | "
+                        f"3-4 M3 delta: tip_err={m3_tip_d:+.2f}mm, effort={m3_eff_d:+.2f}",
+                        flush=True,
+                    )
+
+            ulnar_path = ROOT / "python" / "fingering_v2" / "mujoco_physics_atlas_ulnar.npz"
+            np.savez_compressed(
+                ulnar_path,
+                ds_min=np.int32(DS_MIN),
+                ds_max=np.int32(DS_MAX),
+                flex34_grid=np.asarray(ULNAR_GRID, dtype=np.float32),
+                flex45_grid=np.asarray(ULNAR_GRID, dtype=np.float32),
+                single_effort_delta=se_delta,
+                single_wrist_rel_delta=sw_delta,
+                pair_static_delta=ps_delta,
+                pair_trans_delta=pt_delta,
+            )
+            u_kb = ulnar_path.stat().st_size / 1024.0
+            print(
+                f"Saved 3x3 Ulnar MuJoCo Atlas -> {ulnar_path} ({u_kb:.1f} KB) in {time.perf_counter() - t0:.1f}s",
+                flush=True,
+            )
 
 
 if __name__ == "__main__":

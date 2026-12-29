@@ -53,6 +53,46 @@ class StyleHandFiLM(nn.Module):
         return h * (1.0 + 0.35 * torch.tanh(gamma[:, None, :])) + 0.5 * torch.tanh(beta[:, None, :])
 
 
+class HandAnatomyFiLM(nn.Module):
+    """Zero-centered bias-free residual FiLM conditioned on continuous anatomy `[span_scale, flex34, flex45]`.
+
+    Because the 6-dim polynomial delta vanishes identically at `[1.0, 1.0, 1.0]`, both Linear layers are
+    bias-free, and `SiLU(0) == 0`, this module is a strict mathematical identity (`gamma == 0, beta == 0`)
+    for standard adult M-hand profiles even after counterfactual training — guaranteeing Gate-1 zero drift.
+    """
+
+    def __init__(self, d_model: int, hidden: int = 64):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(6, hidden, bias=False),
+            nn.SiLU(),
+            nn.Linear(hidden, d_model * 2, bias=False),
+        )
+        nn.init.zeros_(self.net[-1].weight)
+
+    @staticmethod
+    def encode_anatomy(anatomy_vec: torch.Tensor) -> torch.Tensor:
+        av = anatomy_vec.float()
+        if av.ndim == 1:
+            av = av.unsqueeze(0)
+        d_scale = (av[:, 0] - 1.0).clamp(-0.35, 0.35)
+        s34 = (1.0 - av[:, 1]).clamp(0.0, 1.0)
+        s45 = (1.0 - av[:, 2]).clamp(0.0, 1.0)
+        return torch.stack([d_scale, s34, s45, s34 * s45, s34 * s34, s45 * s45], dim=-1)
+
+    def forward(
+        self,
+        h: torch.Tensor,
+        anatomy_vec: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if anatomy_vec is None:
+            return h
+        feat = self.encode_anatomy(anatomy_vec).to(h.dtype)  # (B, 6)
+        gb = self.net(feat)
+        gamma, beta = gb.chunk(2, dim=-1)
+        return h * (1.0 + 0.50 * torch.tanh(gamma[:, None, :])) + 0.65 * torch.tanh(beta[:, None, :])
+
+
 class IntraChordEdgeAttention(nn.Module):
     """Exact O(11*T*D) edge-conditioned multi-head attention over simultaneous chord notes.
 

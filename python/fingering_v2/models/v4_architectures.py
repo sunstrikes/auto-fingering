@@ -30,6 +30,7 @@ from .conformer_crf import ConformerBlock, compute_rel_attn_input
 from .heads import DropPath, LockedDropout, UnifiedCRFHeads
 from .slice_argi import OtherHandSliceEncoder, SliceARGIBlock
 from .v4_blocks import (
+    HandAnatomyFiLM,
     MotifRoPEAttention,
     PhysicsPairHead,
     PolyphonicGraphBlock,
@@ -39,9 +40,11 @@ from .v4_blocks import (
 from physics_prior import (
     BiomechanicalPhysicsEngine,
     CHORD_TRIGRAM_PHYS_DIM,
+    CHORD_ULNAR_TRIGRAM_PHYS_DIM,
     PhysicsPotentialLayer,
     TRIGRAM_PHYS_DIM,
     TrigramPhysicsPotentialLayer,
+    ULNAR_TRIGRAM_PHYS_DIM,
     WristTrajectoryHead,
 )
 
@@ -168,6 +171,8 @@ class V4FingeringBase(nn.Module):
         use_chord_trigram: bool = False,
         use_wrist_feedback: bool = False,
         use_slice_argi: bool = False,
+        use_anatomy_film: bool = False,
+        use_ulnar_trigram: bool = False,
     ):
         super().__init__()
         self.repr_dim = int(repr_dim)
@@ -182,12 +187,15 @@ class V4FingeringBase(nn.Module):
         self.use_chord_trigram = bool(use_chord_trigram) and self.use_trigram_physics
         self.use_wrist_feedback = bool(use_wrist_feedback) and self.use_physics
         self.use_slice_argi = bool(use_slice_argi)
+        self.use_anatomy_film = bool(use_anatomy_film)
+        self.use_ulnar_trigram = bool(use_ulnar_trigram) and self.use_trigram_physics
 
         self.style_film = (
             StyleHandFiLM(self.repr_dim, num_styles=(num_styles if self.use_style_film else 1))
             if (self.use_style_film or self.use_hand_role)
             else None
         )
+        self.anatomy_film = HandAnatomyFiLM(self.repr_dim) if self.use_anatomy_film else None
         self.heads = UnifiedCRFHeads(
             self.repr_dim,
             dropout=dropout,
@@ -214,7 +222,10 @@ class V4FingeringBase(nn.Module):
 
         self.physics_engine = BiomechanicalPhysicsEngine() if (self.use_physics or self.use_wrist_aux) else None
         self.physics_pot = PhysicsPotentialLayer(self.repr_dim, hidden=32, dropout=min(0.20, dropout * 0.5)) if self.use_physics else None
-        trig_dim = CHORD_TRIGRAM_PHYS_DIM if self.use_chord_trigram else TRIGRAM_PHYS_DIM
+        if self.use_chord_trigram:
+            trig_dim = CHORD_ULNAR_TRIGRAM_PHYS_DIM if self.use_ulnar_trigram else CHORD_TRIGRAM_PHYS_DIM
+        else:
+            trig_dim = ULNAR_TRIGRAM_PHYS_DIM if self.use_ulnar_trigram else TRIGRAM_PHYS_DIM
         self.trigram_phys_pot = TrigramPhysicsPotentialLayer(self.repr_dim, hidden=24, in_dim=trig_dim) if self.use_trigram_physics else None
         self.wrist_head = WristTrajectoryHead(self.repr_dim, dropout=min(0.25, dropout * 0.7)) if self.use_wrist_aux else None
         if self.use_wrist_feedback:
@@ -268,6 +279,7 @@ class V4FingeringBase(nn.Module):
         style_ids: torch.Tensor | None = None,
         hand_role_ids: torch.Tensor | None = None,
         other_slices: tuple | None = None,
+        anatomy_vec: torch.Tensor | None = None,
         lengths: torch.Tensor | None = None,
         all_valid: bool | None = None,
     ) -> dict[str, torch.Tensor | None]:
@@ -304,6 +316,8 @@ class V4FingeringBase(nn.Module):
             eff_sid = style_ids if self.use_style_film else None
             eff_rid = hand_role_ids if self.use_hand_role else None
             h = self.style_film(h, style_ids=eff_sid, hand_role_ids=eff_rid)
+        if self.anatomy_film is not None and anatomy_vec is not None:
+            h = self.anatomy_film(h, anatomy_vec=anatomy_vec)
 
         crf_logits = self.heads.forward_crf(h)
         phi_unary = None
@@ -327,9 +341,9 @@ class V4FingeringBase(nn.Module):
             wrist_unary_pot = -(gw[..., 0:1] * err_x.to(h.dtype) + gw[..., 1:2] * err_y.to(h.dtype))  # (B, T, 5)
 
         if self.physics_pot is not None and self.physics_engine is not None:
-            phi_unary = self.physics_engine.compute_unary_physics(x, black)
+            phi_unary = self.physics_engine.compute_unary_physics(x, black, anatomy_vec=anatomy_vec)
             phi_trans = self.physics_engine.compute_step_transition_physics(
-                pos, midis, black, t_sec, dur_sec, slice_ids, valid_mask
+                pos, midis, black, t_sec, dur_sec, slice_ids, valid_mask, anatomy_vec=anatomy_vec
             )
             phys_25 = self.physics_pot(h, phi_unary, phi_trans)
             if wrist_unary_pot is not None:
@@ -346,7 +360,10 @@ class V4FingeringBase(nn.Module):
                 crf_logits = crf_logits + phys_lifted
                 if self.trigram_phys_pot is not None:
                     phi_trig = self.physics_engine.compute_trigram_physics(
-                        pos, midis, black, t_sec, slice_ids, valid_mask, include_chord=self.use_chord_trigram
+                        pos, midis, black, t_sec, slice_ids, valid_mask,
+                        include_chord=self.use_chord_trigram,
+                        anatomy_vec=anatomy_vec,
+                        include_ulnar_osc=self.use_ulnar_trigram,
                     )
                     crf_logits = crf_logits + self.trigram_phys_pot(h, phi_trig)
             else:
@@ -432,6 +449,8 @@ class PhysicsSliceBiLSTM(V4FingeringBase):
             use_chord_trigram=bool(kwargs.get("use_chord_trigram", False)),
             use_wrist_feedback=bool(kwargs.get("use_wrist_feedback", False)),
             use_slice_argi=bool(kwargs.get("use_slice_argi", False)),
+            use_anatomy_film=bool(kwargs.get("use_anatomy_film", False)),
+            use_ulnar_trigram=bool(kwargs.get("use_ulnar_trigram", False)),
         )
         self.lstm = nn.LSTM(
             in_dim,
@@ -504,6 +523,8 @@ class PolyGraphBiLSTM(V4FingeringBase):
             use_chord_trigram=bool(kwargs.get("use_chord_trigram", False)),
             use_wrist_feedback=bool(kwargs.get("use_wrist_feedback", False)),
             use_slice_argi=bool(kwargs.get("use_slice_argi", False)),
+            use_anatomy_film=bool(kwargs.get("use_anatomy_film", False)),
+            use_ulnar_trigram=bool(kwargs.get("use_ulnar_trigram", False)),
         )
         self.in_proj = nn.Sequential(
             nn.Linear(in_dim, d_model),
@@ -733,6 +754,8 @@ class HierarchicalSliceNoteNet(V4FingeringBase):
             use_chord_trigram=bool(kwargs.get("use_chord_trigram", False)),
             use_wrist_feedback=bool(kwargs.get("use_wrist_feedback", False)),
             use_slice_argi=bool(kwargs.get("use_slice_argi", False)),
+            use_anatomy_film=bool(kwargs.get("use_anatomy_film", False)),
+            use_ulnar_trigram=bool(kwargs.get("use_ulnar_trigram", False)),
         )
         self.in_proj = nn.Sequential(
             nn.Linear(in_dim, d_model),
@@ -906,6 +929,8 @@ class HybridConformerGraph(V4FingeringBase):
             use_chord_trigram=bool(kwargs.get("use_chord_trigram", False)),
             use_wrist_feedback=bool(kwargs.get("use_wrist_feedback", False)),
             use_slice_argi=bool(kwargs.get("use_slice_argi", False)),
+            use_anatomy_film=bool(kwargs.get("use_anatomy_film", False)),
+            use_ulnar_trigram=bool(kwargs.get("use_ulnar_trigram", False)),
         )
         self.in_proj = nn.Sequential(
             nn.Linear(in_dim, d_model),
@@ -985,6 +1010,8 @@ def build_v4_model(
     use_chord_trigram: bool = False,
     use_wrist_feedback: bool = False,
     use_slice_argi: bool = False,
+    use_anatomy_film: bool = False,
+    use_ulnar_trigram: bool = False,
 ) -> V4FingeringBase:
     if arch == "phys_slice_bilstm":
         return PhysicsSliceBiLSTM(
@@ -1003,6 +1030,8 @@ def build_v4_model(
             use_chord_trigram=use_chord_trigram,
             use_wrist_feedback=use_wrist_feedback,
             use_slice_argi=use_slice_argi,
+            use_anatomy_film=use_anatomy_film,
+            use_ulnar_trigram=use_ulnar_trigram,
         )
     if arch == "polygraph_bilstm":
         return PolyGraphBiLSTM(
@@ -1024,6 +1053,8 @@ def build_v4_model(
             use_chord_trigram=use_chord_trigram,
             use_wrist_feedback=use_wrist_feedback,
             use_slice_argi=use_slice_argi,
+            use_anatomy_film=use_anatomy_film,
+            use_ulnar_trigram=use_ulnar_trigram,
         )
     if arch == "hier_slice_note":
         return HierarchicalSliceNoteNet(
@@ -1046,6 +1077,8 @@ def build_v4_model(
             use_chord_trigram=use_chord_trigram,
             use_wrist_feedback=use_wrist_feedback,
             use_slice_argi=use_slice_argi,
+            use_anatomy_film=use_anatomy_film,
+            use_ulnar_trigram=use_ulnar_trigram,
         )
     if arch == "hybrid_conformer":
         return HybridConformerGraph(
@@ -1067,5 +1100,7 @@ def build_v4_model(
             use_chord_trigram=use_chord_trigram,
             use_wrist_feedback=use_wrist_feedback,
             use_slice_argi=use_slice_argi,
+            use_anatomy_film=use_anatomy_film,
+            use_ulnar_trigram=use_ulnar_trigram,
         )
     raise ValueError(f"Unknown V4 arch: {arch}")

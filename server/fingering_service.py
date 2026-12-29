@@ -224,6 +224,34 @@ def _make_ort_session_options(oneshot: bool = False) -> Any:
     return so
 
 
+def _quantize_anatomy_val(val: Any, lo: float, hi: float, default: float = 1.0) -> float:
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return default
+    if not np.isfinite(f):
+        return default
+    f = max(lo, min(hi, f))
+    return round(round(f * 20.0) / 20.0, 2)
+
+
+def normalize_anatomy(raw: Any) -> tuple[float, float, float]:
+    """Normalize optional per-hand anatomy `{spanScale, flex34, flex45}` quantized to 0.05 steps."""
+    if raw is None:
+        return (1.0, 1.0, 1.0)
+    if isinstance(raw, dict):
+        s = _quantize_anatomy_val(raw.get("spanScale", raw.get("span_scale", 1.0)), 0.70, 1.30, 1.0)
+        f34 = _quantize_anatomy_val(raw.get("flex34", 1.0), 0.0, 1.0, 1.0)
+        f45 = _quantize_anatomy_val(raw.get("flex45", 1.0), 0.0, 1.0, 1.0)
+        return (s, f34, f45)
+    if isinstance(raw, (list, tuple)) and len(raw) >= 3:
+        s = _quantize_anatomy_val(raw[0], 0.70, 1.30, 1.0)
+        f34 = _quantize_anatomy_val(raw[1], 0.0, 1.0, 1.0)
+        f45 = _quantize_anatomy_val(raw[2], 0.0, 1.0, 1.0)
+        return (s, f34, f45)
+    return (1.0, 1.0, 1.0)
+
+
 @dataclass
 class HandRequestData:
     hand: str
@@ -231,6 +259,7 @@ class HandRequestData:
     notes: list[list[float]]
     anchors: list[int] | None = None
     other_hand_notes: list[list[float]] | None = None
+    anatomy: tuple[float, float, float] = (1.0, 1.0, 1.0)
 
 
 def parse_hand_request(raw: Any) -> HandRequestData:
@@ -243,6 +272,7 @@ def parse_hand_request(raw: Any) -> HandRequestData:
             notes=list(raw.notes),
             anchors=list(raw.anchors) if raw.anchors is not None else None,
             other_hand_notes=list(raw.other_hand_notes) if raw.other_hand_notes is not None else None,
+            anatomy=normalize_anatomy(getattr(raw, "anatomy", None)),
         )
     if not isinstance(raw, dict):
         raise ValueError("Each hand entry must be a JSON object")
@@ -263,6 +293,7 @@ def parse_hand_request(raw: Any) -> HandRequestData:
         notes=notes,
         anchors=anchors if isinstance(anchors, list) else None,
         other_hand_notes=other_hand_notes if isinstance(other_hand_notes, list) else None,
+        anatomy=normalize_anatomy(raw.get("anatomy")),
     )
 
 
@@ -407,6 +438,7 @@ def _predict_full_sequence_onnx(
     tta: bool,
     window: int = DEFAULT_WINDOW,
     stride: int = DEFAULT_STRIDE,
+    anatomy: tuple[float, float, float] = (1.0, 1.0, 1.0),
 ) -> tuple[np.ndarray, np.ndarray]:
     """Sliding-window overlap-averaged ONNX inference matching PyTorch V2/V4 sequence inference."""
     n = len(enc["x"])
@@ -473,6 +505,8 @@ def _predict_full_sequence_onnx(
         if "held_u" in input_names:
             hu_s, hv_s, hw_s = _slice_edges_for_window(hu_e, hv_e, st, en)
             feeds["held_u"], feeds["held_v"], feeds["held_w"] = hu_s, hv_s, hw_s
+        if "anatomy" in input_names:
+            feeds["anatomy"] = np.array([anatomy], dtype=np.float32)
 
         h_out, lg_out = sess.run(None, feeds)
 
@@ -511,6 +545,7 @@ def _score_pairs_onnx(
     i_rel: np.ndarray,
     temp: float,
     pair_mode: str = "v2",
+    anatomy: tuple[float, float, float] = (1.0, 1.0, 1.0),
 ) -> tuple[np.ndarray | None, np.ndarray | None]:
     """Score voice and intra-chord pairs using legacy V2 or V4 physics pair ONNX graphs."""
     voice_u, voice_v = enc["voice_u"], enc["voice_v"]
@@ -520,31 +555,33 @@ def _score_pairs_onnx(
     if nv == 0 and ni == 0:
         return None, None
 
-    if pair_mode == "v4_physics":
+    if pair_mode in ("v4_physics", "v4_physics_anatomy"):
         pos = np.asarray(enc["pos"], dtype=np.float32)
         midis = np.asarray(enc["midis"], dtype=np.int64)
         blk = np.asarray(enc["x"][:, 1], dtype=np.float32)
         t_sec = np.asarray(enc["t_sec"], dtype=np.float32)
-        dur_sec = np.asarray(enc["dur_sec"], dtype=np.float32)
+        want_anat = pair_mode == "v4_physics_anatomy" or any(
+            inp.name == "anatomy" for inp in pair_sess.get_inputs()
+        )
 
         def _run_v4_edges(eu: np.ndarray, ev: np.ndarray, rel: np.ndarray, is_intra_val: float) -> np.ndarray:
-            lg = pair_sess.run(
-                None,
-                {
-                    "h_u": np.ascontiguousarray(h_np[eu], dtype=np.float32),
-                    "h_v": np.ascontiguousarray(h_np[ev], dtype=np.float32),
-                    "rel": np.ascontiguousarray(rel, dtype=np.float32),
-                    "pos_u": np.ascontiguousarray(pos[eu], dtype=np.float32),
-                    "pos_v": np.ascontiguousarray(pos[ev], dtype=np.float32),
-                    "midi_u": np.ascontiguousarray(midis[eu], dtype=np.int64),
-                    "midi_v": np.ascontiguousarray(midis[ev], dtype=np.int64),
-                    "blk_u": np.ascontiguousarray(blk[eu], dtype=np.float32),
-                    "blk_v": np.ascontiguousarray(blk[ev], dtype=np.float32),
-                    "t_u": np.ascontiguousarray(t_sec[eu], dtype=np.float32),
-                    "t_v": np.ascontiguousarray(t_sec[ev], dtype=np.float32),
-                    "is_intra": np.array([is_intra_val], dtype=np.float32),
-                },
-            )[0]
+            feeds: dict[str, np.ndarray] = {
+                "h_u": np.ascontiguousarray(h_np[eu], dtype=np.float32),
+                "h_v": np.ascontiguousarray(h_np[ev], dtype=np.float32),
+                "rel": np.ascontiguousarray(rel, dtype=np.float32),
+                "pos_u": np.ascontiguousarray(pos[eu], dtype=np.float32),
+                "pos_v": np.ascontiguousarray(pos[ev], dtype=np.float32),
+                "midi_u": np.ascontiguousarray(midis[eu], dtype=np.int64),
+                "midi_v": np.ascontiguousarray(midis[ev], dtype=np.int64),
+                "blk_u": np.ascontiguousarray(blk[eu], dtype=np.float32),
+                "blk_v": np.ascontiguousarray(blk[ev], dtype=np.float32),
+                "t_u": np.ascontiguousarray(t_sec[eu], dtype=np.float32),
+                "t_v": np.ascontiguousarray(t_sec[ev], dtype=np.float32),
+                "is_intra": np.array([is_intra_val], dtype=np.float32),
+            }
+            if want_anat:
+                feeds["anatomy"] = np.array([anatomy], dtype=np.float32)
+            lg = pair_sess.run(None, feeds)[0]
             return to_pmi_matrix_np(lg) / float(temp)
 
         vp = _run_v4_edges(voice_u, voice_v, v_rel, 0.0) if nv > 0 else None
@@ -683,7 +720,8 @@ class OnnxEnsembleServiceState:
 
         score_key, enc, anc_ord = self._get_or_encode(hand_req)
         anc_key = _sha_json(hand_req.anchors or [])
-        full_key = f"{score_key}:{anc_key}"
+        anat_key = _sha_json(list(hand_req.anatomy))
+        full_key = f"{score_key}:{anc_key}:{anat_key}"
 
         with self._lock:
             hit = self._pred_cache.get(full_key)
@@ -704,14 +742,18 @@ class OnnxEnsembleServiceState:
         for bb_sess, pr_sess, entry, w, temp in self.base_models:
             wn = w / w_sum
             m_tta = self.use_tta and bool(entry.get("use_tta_default", True))
-            h_np, lg_np = _predict_full_sequence_onnx(bb_sess, entry, enc, tta=m_tta)
+            h_np, lg_np = _predict_full_sequence_onnx(
+                bb_sess, entry, enc, tta=m_tta, anatomy=hand_req.anatomy
+            )
             scaled = lg_np / temp
             if ens_order == 2 and scaled.shape[-1] == 25:
                 scaled = lift_25_to_125_np(scaled)
             lg_total += wn * scaled
             if pr_sess is not None:
                 pmode = str(entry.get("pair_mode", "v2"))
-                vp, ip = _score_pairs_onnx(pr_sess, h_np, enc, v_rel, i_rel, temp, pair_mode=pmode)
+                vp, ip = _score_pairs_onnx(
+                    pr_sess, h_np, enc, v_rel, i_rel, temp, pair_mode=pmode, anatomy=hand_req.anatomy
+                )
                 if vp is not None:
                     vp_total += wn * vp
                 if ip is not None:
@@ -807,7 +849,9 @@ class OnnxEnsembleServiceState:
 
                 hs_per_hand: list[np.ndarray] = []
                 for h_item in active_hands:
-                    h_np, lg_np = _predict_full_sequence_onnx(bb_sess, entry, h_item["enc"], tta=m_tta)
+                    h_np, lg_np = _predict_full_sequence_onnx(
+                        bb_sess, entry, h_item["enc"], tta=m_tta, anatomy=h_item["req"].anatomy
+                    )
                     scaled = lg_np / temp
                     if ens_order == 2 and scaled.shape[-1] == 25:
                         scaled = lift_25_to_125_np(scaled)
@@ -833,6 +877,7 @@ class OnnxEnsembleServiceState:
                             h_item["i_rel"],
                             temp,
                             pair_mode=pmode,
+                            anatomy=h_item["req"].anatomy,
                         )
                         if vp is not None:
                             h_item["vp_total"] += wn * vp
@@ -977,7 +1022,8 @@ class EnsembleServiceState:
 
         score_key, enc, anc_ord = self._get_or_encode(hand_req)
         anc_key = _sha_json(hand_req.anchors or [])
-        full_key = f"{score_key}:{anc_key}"
+        anat_key = _sha_json(list(hand_req.anatomy))
+        full_key = f"{score_key}:{anc_key}:{anat_key}"
 
         with self._lock:
             hit = self._pred_cache.get(full_key)
@@ -1016,11 +1062,19 @@ class EnsembleServiceState:
                 nonlocal vp_total, ip_total
                 h_t = torch.from_numpy(h_np).to(self.device)
                 if isinstance(model, V4FingeringBase):
+                    supports_anat = bool(
+                        getattr(model, "use_anatomy_film", False) or getattr(model, "use_ulnar_trigram", False)
+                    )
+                    anat_t = (
+                        torch.tensor([hand_req.anatomy], dtype=torch.float32, device=self.device)
+                        if supports_anat
+                        else None
+                    )
                     if len(voice_u) > 0:
-                        vp = _score_v4_edges(model, model.voice_pair_head, h_t, bpos_t, bmid_t, bt_t, bdur_t, black_t, voice_u, voice_v, False, False, self.device)
+                        vp = _score_v4_edges(model, model.voice_pair_head, h_t, bpos_t, bmid_t, bt_t, bdur_t, black_t, voice_u, voice_v, False, False, self.device, anatomy_vec=anat_t)
                         vp_total += weight * (to_pmi_matrix_np(vp) / temp)
                     if len(intra_u) > 0:
-                        ip = _score_v4_edges(model, model.intra_pair_head, h_t, bpos_t, bmid_t, bt_t, bdur_t, black_t, intra_u, intra_v, True, False, self.device)
+                        ip = _score_v4_edges(model, model.intra_pair_head, h_t, bpos_t, bmid_t, bt_t, bdur_t, black_t, intra_u, intra_v, True, False, self.device, anatomy_vec=anat_t)
                         ip_total += weight * (to_pmi_matrix_np(ip) / temp)
                     return
                 if vu_t is not None and vv_t is not None and v_rel_t is not None:
@@ -1034,11 +1088,15 @@ class EnsembleServiceState:
             for model, w, temp in self.base_models:
                 wn = w / w_sum
                 if isinstance(model, V4FingeringBase):
+                    supports_anat = bool(
+                        getattr(model, "use_anatomy_film", False) or getattr(model, "use_ulnar_trigram", False)
+                    )
                     v4_out = predict_v4_sequence(
                         model, enc, self.device,
                         style_id=v4_style_id,
                         disentangle_hand_role=bool(getattr(model, "use_hand_role", True)),
                         tta_weight=0.0,
+                        anatomy_vec=(hand_req.anatomy if supports_anat else None),
                     )
                     h_np, lg_np = v4_out["h"], v4_out["crf_logits"]
                 else:
@@ -1169,6 +1227,7 @@ def create_app(model_dir: Path | None = None) -> Any:
         notes: list[list[float]]
         anchors: list[int] | None = None
         other_hand_notes: list[list[float]] | None = None
+        anatomy: dict[str, float] | list[float] | None = None
 
     class PredictRequest(BaseModel):
         hands: list[HandPredictRequest]

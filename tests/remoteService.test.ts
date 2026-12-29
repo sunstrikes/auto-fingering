@@ -8,7 +8,9 @@ import {
   clearRemotePriorCache,
   clearRemotePriorCacheAsync,
   fetchStructuredRemotePrior,
+  resolveQuantizedHandAnatomy,
 } from "../src/prior/remoteService";
+import { computePredictCacheKey } from "../server/fingeringProxy";
 import { IDBFactory } from "fake-indexeddb";
 import { handleWorkerRequestAsync } from "../src/workers/fingering.worker";
 
@@ -438,5 +440,95 @@ describe("remoteService structured prior client", () => {
     });
     const beat3Fingers = lhSlices[1].notes.map(n => res.fingerByNoteUid[n.noteUid]);
     expect(beat3Fingers).toEqual([4, 2, 1]);
+  });
+
+  it("quantizes per-hand anatomy to 0.05 steps, forwards it to /predict, and isolates client/proxy caches", async () => {
+    clearRemotePriorCache();
+    const doc = makeRemoteTestDoc();
+    const sentBodies: Array<{ hands: Array<{ hand: string; anatomy?: { spanScale: number; flex34: number; flex45: number } }> }> = [];
+
+    const mockFetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      sentBodies.push(JSON.parse(String(init?.body ?? "{}")));
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          hands: {
+            RH: {
+              unary: [[0, 0, 0, 0, 0], [0, 0, 0, 0, 0]],
+              marg_log_probs: [[0, 0, 0, 0, 0], [0, 0, 0, 0, 0]],
+              voice_pairs: [],
+              intra_pairs: [],
+            },
+            LH: {
+              unary: [[0, 0, 0, 0, 0], [0, 0, 0, 0, 0]],
+              marg_log_probs: [[0, 0, 0, 0, 0], [0, 0, 0, 0, 0]],
+              voice_pairs: [],
+              intra_pairs: [],
+            },
+          },
+          structured_weights: { unary: 1, transition: 0, intraChord: 0.25, chordTuple: 0, ergonomic: 0.008 },
+        }),
+      } as unknown as Response;
+    }) as unknown as typeof fetch;
+
+    // Standard profile omits anatomy and shares cache with undefined profile
+    expect(resolveQuantizedHandAnatomy(DEFAULT_HAND_SPAN_PROFILE, "RH")).toBeUndefined();
+    await fetchStructuredRemotePrior(doc.onsetSlices, { fetchFn: mockFetch });
+    await fetchStructuredRemotePrior(doc.onsetSlices, { fetchFn: mockFetch, profile: DEFAULT_HAND_SPAN_PROFILE });
+    expect(sentBodies).toHaveLength(1);
+    expect(sentBodies[0].hands.every(h => h.anatomy === undefined)).toBe(true);
+
+    // Custom unquantized profile rounds to 0.05 steps and hits a separate cache key
+    const customProfile = {
+      ...DEFAULT_HAND_SPAN_PROFILE,
+      preset: "S" as const,
+      ulnarPreset: "custom" as const,
+      ulnarByHand: {
+        RH: { flex34: 0.22, flex45: 0.33, source: "manual" as const },
+        LH: { flex34: 0.58, flex45: 0.71, source: "manual" as const },
+      },
+    };
+    expect(resolveQuantizedHandAnatomy(customProfile, "RH")).toEqual({
+      spanScale: 0.8,
+      flex34: 0.2,
+      flex45: 0.35,
+    });
+    expect(resolveQuantizedHandAnatomy(customProfile, "LH")).toEqual({
+      spanScale: 0.8,
+      flex34: 0.6,
+      flex45: 0.7,
+    });
+
+    await fetchStructuredRemotePrior(doc.onsetSlices, { fetchFn: mockFetch, profile: customProfile });
+    expect(sentBodies).toHaveLength(2);
+    const rhSent = sentBodies[1].hands.find(h => h.hand === "RH");
+    const lhSent = sentBodies[1].hands.find(h => h.hand === "LH");
+    expect(rhSent?.anatomy).toEqual({ spanScale: 0.8, flex34: 0.2, flex45: 0.35 });
+    expect(lhSent?.anatomy).toEqual({ spanScale: 0.8, flex34: 0.6, flex45: 0.7 });
+
+    // Slightly jittered values quantizing to identical 0.05 buckets hit client cache (0 extra fetch)
+    const jitteredSameBucket = {
+      ...customProfile,
+      ulnarByHand: {
+        RH: { flex34: 0.19, flex45: 0.34, source: "manual" as const },
+        LH: { flex34: 0.61, flex45: 0.69, source: "manual" as const },
+      },
+    };
+    await fetchStructuredRemotePrior(doc.onsetSlices, { fetchFn: mockFetch, profile: jitteredSameBucket });
+    expect(sentBodies).toHaveLength(2);
+
+    // Proxy cache key backward compatibility & isolation
+    const baseKey = computePredictCacheKey("fp-1", {
+      hands: [{ hand: "RH", sec: 0.001, notes: [[0, 480, 60]] }],
+    });
+    const stdAnatKey = computePredictCacheKey("fp-1", {
+      hands: [{ hand: "RH", sec: 0.001, notes: [[0, 480, 60]], anatomy: { spanScale: 1.0, flex34: 1.0, flex45: 1.0 } }],
+    });
+    const begAnatKey = computePredictCacheKey("fp-1", {
+      hands: [{ hand: "RH", sec: 0.001, notes: [[0, 480, 60]], anatomy: { spanScale: 1.0, flex34: 0.2, flex45: 0.3 } }],
+    });
+    expect(stdAnatKey).toBe(baseKey);
+    expect(begAnatKey).not.toBe(baseKey);
   });
 });

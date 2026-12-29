@@ -125,6 +125,7 @@ class MuJoCoHandSimulator:
                 ik_solver,
                 relevant_contacts,
                 cold_start_sec=sim_start if is_cold else None,
+                ulnar_profile=ulnar_profile,
             )
 
             dt = float(model.opt.timestep)

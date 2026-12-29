@@ -44,11 +44,18 @@ Switch models under Settings -> Fingering style. When the local high-accuracy se
 
 | Mode | Runtime | Details |
 | --- | --- | --- |
-| High-accuracy service (default) | On-demand local Python subprocess (`/api/fingering`) | V4.0 (`V4-PureReal4`) 4-model 3D-physics ensemble (2 HierarchicalSliceNoteNet + 1 HybridConformerGraph + 1 PhysicsSliceBiLSTM, embedded 28-DoF MuJoCo 1st/2nd-order physics & 2nd-order CRF, pure-real zero distillation); prefers lightweight ONNX Runtime, exits after inference, and caches results on disk |
+| High-accuracy service (default) | On-demand local Python subprocess (`/api/fingering`) | V4.5 (`V4.5-UlnarCond3`) 3-model anatomy-conditioned 3D-physics ensemble (HierarchicalSliceNoteNet + HybridConformerGraph + PhysicsSliceBiLSTM, embedded 28-DoF MuJoCo physics, 3x3 ulnar tendon-coupling atlas & `HandAnatomyFiLM`); prefers lightweight ONNX Runtime, exits after inference, and caches results on disk |
 | Sequence model | Browser Web Worker (~164 KiB) | Quantized BiLSTM + CRF; works offline with no backend |
 | Lightweight TCN | Browser Web Worker (~120 KiB) | Temporal convolutional network with a smaller footprint |
 | Lumikey | Browser Web Worker (~790 KiB) | Pretrained Transformer with finger history |
 | Classic | Browser Web Worker (0 bytes) | Ergonomic cost model, repeated-pattern folding, and constrained search |
+
+#### V4.5 (`V4.5-UlnarCond3`) anatomy-conditioned ulnar coupling & standard accuracy
+
+Building on the V4.0 3D-physics CRF architecture, V4.5 adds zero-centered `HandAnatomyFiLM`, a 3x3 2D bilinear MuJoCo ulnar tendon-coupling delta atlas (`mujoco_physics_atlas_ulnar.npz`), and a trigram ulnar oscillation strain channel trained via dual-track risk-window counterfactual distillation ([GitHub Release `weights-v4.5-onnx`](https://github.com/sunstrikes/auto-fingering/releases/tag/weights-v4.5-onnx) / [HuggingFace `strike333/auto-fingering-v2`](https://huggingface.co/strike333/auto-fingering-v2)). The studio adds beginner/developing/standard ulnar presets, a 30-second anchored MIDI calibration wizard, one-click standard-vs-guarded comparison, and 3D knuckle strain highlights:
+
+- **Zero standard-mode regression with a smaller bundle** (`anatomy=[1.0, 1.0, 1.0]`, 3 models / 76.5 MiB compressed ONNX vs V4.0's 4 models / 100 MiB): untouched `sequence-test.json` (54 pieces, 7,994 notes) reaches **`71.99%` marg / `71.25%` vit** (`+0.59 / +0.48 pp` over V4.0); untouched `test_v2.json` reaches **`72.32%` marg / `71.50%` vit** (`+0.58 / +0.40 pp`).
+- **Ulnar-Beginner 3D MuJoCo benchmark** (`flex34=0.20, flex45=0.30`): mean tendon energy drops from `0.1276` to **`0.0370` (-71.0%)**, high-strain slices drop from `14.5%` to **`5.1%`**, fast 3-4/4-5 oscillations drop from `14` to **`3`**, held ulnar locks drop to **`0`**, and gentle Beyer/Czerny 4th-finger retention stays at **`100.0%`**.
 
 #### V4.0 (`V4-PureReal4`) accuracy & physics improvements
 

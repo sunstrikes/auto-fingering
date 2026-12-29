@@ -59,7 +59,10 @@ import {
   formatMidiStatusLabel,
 } from "./components/PracticeSettingsModal";
 import { UlnarCalibrationModal } from "./components/UlnarCalibrationModal";
-import { resolveHandUlnarProfile } from "./domain/types";
+import {
+  ULNAR_FLEXIBILITY_PRESET_VALUES,
+  resolveHandUlnarProfile,
+} from "./domain/types";
 import { midiToPitchLabel } from "./solver/keyboard";
 import { compareStandardVsGuarded } from "./solver/ulnarCompare";
 import type { NoteDiffEntry } from "./store/useStudioStore";
@@ -1012,6 +1015,123 @@ export default function App({
               </button>
             </div>
           )}
+          {guided.studioMode === "free" &&
+            !compareStandardMode &&
+            waiting.ulnarTighteningSuggestion && (
+              <div
+                data-testid="ulnar-tightening-banner"
+                className="flex items-center justify-between gap-2 border-b border-rose-200 bg-rose-50 px-3 py-1.5 text-xs text-rose-950"
+              >
+                <span>{waiting.ulnarTighteningSuggestion.message}</span>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {handSpanProfile.ulnarPreset !== "beginner" && (
+                    <button
+                      type="button"
+                      data-testid="ulnar-tighten-apply-btn"
+                      onClick={() => {
+                        scoreCtrl.handleProfileChange({
+                          ...handSpanProfile,
+                          ulnarPreset: "beginner",
+                          ulnarByHand: {
+                            LH: { ...ULNAR_FLEXIBILITY_PRESET_VALUES.beginner, source: "preset" },
+                            RH: { ...ULNAR_FLEXIBILITY_PRESET_VALUES.beginner, source: "preset" },
+                          },
+                        });
+                        waiting.dismissUlnarSuggestion();
+                      }}
+                      className="rounded-md border border-rose-400 bg-white px-2 py-0.5 text-[11px] font-semibold text-rose-900 hover:bg-rose-100"
+                    >
+                      切换初学护手
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    data-testid="ulnar-tighten-calibrate-btn"
+                    onClick={() => {
+                      setCalibrationOpen(true);
+                      waiting.dismissUlnarSuggestion();
+                    }}
+                    className="rounded-md border border-rose-300 bg-white px-2 py-0.5 text-[11px] font-medium text-rose-800 hover:bg-rose-100"
+                  >
+                    MIDI 校准
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="ulnar-suggestion-dismiss-btn"
+                    onClick={waiting.dismissUlnarSuggestion}
+                    className="rounded-md px-1.5 py-0.5 text-[11px] text-rose-700 hover:bg-rose-100"
+                  >
+                    忽略
+                  </button>
+                </div>
+              </div>
+            )}
+          {guided.studioMode === "free" &&
+            !compareStandardMode &&
+            !waiting.ulnarTighteningSuggestion &&
+            waiting.ulnarUpgradeProposal && (
+              <div
+                data-testid="ulnar-upgrade-banner"
+                className="flex items-center justify-between gap-2 border-b border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs text-emerald-950"
+              >
+                <span>{waiting.ulnarUpgradeProposal.proposal.message}</span>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    type="button"
+                    data-testid="ulnar-upgrade-apply-btn"
+                    onClick={() => {
+                      const { hand, pair, proposal } = waiting.ulnarUpgradeProposal!;
+                      const currentLh = resolveHandUlnarProfile(handSpanProfile, "LH") ?? {
+                        flex34: 1.0,
+                        flex45: 1.0,
+                        source: "preset" as const,
+                      };
+                      const currentRh = resolveHandUlnarProfile(handSpanProfile, "RH") ?? {
+                        flex34: 1.0,
+                        flex45: 1.0,
+                        source: "preset" as const,
+                      };
+                      const target = hand === "LH" ? { ...currentLh } : { ...currentRh };
+                      if (pair === "3-4") target.flex34 = proposal.suggestedFlex;
+                      else target.flex45 = proposal.suggestedFlex;
+                      target.source = "manual";
+                      target.calibratedAt = nowMs();
+                      scoreCtrl.handleProfileChange({
+                        ...handSpanProfile,
+                        ulnarPreset: "custom",
+                        ulnarByHand: {
+                          LH: hand === "LH" ? target : currentLh,
+                          RH: hand === "RH" ? target : currentRh,
+                        },
+                      });
+                      waiting.dismissUlnarSuggestion();
+                    }}
+                    className="rounded-md border border-emerald-400 bg-white px-2 py-0.5 text-[11px] font-semibold text-emerald-900 hover:bg-emerald-100"
+                  >
+                    微调至 {waiting.ulnarUpgradeProposal.proposal.suggestedFlex.toFixed(2)}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="ulnar-upgrade-calibrate-btn"
+                    onClick={() => {
+                      setCalibrationOpen(true);
+                      waiting.dismissUlnarSuggestion();
+                    }}
+                    className="rounded-md border border-emerald-300 bg-white px-2 py-0.5 text-[11px] font-medium text-emerald-800 hover:bg-emerald-100"
+                  >
+                    10 秒 MIDI 复测
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="ulnar-suggestion-dismiss-btn"
+                    onClick={waiting.dismissUlnarSuggestion}
+                    className="rounded-md px-1.5 py-0.5 text-[11px] text-emerald-700 hover:bg-emerald-100"
+                  >
+                    暂不调整
+                  </button>
+                </div>
+              </div>
+            )}
           <ScoreViewer
             emptyState={
               <ScoreWelcome

@@ -81,6 +81,10 @@ def _slice_v4(enc: dict, start: int, end: int) -> dict:
             sub[f"{prefix}_v"] = np.zeros(0, dtype=np.int64)
     if "teacher_logits" in enc and enc["teacher_logits"] is not None:
         sub["teacher_logits"] = enc["teacher_logits"][start:end]
+    if "cf_q" in enc and enc["cf_q"] is not None:
+        sub["cf_q"] = enc["cf_q"][start:end]
+    if "anatomy" in enc and enc["anatomy"] is not None:
+        sub["anatomy"] = enc["anatomy"]
     if "other_x" in enc and enc["other_x"] is not None and len(enc["other_x"]) > 0:
         t0_s = float(sub["t_sec"][0])
         t1_s = float((sub["t_sec"] + sub["dur_sec"]).max())
@@ -110,6 +114,12 @@ def collate_v4(
     tempo_scales = torch.ones(B, dtype=torch.float32)
     style_ids = torch.zeros(B, dtype=torch.long)
     hand_signs = torch.ones(B, dtype=torch.long)
+    has_anatomy = any(it[0].get("anatomy") is not None for it in items)
+    anatomy_vec = torch.ones((B, 3), dtype=torch.float32) if has_anatomy else None
+    is_cf = torch.zeros(B, dtype=torch.bool) if has_anatomy else None
+    has_cf_q = any(it[0].get("cf_q") is not None for it in items)
+    cf_q = torch.zeros((B, T, 5), dtype=torch.float32) if has_cf_q else None
+    cf_q_mask = torch.zeros((B, T), dtype=torch.bool) if has_cf_q else None
 
     vb_l, vu_l, vv_l = [], [], []
     ib_l, iu_l, iv_l = [], [], []
@@ -161,6 +171,18 @@ def collate_v4(
         tempo_scales[b] = ts
         style_ids[b] = sid
         hand_signs[b] = 1 if int(enc.get("hand_sign", 1)) >= 0 else -1
+        if anatomy_vec is not None and is_cf is not None:
+            av = enc.get("anatomy")
+            if av is not None:
+                av_t = torch.as_tensor(av, dtype=torch.float32)
+                anatomy_vec[b] = av_t
+                if float(av_t[1]) < 0.999 or float(av_t[2]) < 0.999:
+                    is_cf[b] = True
+        if cf_q is not None and cf_q_mask is not None:
+            cq = enc.get("cf_q")
+            if cq is not None:
+                cf_q[b, :n] = torch.from_numpy(np.asarray(cq, dtype=np.float32))
+                cf_q_mask[b, :n] = True
 
         for prefix, bl, ul, vl in (
             ("voice", vb_l, vu_l, vv_l),
@@ -220,6 +242,12 @@ def collate_v4(
     if teacher_logits is not None:
         out["teacher_logits"] = teacher_logits
         out["distill_mask"] = distill_mask
+    if anatomy_vec is not None and is_cf is not None:
+        out["anatomy_vec"] = anatomy_vec
+        out["is_cf"] = is_cf
+    if cf_q is not None and cf_q_mask is not None:
+        out["cf_q"] = cf_q
+        out["cf_q_mask"] = cf_q_mask
     if other_x is not None:
         out["other_x"] = other_x
         out["other_pos"] = other_pos
@@ -270,6 +298,9 @@ def prepare_v4_windows(
     teacher_dict: dict[str, np.ndarray] | None = None,
     lh_weight: float = 1.0,
     max_hands_per_source: dict[str, int] | None = None,
+    ulnar_cf_pack: dict | None = None,
+    cf_prob: float = 0.50,
+    cf_weight: float = 0.85,
 ) -> list[tuple[dict, float, float, float, int]]:
     windows: list[tuple[dict, float, float, float, int]] = []
     s_noises = source_noises or {}
@@ -308,6 +339,8 @@ def prepare_v4_windows(
             raw_enc["held_u"] = hu
             raw_enc["held_v"] = hv
         enc = dict(raw_enc)
+        if ulnar_cf_pack is not None:
+            enc["anatomy"] = np.array([1.0, 1.0, 1.0], dtype=np.float32)
         if use_rev:
             t_lg = None
         if t_lg is not None and len(t_lg) == len(enc["x"]):
@@ -321,27 +354,62 @@ def prepare_v4_windows(
 
         has_lbl = (enc["y"] > 0).any()
         has_t = enc.get("teacher_logits") is not None
-        if not has_lbl and not has_t:
-            continue
+        if has_lbl or has_t:
+            if n <= window:
+                if enc.get("other_x") is not None and len(enc["other_x"]) > 0:
+                    t0_s = float(enc["t_sec"][0])
+                    t1_s = float((enc["t_sec"] + enc["dur_sec"]).max())
+                    enc.update(slice_other_hand_for_window(enc, t0_s, t1_s))
+                windows.append((enc, w_eff, noise, tempo_scale, style_id))
+            else:
+                offset = rng.randint(0, window - 1)
+                starts = list(range(offset, n - window + 1, window))
+                if not starts or starts[0] > 0:
+                    starts.insert(0, 0)
+                if starts[-1] + window < n:
+                    starts.append(n - window)
+                for st in starts:
+                    en = min(n, st + window)
+                    sub = _slice_v4(enc, st, en)
+                    if (sub["y"] > 0).any() or sub.get("teacher_logits") is not None:
+                        windows.append((sub, w_eff, noise, tempo_scale, style_id))
 
-        if n <= window:
-            if enc.get("other_x") is not None and len(enc["other_x"]) > 0:
-                t0_s = float(enc["t_sec"][0])
-                t1_s = float((enc["t_sec"] + enc["dur_sec"]).max())
-                enc.update(slice_other_hand_for_window(enc, t0_s, t1_s))
-            windows.append((enc, w_eff, noise, tempo_scale, style_id))
-        else:
-            offset = rng.randint(0, window - 1)
-            starts = list(range(offset, n - window + 1, window))
-            if not starts or starts[0] > 0:
-                starts.insert(0, 0)
-            if starts[-1] + window < n:
-                starts.append(n - window)
-            for st in starts:
-                en = min(n, st + window)
-                sub = _slice_v4(enc, st, en)
-                if (sub["y"] > 0).any() or sub.get("teacher_logits") is not None:
-                    windows.append((sub, w_eff, noise, tempo_scale, style_id))
+        # Counterfactual ulnar track (forward-time only, sampled from pre-decoded profiles)
+        if ulnar_cf_pack is not None and rng.random() < cf_prob:
+            cf_entry = ulnar_cf_pack["data"].get(name)
+            if cf_entry is not None:
+                orig_enc = item["orig"]
+                if "held_u" not in orig_enc:
+                    hu, hv = extract_held_edges(orig_enc["t_sec"], orig_enc["dur_sec"], orig_enc["slice_ids"])
+                    orig_enc["held_u"] = hu
+                    orig_enc["held_v"] = hv
+                profs = ulnar_cf_pack["profiles"]
+                pi = rng.randrange(len(profs))
+                if len(cf_entry["y"][pi]) == len(orig_enc["x"]):
+                    enc_cf = dict(orig_enc)
+                    enc_cf["y"] = cf_entry["y"][pi].astype(np.int64)
+                    enc_cf["cf_q"] = cf_entry["q"][pi].astype(np.float32)
+                    enc_cf["anatomy"] = np.asarray(profs[pi], dtype=np.float32)
+                    enc_cf.pop("teacher_logits", None)
+                    n_cf = len(enc_cf["x"])
+                    w_cf = w_eff * float(cf_weight)
+                    if n_cf <= window:
+                        if enc_cf.get("other_x") is not None and len(enc_cf["other_x"]) > 0:
+                            t0_s = float(enc_cf["t_sec"][0])
+                            t1_s = float((enc_cf["t_sec"] + enc_cf["dur_sec"]).max())
+                            enc_cf.update(slice_other_hand_for_window(enc_cf, t0_s, t1_s))
+                        windows.append((enc_cf, w_cf, clean_noise, 1.0, 0))
+                    else:
+                        offset = rng.randint(0, window - 1)
+                        starts = list(range(offset, n_cf - window + 1, window))
+                        if not starts or starts[0] > 0:
+                            starts.insert(0, 0)
+                        if starts[-1] + window < n_cf:
+                            starts.append(n_cf - window)
+                        for st in starts:
+                            en = min(n_cf, st + window)
+                            sub_cf = _slice_v4(enc_cf, st, en)
+                            windows.append((sub_cf, w_cf, clean_noise, 1.0, 0))
     rng.shuffle(windows)
     return windows
 
@@ -364,6 +432,8 @@ def compute_v4_loss(
     distill_weight: float = 0.0,
     distill_loss_type: str = "mse",
     distill_temp: float = 1.5,
+    cf_kl_weight: float = 0.35,
+    mono_reg_weight: float = 0.25,
     logit_l2: float = 5e-5,
     trigram_l2: float = 1e-3,
 ) -> tuple[torch.Tensor, dict[str, float]]:
@@ -379,6 +449,8 @@ def compute_v4_loss(
     bns = batch["noises"].to(device, non_blocking=True)
     bsid = batch["style_ids"].to(device, non_blocking=True)
     bhs = batch["hand_signs"].to(device, non_blocking=True)
+    b_anat = batch["anatomy_vec"].to(device, non_blocking=True) if "anatomy_vec" in batch else None
+    b_is_cf = batch["is_cf"].to(device, non_blocking=True) if "is_cf" in batch else None
     B = bx.shape[0]
 
     other_slices_t = None
@@ -467,6 +539,7 @@ def compute_v4_loss(
             style_ids=bsid,
             hand_role_ids=hand_role_ids,
             other_slices=(tuple(other_slices_t) if other_slices_t is not None else None),
+            anatomy_vec=b_anat,
             lengths=lengths_cpu,
             all_valid=all_valid,
         )
@@ -502,6 +575,7 @@ def compute_v4_loss(
                 bpos[eb, eu], bpos[eb, ev], bmid[eb, eu], bmid[eb, ev],
                 black[eb, eu], black[eb, ev], bt[eb, eu], bt[eb, ev],
                 dur_u=bdur[eb, eu], same_slice_mask=sm, held_overlap_mask=hm,
+                anatomy_vec=b_anat, batch_idx=eb,
             )
         with torch.amp.autocast(device.type, dtype=torch.bfloat16, enabled=use_amp):
             lg25 = head(h[eb, eu], h[eb, ev], rel, phi_phys=phi_e)
@@ -628,6 +702,84 @@ def compute_v4_loss(
             w_tok = bw[:, None] * d_mask.float()
             loss_distill = (d_tok * w_tok).sum() / w_tok.sum().clamp_min(1.0)
 
+    # 4b. Counterfactual soft marginal KL distillation (exact FB marginals from counterfactual teacher)
+    loss_cf_kl = crf_f.sum() * 0.0
+    if cf_kl_weight > 0 and "cf_q" in batch:
+        cq = batch["cf_q"].to(device, non_blocking=True).float()
+        cqm = batch["cf_q_mask"].to(device, non_blocking=True) & bval
+        if cqm.any():
+            if crf_f.shape[-1] == 125:
+                u_s = torch.logsumexp(crf_f.view(*crf_f.shape[:2], 5, 5, 5), dim=(2, 3))
+            else:
+                u_s = torch.logsumexp(crf_f.view(*crf_f.shape[:2], 5, 5), dim=2)
+            log_ps = F.log_softmax(u_s, dim=-1)
+            cq_safe = cq.clamp_min(1e-6)
+            cq_safe = cq_safe / cq_safe.sum(dim=-1, keepdim=True).clamp_min(1e-6)
+            kl_tok = (cq_safe * (cq_safe.log() - log_ps)).sum(dim=-1)
+            if slice_unary is not None:
+                log_su = F.log_softmax(slice_unary.float(), dim=-1)
+                kl_tok = 0.65 * kl_tok + 0.35 * (cq_safe * (cq_safe.log() - log_su)).sum(dim=-1)
+            w_tok = bw[:, None] * cqm.float()
+            loss_cf_kl = (kl_tok * w_tok).sum() / w_tok.sum().clamp_min(1.0)
+
+    # 4c. Physical monotonicity regularization (Plan §5.3):
+    # As flex decreases below 1.0, log-probability of over-limit 3-4/4-5 transitions & fast oscillations
+    # must be monotonically non-increasing relative to the standard [1.0, 1.0, 1.0] reference.
+    loss_mono = crf_f.sum() * 0.0
+    if (
+        mono_reg_weight > 0
+        and b_anat is not None
+        and b_is_cf is not None
+        and b_is_cf.any()
+        and model.physics_engine is not None
+    ):
+        cf_idx = torch.where(b_is_cf)[0]
+        guard_25, osc_125 = model.physics_engine.compute_ulnar_guardrail_energies(
+            bpos[cf_idx], bmid[cf_idx], black[cf_idx], bt[cf_idx], bdur[cf_idx], bsl[cf_idx], bval[cf_idx], b_anat[cf_idx]
+        )
+        m_g = (guard_25 > 0.5) & bval[cf_idx].unsqueeze(-1)
+        m_o = (osc_125 > 0.5) & bval[cf_idx].unsqueeze(-1)
+        if m_g.any() or m_o.any():
+            # Compute detached reference CRF potentials at standard anatomy [1.0, 1.0, 1.0]
+            # (fast: reuses same backbone inputs on the counterfactual subset only)
+            with torch.no_grad():
+                std_anat = torch.ones_like(b_anat[cf_idx])
+                # Map edge indices for subset cf_idx cleanly via simple lookup table
+                idx_map = torch.full((B,), -1, dtype=torch.long, device=device)
+                idx_map[cf_idx] = torch.arange(len(cf_idx), device=device)
+                vm_s = idx_map[vb] >= 0
+                hm_s = idx_map[hb] >= 0
+                lens_cf = lengths_cpu[cf_idx.cpu()] if lengths_cpu is not None else None
+                os_cf = tuple(t[cf_idx] for t in other_slices_t) if other_slices_t is not None else None
+                with torch.amp.autocast(device.type, dtype=torch.bfloat16, enabled=use_amp):
+                    out_std = model.forward_v4(
+                        bx[cf_idx], bpos[cf_idx], bmid[cf_idx], bt[cf_idx], bdur[cf_idx], bsl[cf_idx], bval[cf_idx],
+                        voice_edges=(idx_map[vb[vm_s]], vu[vm_s], vv[vm_s]),
+                        held_edges=(idx_map[hb[hm_s]], hu[hm_s], hv[hm_s]),
+                        style_ids=bsid[cf_idx],
+                        hand_role_ids=hand_role_ids[cf_idx],
+                        other_slices=os_cf,
+                        anatomy_vec=std_anat,
+                        lengths=lens_cf,
+                        all_valid=all_valid,
+                    )
+                crf_std = out_std["crf_logits"].float()
+            crf_cf = crf_f[cf_idx]
+            if crf_cf.shape[-1] == 125:
+                lp25_cf = F.log_softmax(torch.logsumexp(crf_cf.view(*crf_cf.shape[:2], 5, 5, 5), dim=2).reshape(*crf_cf.shape[:2], 25), dim=-1)
+                lp25_std = F.log_softmax(torch.logsumexp(crf_std.view(*crf_std.shape[:2], 5, 5, 5), dim=2).reshape(*crf_std.shape[:2], 25), dim=-1)
+            else:
+                lp25_cf = F.log_softmax(crf_cf, dim=-1)
+                lp25_std = F.log_softmax(crf_std, dim=-1)
+            if m_g.any():
+                viol_g = F.relu(lp25_cf - lp25_std + 0.05).pow(2)
+                loss_mono = loss_mono + viol_g[m_g].mean()
+            if m_o.any() and crf_cf.shape[-1] == 125:
+                lp125_cf = F.log_softmax(crf_cf, dim=-1)
+                lp125_std = F.log_softmax(crf_std, dim=-1)
+                viol_o = F.relu(lp125_cf - lp125_std + 0.05).pow(2)
+                loss_mono = loss_mono + viol_o[m_o].mean()
+
     # 5. Regularization
     reg = float(logit_l2) * crf_f.pow(2).mean() if logit_l2 > 0 else crf_f.sum() * 0.0
     if trigram_l2 > 0 and crf_f.shape[-1] == 125:
@@ -642,6 +794,8 @@ def compute_v4_loss(
         + held_pair_weight * loss_held
         + wrist_aux_weight * loss_wrist
         + distill_weight * loss_distill
+        + cf_kl_weight * loss_cf_kl
+        + mono_reg_weight * loss_mono
         + reg
     )
     info = {
@@ -650,6 +804,8 @@ def compute_v4_loss(
         "pair": float((loss_voice + loss_intra).detach().item()),
         "held": float(loss_held.detach().item()),
         "wrist": float(loss_wrist.detach().item()),
+        "cf_kl": float(loss_cf_kl.detach().item()),
+        "mono": float(loss_mono.detach().item()),
     }
     return total, info
 
@@ -663,6 +819,7 @@ def predict_v4_sequence(
     style_id: int = 2,
     disentangle_hand_role: bool = True,
     tta_weight: float = 0.0,
+    anatomy_vec: tuple[float, float, float] | None = None,
     max_chunk: int = 1024,
     overlap: int = 160,
 ) -> dict[str, np.ndarray]:
@@ -721,6 +878,11 @@ def predict_v4_sequence(
                 torch.ones((1, mo), dtype=torch.bool, device=device),
             )
 
+        anat_t = (
+            torch.tensor([anatomy_vec], dtype=torch.float32, device=device)
+            if anatomy_vec is not None
+            else None
+        )
         with torch.amp.autocast(device.type, dtype=torch.bfloat16, enabled=use_amp):
             o = model.forward_v4(
                 bx, bpos, bmid, bt, bdur, bsl, bval,
@@ -729,6 +891,7 @@ def predict_v4_sequence(
                 style_ids=sid_t,
                 hand_role_ids=rid_t,
                 other_slices=other_sl_t,
+                anatomy_vec=anat_t,
                 all_valid=True,
             )
         h_np = o["h"][0].float().cpu().numpy()
@@ -895,6 +1058,15 @@ def parse_args() -> argparse.Namespace:
     cli.add_argument("--use-chord-trigram", action="store_true")
     cli.add_argument("--use-wrist-feedback", action="store_true")
     cli.add_argument("--use-slice-argi", action="store_true")
+    cli.add_argument("--use-anatomy-film", action="store_true")
+    cli.add_argument("--use-ulnar-trigram", action="store_true")
+    cli.add_argument("--ulnar-cf-pt", type=Path, default=None, help="Offline counterfactual teacher .pt for dual-track ulnar training")
+    cli.add_argument("--cf-prob", type=float, default=0.50)
+    cli.add_argument("--cf-weight", type=float, default=0.85)
+    cli.add_argument("--cf-kl-weight", type=float, default=0.35)
+    cli.add_argument("--mono-reg-weight", type=float, default=0.25)
+    cli.add_argument("--init-from", type=Path, default=None, help="Warm-start checkpoint (supports zero-padded trigram expansion)")
+    cli.add_argument("--anatomy-lr-mult", type=float, default=1.0, help="LR multiplier for anatomy_film & physics potential modules")
     cli.add_argument("--other-slices-cache", type=Path, default=None)
     cli.add_argument("--wrist-vel-weight", type=float, default=0.5)
     cli.add_argument("--max-hands-per-source", type=str, nargs="*", default=None)
@@ -995,6 +1167,15 @@ def main() -> None:
             teacher_dict.update(part)
             print(f"Loaded {len(part)} teacher logits from {tp}", flush=True)
 
+    ulnar_cf_pack = None
+    if args.ulnar_cf_pt and args.ulnar_cf_pt.exists():
+        ulnar_cf_pack = torch.load(args.ulnar_cf_pt, map_location="cpu", weights_only=False)
+        print(
+            f"Loaded counterfactual ulnar teachers from {args.ulnar_cf_pt}: "
+            f"{len(ulnar_cf_pack['data']):,} hands x {len(ulnar_cf_pack['profiles'])} profiles",
+            flush=True,
+        )
+
     use_physics = not args.no_physics
     use_style_film = not args.no_style_film
     use_wrist_aux = not args.no_wrist_aux
@@ -1022,15 +1203,41 @@ def main() -> None:
         use_chord_trigram=args.use_chord_trigram,
         use_wrist_feedback=args.use_wrist_feedback,
         use_slice_argi=args.use_slice_argi,
+        use_anatomy_film=args.use_anatomy_film,
+        use_ulnar_trigram=args.use_ulnar_trigram,
     ).to(device)
+
+    if args.init_from is not None:
+        init_ck = torch.load(args.init_from, map_location="cpu", weights_only=False)
+        src_sd = init_ck["state_dict"]
+        dst_sd = model.state_dict()
+        loaded_n = 0
+        padded_keys = []
+        for k, v in src_sd.items():
+            if k not in dst_sd or k.startswith("physics_engine."):
+                continue
+            tgt = dst_sd[k]
+            if v.shape == tgt.shape:
+                dst_sd[k] = v.to(tgt.device, dtype=tgt.dtype)
+                loaded_n += 1
+            elif k.startswith("trigram_phys_pot.") and v.ndim == tgt.ndim and all(s <= t for s, t in zip(v.shape, tgt.shape)):
+                expanded = torch.zeros_like(tgt)
+                slices = tuple(slice(0, s) for s in v.shape)
+                expanded[slices] = v.to(tgt.device, dtype=tgt.dtype)
+                dst_sd[k] = expanded
+                padded_keys.append(k)
+                loaded_n += 1
+        model.load_state_dict(dst_sd, strict=True)
+        print(f"Warm-started {loaded_n} tensors from {args.init_from} (zero-padded: {padded_keys})", flush=True)
 
     n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     lbl_cnt = sum(int((it["orig"]["y"] > 0).sum()) for it in train_items)
     srcs = sorted({it["meta"].get("source") for it in train_items})
     print(
         f"[V4 {args.arch} d={args.d_model} L={args.n_layers} H={args.n_heads} params={n_params/1e6:.2f}M "
-        f"phys={use_physics} ctrig={args.use_chord_trigram} wfb={args.use_wrist_feedback}(vel={args.wrist_vel_weight}) "
-        f"argi={args.use_slice_argi} style={use_style_film} wrist={use_wrist_aux} slat={use_slice_lattice} dloss={args.distill_loss} "
+        f"phys={use_physics} ctrig={args.use_chord_trigram} anat={args.use_anatomy_film} utrig={args.use_ulnar_trigram} "
+        f"wfb={args.use_wrist_feedback}(vel={args.wrist_vel_weight}) argi={args.use_slice_argi} style={use_style_film} "
+        f"wrist={use_wrist_aux} slat={use_slice_lattice} dloss={args.distill_loss} "
         f"role={disentangle_hand_role} win={args.window} flip={args.flip_hand_p:.2f} seed={args.seed} gpu={args.gpu}] "
         f"hands={len(train_items)} labels={lbl_cnt:,} sources={srcs}",
         flush=True,
@@ -1040,12 +1247,26 @@ def main() -> None:
     for p in ema.parameters():
         p.requires_grad_(False)
 
-    decay_p = [p for p in model.parameters() if p.requires_grad and p.ndim >= 2]
-    nodecay_p = [p for p in model.parameters() if p.requires_grad and p.ndim < 2]
-    opt = torch.optim.AdamW(
-        [{"params": decay_p, "weight_decay": args.weight_decay}, {"params": nodecay_p, "weight_decay": 0.0}],
-        lr=args.lr,
-    )
+    anat_prefixes = ("anatomy_film.", "physics_pot.", "trigram_phys_pot.")
+    decay_base, nodecay_base, decay_anat, nodecay_anat = [], [], [], []
+    for name_p, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        is_anat_p = name_p.startswith(anat_prefixes)
+        if p.ndim >= 2:
+            (decay_anat if is_anat_p else decay_base).append(p)
+        else:
+            (nodecay_anat if is_anat_p else nodecay_base).append(p)
+    param_groups = []
+    if decay_base:
+        param_groups.append({"params": decay_base, "weight_decay": args.weight_decay, "lr_mult": 1.0})
+    if nodecay_base:
+        param_groups.append({"params": nodecay_base, "weight_decay": 0.0, "lr_mult": 1.0})
+    if decay_anat:
+        param_groups.append({"params": decay_anat, "weight_decay": args.weight_decay, "lr_mult": float(args.anatomy_lr_mult)})
+    if nodecay_anat:
+        param_groups.append({"params": nodecay_anat, "weight_decay": 0.0, "lr_mult": float(args.anatomy_lr_mult)})
+    opt = torch.optim.AdamW(param_groups, lr=args.lr)
     ema_pairs = list(zip(ema.parameters(), model.parameters()))
 
     best_score = -1e9
@@ -1078,6 +1299,9 @@ def main() -> None:
             teacher_dict=teacher_dict,
             lh_weight=args.lh_weight,
             max_hands_per_source=max_hands,
+            ulnar_cf_pack=ulnar_cf_pack,
+            cf_prob=args.cf_prob,
+            cf_weight=args.cf_weight,
         )
         steps_ep = max(1, (len(windows) + args.batch_size - 1) // args.batch_size)
         if est_total_steps == 0:
@@ -1085,7 +1309,7 @@ def main() -> None:
         warmup_steps = int(args.warmup_epochs * steps_ep)
 
         loss_acc = 0.0
-        comp_acc = {"crf": 0.0, "slice": 0.0, "pair": 0.0, "held": 0.0, "wrist": 0.0}
+        comp_acc = {"crf": 0.0, "slice": 0.0, "pair": 0.0, "held": 0.0, "wrist": 0.0, "cf_kl": 0.0, "mono": 0.0}
         steps = 0
         for batch in _iter_prefetched(windows, args.batch_size, pin_memory=(device.type == "cuda"), num_workers=args.num_workers):
             if global_step < warmup_steps and warmup_steps > 0:
@@ -1094,7 +1318,7 @@ def main() -> None:
                 prog = min(1.0, max(0.0, (global_step - warmup_steps) / float(max(1, est_total_steps - warmup_steps))))
                 lr_m = 0.04 + 0.96 * 0.5 * (1.0 + math.cos(math.pi * prog))
             for pg in opt.param_groups:
-                pg["lr"] = args.lr * lr_m
+                pg["lr"] = args.lr * lr_m * pg.get("lr_mult", 1.0)
 
             loss, info = compute_v4_loss(
                 model,
@@ -1113,6 +1337,8 @@ def main() -> None:
                 distill_weight=ep_dw,
                 distill_loss_type=args.distill_loss,
                 distill_temp=args.distill_temp,
+                cf_kl_weight=args.cf_kl_weight if ulnar_cf_pack is not None else 0.0,
+                mono_reg_weight=args.mono_reg_weight if ulnar_cf_pack is not None else 0.0,
             )
             opt.zero_grad(set_to_none=True)
             loss.backward()
@@ -1146,10 +1372,15 @@ def main() -> None:
 
         elapsed = time.time() - t0
         tag = "*" if is_best else " "
+        cf_str = (
+            f" cfkl={comp_acc['cf_kl']/max(1,steps):.3f} mono={comp_acc['mono']/max(1,steps):.4f}"
+            if ulnar_cf_pack is not None
+            else ""
+        )
         print(
             f"{tag} ep{ep:02d}/{args.epochs} ({elapsed:.0f}s) loss={loss_acc/max(1,steps):.4f} "
             f"[crf={comp_acc['crf']/max(1,steps):.3f} sl={comp_acc['slice']/max(1,steps):.3f} "
-            f"hld={comp_acc['held']/max(1,steps):.3f} wr={comp_acc['wrist']/max(1,steps):.3f}] | "
+            f"hld={comp_acc['held']/max(1,steps):.3f} wr={comp_acc['wrist']/max(1,steps):.3f}{cf_str}] | "
             f"dev: nll={m_dev['cal_nll']:.4f}(T={m_dev['temperature']:.2f}) marg={m_dev['cal_marg']:.2%} "
             f"vit={m_dev['raw_vit']:.2%} cv={m_dev['chord_viol_rate']:.2%} hs={m_dev['held_steal_rate']:.2%}{g_str}",
             flush=True,
@@ -1184,6 +1415,9 @@ def main() -> None:
                 "use_chord_trigram": bool(args.use_chord_trigram),
                 "use_wrist_feedback": bool(args.use_wrist_feedback),
                 "use_slice_argi": bool(args.use_slice_argi),
+                "use_anatomy_film": bool(args.use_anatomy_film),
+                "use_ulnar_trigram": bool(args.use_ulnar_trigram),
+                "supports_anatomy": bool(args.use_anatomy_film or args.use_ulnar_trigram),
                 "eval_style_id": args.eval_style_id if use_style_film else 0,
                 "eval_tta_weight": args.eval_tta_weight,
             },

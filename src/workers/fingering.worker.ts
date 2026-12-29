@@ -110,16 +110,19 @@ export async function handleWorkerRequestAsync(
         );
         const cachedPrior = await getCachedRemotePriorForScore(effectiveSlices, {
           ignoreExistingFingerings: req.ignoreExistingFingerings,
+          profile: req.profile,
         });
         const prior =
           cachedPrior ??
           (await fetchStructuredRemotePrior(effectiveSlices, {
             ignoreExistingFingerings: req.ignoreExistingFingerings,
+            profile: req.profile,
           }));
         return handleWorkerRequest(req, prior);
       }
       const prior = await fetchStructuredRemotePrior(req.onsetSlices, {
         ignoreExistingFingerings: req.ignoreExistingFingerings,
+        profile: req.profile,
       });
       return handleWorkerRequest(req, prior);
     }

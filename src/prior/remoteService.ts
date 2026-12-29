@@ -1,4 +1,11 @@
-import type { Finger, Hand, OnsetSlice } from "../domain/types";
+import {
+  resolveHandUlnarProfile,
+  type Finger,
+  type Hand,
+  type HandSpanProfile,
+  type OnsetSlice,
+} from "../domain/types";
+import { getSpanScale } from "../solver/keyboard";
 import {
   DEFAULT_PRIOR_PER_NOTE_CAP,
   type FingeringPrior,
@@ -39,12 +46,19 @@ interface RemotePredictResponse {
   elapsed_ms?: number;
 }
 
+export interface EncodedHandAnatomy {
+  spanScale: number;
+  flex34: number;
+  flex45: number;
+}
+
 interface EncodedHandPayload {
   hand: Hand;
   sec: number;
   notes: Array<[number, number, number]>;
   anchors: number[];
   noteUids: string[];
+  anatomy?: EncodedHandAnatomy;
 }
 
 interface PersistedRemotePriorRecord {
@@ -91,10 +105,29 @@ function estimateSecPerTick(slices: readonly OnsetSlice[]): number {
   return 1 / 960;
 }
 
+function quantize05(value: number, lo: number, hi: number): number {
+  const clamped = Math.max(lo, Math.min(hi, value));
+  return Number((Math.round(clamped * 20) / 20).toFixed(2));
+}
+
+export function resolveQuantizedHandAnatomy(
+  profile: HandSpanProfile | undefined,
+  hand: Hand
+): EncodedHandAnatomy | undefined {
+  if (!profile) return undefined;
+  const spanScale = quantize05(getSpanScale(profile), 0.7, 1.3);
+  const ulnar = resolveHandUlnarProfile(profile, hand);
+  const flex34 = ulnar ? quantize05(ulnar.flex34, 0.0, 1.0) : 1.0;
+  const flex45 = ulnar ? quantize05(ulnar.flex45, 0.0, 1.0) : 1.0;
+  if (spanScale === 1.0 && flex34 === 1.0 && flex45 === 1.0) return undefined;
+  return { spanScale, flex34, flex45 };
+}
+
 function encodeHandPayload(
   slices: readonly OnsetSlice[],
   hand: Hand,
-  ignoreExistingFingerings: boolean
+  ignoreExistingFingerings: boolean,
+  profile?: HandSpanProfile
 ): EncodedHandPayload | null {
   const handSlices = slices.filter(s => s.hand === hand);
   if (handSlices.length === 0) return null;
@@ -127,6 +160,7 @@ function encodeHandPayload(
 
   if (collected.length === 0) return null;
   collected.sort((a, b) => a.tick - b.tick || a.midi - b.midi);
+  const anatomy = resolveQuantizedHandAnatomy(profile, hand);
 
   return {
     hand,
@@ -134,6 +168,7 @@ function encodeHandPayload(
     notes: collected.map(c => [c.tick, c.dur, c.midi]),
     anchors: collected.map(c => c.anchor),
     noteUids: collected.map(c => c.uid),
+    ...(anatomy ? { anatomy } : {}),
   };
 }
 
@@ -143,7 +178,11 @@ function buildRequestKey(
 ): string {
   return JSON.stringify([
     endpointUrl,
-    payloads.map(p => [p.hand, Number(p.sec.toFixed(6)), p.notes, p.anchors]),
+    payloads.map(p =>
+      p.anatomy
+        ? [p.hand, Number(p.sec.toFixed(6)), p.notes, p.anchors, [p.anatomy.spanScale, p.anatomy.flex34, p.anatomy.flex45]]
+        : [p.hand, Number(p.sec.toFixed(6)), p.notes, p.anchors]
+    ),
   ]);
 }
 
@@ -153,7 +192,11 @@ function buildScoreKey(
 ): string {
   return JSON.stringify([
     endpointUrl,
-    payloads.map(p => [p.hand, Number(p.sec.toFixed(6)), p.notes]),
+    payloads.map(p =>
+      p.anatomy
+        ? [p.hand, Number(p.sec.toFixed(6)), p.notes, [p.anatomy.spanScale, p.anatomy.flex34, p.anatomy.flex45]]
+        : [p.hand, Number(p.sec.toFixed(6)), p.notes]
+    ),
   ]);
 }
 
@@ -488,12 +531,13 @@ export async function getCachedRemotePriorForScore(
   options?: {
     ignoreExistingFingerings?: boolean;
     baseUrl?: string;
+    profile?: HandSpanProfile;
   }
 ): Promise<FingeringPrior | null> {
   const ignore = Boolean(options?.ignoreExistingFingerings);
   const payloads: EncodedHandPayload[] = [];
-  const rh = encodeHandPayload(onsetSlices, "RH", ignore);
-  const lh = encodeHandPayload(onsetSlices, "LH", ignore);
+  const rh = encodeHandPayload(onsetSlices, "RH", ignore, options?.profile);
+  const lh = encodeHandPayload(onsetSlices, "LH", ignore, options?.profile);
   if (rh) payloads.push(rh);
   if (lh) payloads.push(lh);
   if (payloads.length === 0) return null;
@@ -521,12 +565,13 @@ export async function fetchStructuredRemotePrior(
     baseUrl?: string;
     fetchFn?: typeof fetch;
     bypassCache?: boolean;
+    profile?: HandSpanProfile;
   }
 ): Promise<FingeringPrior> {
   const ignore = Boolean(options?.ignoreExistingFingerings);
   const payloads: EncodedHandPayload[] = [];
-  const rh = encodeHandPayload(onsetSlices, "RH", ignore);
-  const lh = encodeHandPayload(onsetSlices, "LH", ignore);
+  const rh = encodeHandPayload(onsetSlices, "RH", ignore, options?.profile);
+  const lh = encodeHandPayload(onsetSlices, "LH", ignore, options?.profile);
   if (rh) payloads.push(rh);
   if (lh) payloads.push(lh);
 
@@ -567,6 +612,7 @@ export async function fetchStructuredRemotePrior(
       notes: p.notes,
       anchors: p.anchors,
       other_hand_notes: otherMap[p.hand],
+      ...(p.anatomy ? { anatomy: p.anatomy } : {}),
     })),
     ...(options?.bypassCache ? { bypass_cache: true } : {}),
   };

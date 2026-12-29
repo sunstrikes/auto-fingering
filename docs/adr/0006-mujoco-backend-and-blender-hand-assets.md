@@ -86,3 +86,8 @@ All frontend, Blender export, MuJoCo MJCF, and FastAPI code conforms to the froz
 - [ADR 0005: Simulate Both Hands and the Keys Together](0005-simulate-hands-and-keys.md)
 - [SPEC.md Section 5.2 and Section 7.5](../../SPEC.md)
 - [src/handSim/protocol.ts](../../src/handSim/protocol.ts) and [src/handSim/provider.ts](../../src/handSim/provider.ts)
+
+## Amendment (2026-12-29): Ulnar Tendon Coupling and Strain Highlight
+
+- **Parameterized Tendon Coupling on the Unchanged `M` Hand Model**: The MuJoCo Active-Set QP IK controller (`services/hand_physics/app/controller.py`) accepts an optional per-hand `ulnarProfile` (`flex34`, `flex45` in `[0, 1]`) and models 3-4 / 4-5 abduction resistance, asymmetric *juncturae tendinum* MCP extensor coupling, and PIP anti-cheat directly in joint space over the single-source `M`-hand geometry (`piano_hands_m.xml`). No separate hand meshes or morph targets are introduced. When `ulnarProfile` is omitted or equals standard `(1.0, 1.0)`, all coupling terms are skipped so standard-mode simulation remains bitwise invariant.
+- **Incremental Section 3 Joint Strain Highlight**: Each `HandSimFrame` may include optional per-hand `ulnarStrain: { LH: [s34, s45], RH: [s34, s45] }` normalized in `[0, 1]`. `ThreeHandOverlay` renders a localized warm-red joint highlight (`#ef4444` to `#f59e0b`) over the 3-4 and 4-5 knuckles when strain exceeds threshold, preserving the dual-color translucent hand style under standard mode (`strain = 0`) and degrading cleanly under `NullHandSimulationProvider` when the physics backend is offline.

@@ -1,7 +1,7 @@
-"""Download pre-trained auto-fingering V4.0 weights from GitHub Releases (ONNX lite) or HuggingFace Hub (.pt).
+"""Download pre-trained auto-fingering V4.5 weights from GitHub Releases (ONNX lite) or HuggingFace Hub (.pt).
 
 Default mode (`--source auto`):
-  1. Downloads the lightweight ONNX release bundle (`auto-fingering-v4.0-onnx.tar.gz`) from
+  1. Downloads the lightweight ONNX release bundle (`auto-fingering-v4.5-onnx.tar.gz`) from
      GitHub Releases using only the Python standard library (zero extra packages required),
      verifies its SHA-256 checksum if published alongside the asset, and extracts it into
      `<target-dir>/onnx/`.
@@ -10,7 +10,7 @@ Default mode (`--source auto`):
 
 Examples:
   python3 scripts/fingering/download_weights.py
-  python3 scripts/fingering/download_weights.py --source github-release --release-tag weights-v4.0-onnx
+  python3 scripts/fingering/download_weights.py --source github-release --release-tag weights-v4.5-onnx
   python3 scripts/fingering/download_weights.py --source huggingface --target-dir models/local-service
 """
 
@@ -29,8 +29,8 @@ import urllib.request
 from pathlib import Path
 
 DEFAULT_GITHUB_REPO = "sunstrikes/auto-fingering"
-DEFAULT_RELEASE_TAG = "weights-v4.0-onnx"
-DEFAULT_ASSET_NAME = "auto-fingering-v4.0-onnx.tar.gz"
+DEFAULT_RELEASE_TAG = "weights-v4.5-onnx"
+DEFAULT_ASSET_NAME = "auto-fingering-v4.5-onnx.tar.gz"
 DEFAULT_HF_REPO = "strike333/auto-fingering-v2"
 
 

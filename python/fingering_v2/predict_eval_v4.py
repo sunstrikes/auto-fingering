@@ -67,6 +67,8 @@ def load_v4_or_legacy(path: Path, device: torch.device) -> tuple[torch.nn.Module
             use_chord_trigram=cfg.get("use_chord_trigram", False),
             use_wrist_feedback=cfg.get("use_wrist_feedback", False),
             use_slice_argi=cfg.get("use_slice_argi", False),
+            use_anatomy_film=cfg.get("use_anatomy_film", False),
+            use_ulnar_trigram=cfg.get("use_ulnar_trigram", False),
         ).to(device)
         missing, unexpected = m.load_state_dict(ckpt["state_dict"], strict=False)
         bad_missing = [k for k in missing if not k.startswith("physics_engine.")]
@@ -93,6 +95,7 @@ def _score_v4_edges(
     is_same_sl: bool,
     is_held: bool,
     device: torch.device,
+    anatomy_vec: torch.Tensor | None = None,
 ) -> np.ndarray:
     if len(eu_np) == 0:
         return np.zeros((0, 25), dtype=np.float64)
@@ -108,6 +111,7 @@ def _score_v4_edges(
         phi_e = model.physics_engine.compute_pair_physics(
             bpos[eu], bpos[ev], bmid[eu], bmid[ev], black_t[eu], black_t[ev], bt[eu], bt[ev],
             dur_u=bdur[eu], same_slice_mask=sm, held_overlap_mask=hm,
+            anatomy_vec=anatomy_vec,
         )
     lg = head(h_t[eu], h_t[ev], rel, phi_phys=phi_e).float().cpu().numpy()
     return lg.astype(np.float64)
@@ -241,6 +245,7 @@ def stage1_compute_potentials(
     *,
     style_id_override: int | None = None,
     tta_weight_override: float | None = None,
+    anatomy_vec: tuple[float, float, float] | None = None,
 ) -> dict:
     enc = encode_sequence(example)
     hu, hv = extract_held_edges(enc["t_sec"], enc["dur_sec"], enc["slice_ids"])
@@ -275,15 +280,23 @@ def stage1_compute_potentials(
             sid = style_id_override if style_id_override is not None else int(cfg.get("eval_style_id", 2))
             tw = tta_weight_override if tta_weight_override is not None else float(cfg.get("eval_tta_weight", 0.0))
             dis_role = bool(cfg.get("disentangle_hand_role", True))
+            supports_anat = bool(cfg.get("use_anatomy_film", False) or cfg.get("use_ulnar_trigram", False))
+            anat_arg = anatomy_vec if supports_anat else None
+            anat_t = (
+                torch.tensor([anat_arg], dtype=torch.float32, device=device)
+                if anat_arg is not None
+                else None
+            )
             out = predict_v4_sequence(
-                m, enc, device, style_id=sid, disentangle_hand_role=dis_role, tta_weight=tw
+                m, enc, device, style_id=sid, disentangle_hand_role=dis_role, tta_weight=tw,
+                anatomy_vec=anat_arg,
             )
             h_np = out["h"]
             lg_np = out["crf_logits"]
             h_t = torch.from_numpy(h_np).to(device)
-            vp_raw = _score_v4_edges(m, m.voice_pair_head, h_t, bpos, bmid, bt, bdur, black_t, voice_u, voice_v, False, False, device) / temp
-            ip_raw = _score_v4_edges(m, m.intra_pair_head, h_t, bpos, bmid, bt, bdur, black_t, intra_u, intra_v, True, False, device) / temp
-            hp_raw = _score_v4_edges(m, m.held_pair_head, h_t, bpos, bmid, bt, bdur, black_t, held_u, held_v, False, True, device) / temp
+            vp_raw = _score_v4_edges(m, m.voice_pair_head, h_t, bpos, bmid, bt, bdur, black_t, voice_u, voice_v, False, False, device, anatomy_vec=anat_t) / temp
+            ip_raw = _score_v4_edges(m, m.intra_pair_head, h_t, bpos, bmid, bt, bdur, black_t, intra_u, intra_v, True, False, device, anatomy_vec=anat_t) / temp
+            hp_raw = _score_v4_edges(m, m.held_pair_head, h_t, bpos, bmid, bt, bdur, black_t, held_u, held_v, False, True, device, anatomy_vec=anat_t) / temp
             vp_pmi_total += wn * to_pmi_matrix_np(vp_raw)
             ip_pmi_total += wn * to_pmi_matrix_np(ip_raw)
             hp_pmi_total += wn * to_pmi_matrix_np(hp_raw)
@@ -453,9 +466,15 @@ def predict_v4_ensemble(
     lattice_blend: float = 0.0,
     held_mf_alpha: float = 0.0,
     motif_pool: float = 0.0,
+    anatomy_vec: tuple[float, float, float] | None = None,
 ) -> dict:
     st = stage1_compute_potentials(
-        models, example, device, style_id_override=style_id_override, tta_weight_override=tta_weight_override
+        models,
+        example,
+        device,
+        style_id_override=style_id_override,
+        tta_weight_override=tta_weight_override,
+        anatomy_vec=anatomy_vec,
     )
     return decode_and_package_v4(
         example, st, anchors=anchors, lattice_blend=lattice_blend, held_mf_alpha=held_mf_alpha, motif_pool=motif_pool
@@ -470,6 +489,7 @@ def main() -> None:
     cli.add_argument("--temps", type=float, nargs="*", default=None)
     cli.add_argument("--style-id", type=int, default=None)
     cli.add_argument("--tta-weight", type=float, default=None)
+    cli.add_argument("--anatomy", type=float, nargs=3, default=None, metavar=("SPAN", "FLEX34", "FLEX45"))
     cli.add_argument("--lattice-blend", type=float, default=0.0)
     cli.add_argument("--held-mf-alpha", type=float, default=0.0)
     cli.add_argument("--motif-pool", type=float, default=0.0)
@@ -495,6 +515,7 @@ def main() -> None:
         s2_model, _ = load_stage2_refiner(args.stage2_refiner, device)
 
     rows = json.loads(args.data_json.read_bytes())
+    anat_tuple = tuple(float(v) for v in args.anatomy) if args.anatomy is not None else None
     states: list[dict] = []
     s1_probs_by_key: dict[tuple[str, str], tuple[np.ndarray, dict]] = {}
     for row in rows:
@@ -504,6 +525,7 @@ def main() -> None:
             device,
             style_id_override=args.style_id,
             tta_weight_override=args.tta_weight,
+            anatomy_vec=anat_tuple,
         )
         states.append(st)
         if s2_model is not None:

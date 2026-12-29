@@ -21,7 +21,7 @@ WEB_PORT="${WEB_PORT:-}"
 FINGERING_HOST="${FINGERING_HOST:-127.0.0.1}"
 FINGERING_PORT="${FINGERING_PORT:-8765}"
 PHYSICS_HOST="${PHYSICS_HOST:-${HAND_PHYSICS_HOST:-127.0.0.1}}"
-PHYSICS_PORT="${PHYSICS_PORT:-${HAND_PHYSICS_PORT:-8766}}"
+PHYSICS_PORT="${PHYSICS_PORT:-${HAND_PHYSICS_PORT:-5173}}"
 MODEL_DIR="${FINGERING_MODEL_DIR:-$ROOT_DIR/models/local-service}"
 FINGERING_CACHE_DIR="${FINGERING_CACHE_DIR:-$ROOT_DIR/uploaded-scores/.fingering-cache}"
 
@@ -31,8 +31,8 @@ PHYSICS_PYTHON="${PHYSICS_PYTHON:-}"
 ENABLE_FINGERING="${ENABLE_FINGERING:-1}"
 ENABLE_PHYSICS="${ENABLE_PHYSICS:-1}"
 AUTO_DOWNLOAD_WEIGHTS="${AUTO_DOWNLOAD_WEIGHTS:-1}"
-# 与 scripts/fingering/download_weights.py 的 DEFAULT_RELEASE_TAG (weights-v4.0-onnx) 对应
-REQUIRED_WEIGHTS_VERSION="${FINGERING_WEIGHTS_VERSION:-v4.0}"
+# 与 scripts/fingering/download_weights.py 的 DEFAULT_RELEASE_TAG (weights-v4.5-onnx) 对应
+REQUIRED_WEIGHTS_VERSION="${FINGERING_WEIGHTS_VERSION:-v4.5}"
 AUTO_PORT="${AUTO_PORT:-0}"
 LOG_DIR="${LOG_DIR:-${TMPDIR:-/tmp}/auto-fingering}"
 VERBOSE="${VERBOSE:-0}"
@@ -277,9 +277,9 @@ fi
 
 if [[ "$WEB_PORT_EXPLICIT" -eq 0 ]]; then
   if [[ "$APP_MODE" == "preview" ]]; then
-    WEB_PORT=4173
+    WEB_PORT=8179
   else
-    WEB_PORT=5173
+    WEB_PORT=8179
   fi
 fi
 
@@ -377,7 +377,20 @@ for (const entry of found.data.models) {
   }
 }
 const version = String(found.data.version || "");
-if (expectedVersion && version !== expectedVersion) {
+function parseSemver(v) {
+  const m = /^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?/.exec(String(v || "").trim());
+  return m ? [Number(m[1]), Number(m[2] || 0), Number(m[3] || 0)] : null;
+}
+function isVersionOlder(actual, expected) {
+  const a = parseSemver(actual);
+  const e = parseSemver(expected);
+  if (!a || !e) return actual !== expected;
+  for (let i = 0; i < 3; i++) {
+    if (a[i] !== e[i]) return a[i] < e[i];
+  }
+  return false;
+}
+if (expectedVersion && isVersionOlder(version, expectedVersion)) {
   process.stdout.write(`stale|${found.manifestPath}|${version}\n`);
   process.exit(0);
 }

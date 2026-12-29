@@ -34,7 +34,8 @@ from torch.nn import functional as F
 
 ROOT = Path(__file__).resolve().parents[2]
 V2_PY_DIR = ROOT / "python" / "fingering_v2"
-if str(V2_PY_DIR) not in sys.path:
+if sys.path[:1] != [str(V2_PY_DIR)]:
+    sys.path = [p for p in sys.path if p != str(V2_PY_DIR)]
     sys.path.insert(0, str(V2_PY_DIR))
 
 from crf_np import extract_held_edges_np  # noqa: E402
@@ -317,6 +318,7 @@ def _compute_step_transition_physics_onnx(
     t_sec: torch.Tensor,
     dur_sec: torch.Tensor,
     slice_ids: torch.Tensor,
+    anatomy_vec: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """ONNX-safe dynamic-T >= 1 equivalent of `BiomechanicalPhysicsEngine.compute_step_transition_physics`."""
     T = pos.shape[1]
@@ -335,6 +337,7 @@ def _compute_step_transition_physics_onnx(
         t_sec[:, idx],
         dur_u=dur_sec[:, prev_i],
         same_slice_mask=same_sl,
+        anatomy_vec=anatomy_vec,
     )
     return step_phys * has_prev[None, :, None, None]
 
@@ -346,6 +349,9 @@ def _compute_trigram_physics_onnx(
     black: torch.Tensor,
     t_sec: torch.Tensor,
     slice_ids: torch.Tensor,
+    include_chord: bool = False,
+    anatomy_vec: torch.Tensor | None = None,
+    include_ulnar_osc: bool = False,
 ) -> torch.Tensor:
     """ONNX-safe dynamic-T >= 1 equivalent of `BiomechanicalPhysicsEngine.compute_trigram_physics`."""
     T = pos.shape[1]
@@ -353,8 +359,9 @@ def _compute_trigram_physics_onnx(
     i0 = (idx - 2).clamp_min(0)
     i1 = (idx - 1).clamp_min(0)
     i2 = idx
+    v3 = (idx >= 2).unsqueeze(0)
     seq3 = (
-        (idx >= 2).unsqueeze(0)
+        v3
         & (slice_ids[:, i2] > slice_ids[:, i1])
         & (slice_ids[:, i1] > slice_ids[:, i0])
     ).to(pos.dtype)
@@ -403,11 +410,55 @@ def _compute_trigram_physics_onnx(
     is_rep3 = ((m0 == m1) & (m1 == m2) & (dt1 < 0.35) & (dt2 < 0.35)).to(pos.dtype)
     rep3_rot = is_rep3 * engine.trig_rep_rot_125.view(1, 1, 125)
 
-    feat = torch.stack(
-        [acc_x, acc_y, dyn_acc, smooth_scale, zigzag_pen, alberti_consist, rep3_rot],
-        dim=-1,
-    )
-    return feat * seq3[:, :, None, None]
+    base_feats = [
+        acc_x * seq3[:, :, None],
+        acc_y * seq3[:, :, None],
+        dyn_acc * seq3[:, :, None],
+        smooth_scale * seq3[:, :, None],
+        zigzag_pen * seq3[:, :, None],
+        alberti_consist * seq3[:, :, None],
+        rep3_rot * seq3[:, :, None],
+    ]
+    if include_chord:
+        c_in = (v3 & (slice_ids[:, i1] == slice_ids[:, i0]) & (slice_ids[:, i2] > slice_ids[:, i1])).to(pos.dtype)
+        c_out = (v3 & (slice_ids[:, i1] > slice_ids[:, i0]) & (slice_ids[:, i2] == slice_ids[:, i1])).to(pos.dtype)
+        ab_inc = engine.trig_ab_inc_125.view(1, 1, 125)
+        bc_inc = engine.trig_bc_inc_125.view(1, 1, 125)
+        coh_in = c_in.unsqueeze(-1) * ab_inc * ((wx1 - wx0).abs() / 4.0).clamp(0.0, 4.0)
+        coh_out = c_out.unsqueeze(-1) * bc_inc * ((wx2 - wx1).abs() / 4.0).clamp(0.0, 4.0)
+        w_prev_mid = 0.5 * (wx0 + wx1)
+        w_curr_mid = 0.5 * (wx1 + wx2)
+        shift_in = c_in.unsqueeze(-1) * ab_inc * ((wx2 - w_prev_mid).abs() / (dt2 + 0.08) / 15.0).clamp(0.0, 4.0)
+        shift_out = c_out.unsqueeze(-1) * bc_inc * ((w_curr_mid - wx0).abs() / (dt1 + 0.08) / 15.0).clamp(0.0, 4.0)
+        dp02 = (pos[:, i2] - pos[:, i0]).abs().unsqueeze(-1)
+        is_step_voice = (dp02 <= 6.0).to(pos.dtype)
+        voice_smooth = (c_in.unsqueeze(-1) * ab_inc + c_out.unsqueeze(-1) * bc_inc) * is_step_voice * (
+            (wx2 - wx0).abs() / 4.0
+        ).clamp(0.0, 4.0)
+        base_feats.extend([coh_in + coh_out, shift_in + shift_out, voice_smooth])
+
+    if include_ulnar_osc:
+        if anatomy_vec is not None:
+            av = anatomy_vec.float()
+            s34 = (1.0 - av[:, 1].clamp(0.0, 1.0)).view(-1, 1, 1)
+            s45 = (1.0 - av[:, 2].clamp(0.0, 1.0)).view(-1, 1, 1)
+            s35 = 0.6 * s34 + 0.4 * s45
+            dt_win = (t_sec[:, i2] - t_sec[:, i0]).clamp_min(0.05).unsqueeze(-1)
+            osc_decay = F.relu((0.70 - dt_win) / 0.70) / (dt_win + 0.12)
+            roll_decay = F.relu((0.32 - dt_win) / 0.32)
+            ulnar_osc = (
+                (
+                    0.65 * s34 * engine.trig_osc34_125.view(1, 1, 125)
+                    + 0.50 * s45 * engine.trig_osc45_125.view(1, 1, 125)
+                )
+                * osc_decay
+                + 0.25 * s35 * engine.trig_roll345_125.view(1, 1, 125) * roll_decay
+            ).clamp(0.0, 6.0) * seq3[:, :, None]
+        else:
+            ulnar_osc = torch.zeros_like(acc_x)
+        base_feats.append(ulnar_osc)
+
+    return torch.stack(base_feats, dim=-1)
 
 
 def _intra_chord_attn_onnx(
@@ -663,12 +714,16 @@ def _conformer_block_onnx(
 
 
 class V4PhysicsHeadOnnxMixin(nn.Module):
-    """Shared V4 StyleHandFiLM + 1st/2nd-order 3D MuJoCo Physics CRF head for ONNX export."""
+    """Shared V4 StyleHandFiLM + HandAnatomyFiLM + 1st/2nd-order 3D MuJoCo Physics CRF head for ONNX export."""
 
     def _init_v4_head(self, model: V4FingeringBase, fixed_style_id: int = 0) -> None:
         self.style_film = model.style_film
+        self.anatomy_film = getattr(model, "anatomy_film", None)
         self.use_style_film = bool(model.use_style_film)
         self.use_hand_role = bool(model.use_hand_role)
+        self.use_chord_trigram = bool(getattr(model, "use_chord_trigram", False))
+        self.use_ulnar_trigram = bool(getattr(model, "use_ulnar_trigram", False))
+        self.supports_anatomy = bool(getattr(model, "use_anatomy_film", False) or self.use_ulnar_trigram)
         self.heads = model.heads
         self.physics_engine = model.physics_engine
         self.physics_pot = model.physics_pot
@@ -687,17 +742,20 @@ class V4PhysicsHeadOnnxMixin(nn.Module):
         dur_sec: torch.Tensor,
         slice_ids: torch.Tensor,
         hand_role_id: torch.Tensor,
+        anatomy: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if self.style_film is not None:
             sid = self.fixed_style_id if self.use_style_film else torch.zeros_like(hand_role_id)
             rid = hand_role_id if self.use_hand_role else torch.zeros_like(hand_role_id)
             h = self.style_film(h, style_ids=sid, hand_role_ids=rid)
+        if self.anatomy_film is not None and anatomy is not None:
+            h = self.anatomy_film(h, anatomy_vec=anatomy)
 
         crf_logits = self.heads.forward_crf(h)
         if self.physics_pot is not None and self.physics_engine is not None:
-            phi_unary = self.physics_engine.compute_unary_physics(x, black)
+            phi_unary = self.physics_engine.compute_unary_physics(x, black, anatomy_vec=anatomy)
             phi_trans = _compute_step_transition_physics_onnx(
-                self.physics_engine, pos, midis, black, t_sec, dur_sec, slice_ids
+                self.physics_engine, pos, midis, black, t_sec, dur_sec, slice_ids, anatomy_vec=anatomy
             )
             phys_25 = self.physics_pot(h, phi_unary, phi_trans)
             if self.same_slice_barrier > 0.0:
@@ -710,7 +768,15 @@ class V4PhysicsHeadOnnxMixin(nn.Module):
                 crf_logits = crf_logits + phys_lifted
                 if self.trigram_phys_pot is not None:
                     phi_trig = _compute_trigram_physics_onnx(
-                        self.physics_engine, pos, midis, black, t_sec, slice_ids
+                        self.physics_engine,
+                        pos,
+                        midis,
+                        black,
+                        t_sec,
+                        slice_ids,
+                        include_chord=self.use_chord_trigram,
+                        anatomy_vec=anatomy,
+                        include_ulnar_osc=self.use_ulnar_trigram,
                     )
                     crf_logits = crf_logits + self.trigram_phys_pot(h, phi_trig)
             else:
@@ -736,13 +802,14 @@ class V4PhysicsSliceBiLSTMOnnxWrapper(V4PhysicsHeadOnnxMixin):
         dur_sec: torch.Tensor,
         slice_ids: torch.Tensor,
         hand_role_id: torch.Tensor,
+        anatomy: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         B, T, _ = x.shape
         h, _ = self.lstm(x)
         valid = torch.ones((B, T), dtype=torch.bool, device=x.device)
         h = h + self.slice_context(h, slice_ids, valid)
         black = x[:, :, 1]
-        return self._apply_v4_head(h, x, pos, midis, black, t_sec, dur_sec, slice_ids, hand_role_id)
+        return self._apply_v4_head(h, x, pos, midis, black, t_sec, dur_sec, slice_ids, hand_role_id, anatomy=anatomy)
 
 
 class V4HierarchicalSliceNoteOnnxWrapper(V4PhysicsHeadOnnxMixin):
@@ -777,6 +844,7 @@ class V4HierarchicalSliceNoteOnnxWrapper(V4PhysicsHeadOnnxMixin):
         held_u: torch.Tensor,
         held_v: torch.Tensor,
         held_w: torch.Tensor,
+        anatomy: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         black = x[:, :, 1]
         h = _bilstm_block_onnx(self.note_stem, self.in_proj(x))
@@ -802,7 +870,7 @@ class V4HierarchicalSliceNoteOnnxWrapper(V4PhysicsHeadOnnxMixin):
                 voice_u, voice_v, voice_w, held_u, held_v, held_w,
             )
         h = self.final_norm(h)
-        return self._apply_v4_head(h, x, pos, midis, black, t_sec, dur_sec, slice_ids, hand_role_id)
+        return self._apply_v4_head(h, x, pos, midis, black, t_sec, dur_sec, slice_ids, hand_role_id, anatomy=anatomy)
 
 
 class V4HybridConformerGraphOnnxWrapper(V4PhysicsHeadOnnxMixin):
@@ -836,6 +904,7 @@ class V4HybridConformerGraphOnnxWrapper(V4PhysicsHeadOnnxMixin):
         held_u: torch.Tensor,
         held_v: torch.Tensor,
         held_w: torch.Tensor,
+        anatomy: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         T = x.shape[1]
         black = x[:, :, 1]
@@ -874,7 +943,7 @@ class V4HybridConformerGraphOnnxWrapper(V4PhysicsHeadOnnxMixin):
                     voice_u, voice_v, voice_w, held_u, held_v, held_w,
                 )
         h = self.final_norm(h)
-        return self._apply_v4_head(h, x, pos, midis, black, t_sec, dur_sec, slice_ids, hand_role_id)
+        return self._apply_v4_head(h, x, pos, midis, black, t_sec, dur_sec, slice_ids, hand_role_id, anatomy=anatomy)
 
 
 class V4PhysicsPairHeadOnnxWrapper(nn.Module):
@@ -900,6 +969,7 @@ class V4PhysicsPairHeadOnnxWrapper(nn.Module):
         t_u: torch.Tensor,
         t_v: torch.Tensor,
         is_intra: torch.Tensor,
+        anatomy: torch.Tensor | None = None,
     ) -> torch.Tensor:
         phi = None
         if self.physics_engine is not None:
@@ -908,6 +978,7 @@ class V4PhysicsPairHeadOnnxWrapper(nn.Module):
             phi = self.physics_engine.compute_pair_physics(
                 pos_u, pos_v, midi_u, midi_v, blk_u, blk_v, t_u, t_v,
                 dur_u=None, same_slice_mask=sm, held_overlap_mask=hm,
+                anatomy_vec=anatomy,
             )
         v_lg = self.voice_pair_head(h_u, h_v, rel, phi_phys=phi)
         i_lg = self.intra_pair_head(h_u, h_v, rel, phi_phys=phi)
@@ -1052,84 +1123,95 @@ def _verify_v4_exported_model(
     max_h_diff = 0.0
     max_pr_diff = 0.0
 
+    has_anatomy = "anatomy" in input_names
+    anat_probes = (
+        [np.array([[1.0, 1.0, 1.0]], dtype=np.float32), np.array([[1.0, 0.2, 0.3]], dtype=np.float32), np.array([[0.85, 0.6, 0.2]], dtype=np.float32)]
+        if has_anatomy
+        else [None]
+    )
+
     with torch.inference_mode():
-        for rid_val in (0, 1):
-            for T in (1, 2, 17, 135):
-                x_np = rng.standard_normal((1, T, in_dim)).astype(np.float32) * 0.5
-                x_np[:, :, 1] = (rng.random((1, T)) > 0.7).astype(np.float32)
-                x_np[:, :, 4] = 0.0
-                x_np[:, :, 5] = 0.0
-                pos_1d = np.cumsum(rng.integers(-3, 4, size=T)).astype(np.float32)
-                mid_1d = np.clip(60 + rng.integers(-12, 13, size=T), 21, 108).astype(np.int64)
-                t_1d = np.cumsum(rng.uniform(0.05, 0.35, size=T)).astype(np.float32)
-                dur_1d = rng.uniform(0.10, 0.80, size=T).astype(np.float32)
-                sl_1d = np.arange(T, dtype=np.int64)
-                if T >= 6:
-                    sl_1d[3] = sl_1d[2]
-                    sl_1d[4] = sl_1d[2]
-                    t_1d[3] = t_1d[2]
-                    t_1d[4] = t_1d[2]
-                    x_np[0, 2, 4], x_np[0, 2, 5] = 0.0, 0.5
-                    x_np[0, 3, 4], x_np[0, 3, 5] = 0.25, 0.25
-                    x_np[0, 4, 4], x_np[0, 4, 5] = 0.5, 0.0
+        for anat_np in anat_probes:
+            anat_t = torch.from_numpy(anat_np) if anat_np is not None else None
+            for rid_val in (0, 1):
+                for T in (1, 2, 17, 135):
+                    x_np = rng.standard_normal((1, T, in_dim)).astype(np.float32) * 0.5
+                    x_np[:, :, 1] = (rng.random((1, T)) > 0.7).astype(np.float32)
+                    x_np[:, :, 4] = 0.0
+                    x_np[:, :, 5] = 0.0
+                    pos_1d = np.cumsum(rng.integers(-3, 4, size=T)).astype(np.float32)
+                    mid_1d = np.clip(60 + rng.integers(-12, 13, size=T), 21, 108).astype(np.int64)
+                    t_1d = np.cumsum(rng.uniform(0.05, 0.35, size=T)).astype(np.float32)
+                    dur_1d = rng.uniform(0.10, 0.80, size=T).astype(np.float32)
+                    sl_1d = np.arange(T, dtype=np.int64)
+                    if T >= 6:
+                        sl_1d[3] = sl_1d[2]
+                        sl_1d[4] = sl_1d[2]
+                        t_1d[3] = t_1d[2]
+                        t_1d[4] = t_1d[2]
+                        x_np[0, 2, 4], x_np[0, 2, 5] = 0.0, 0.5
+                        x_np[0, 3, 4], x_np[0, 3, 5] = 0.25, 0.25
+                        x_np[0, 4, 4], x_np[0, 4, 5] = 0.5, 0.0
 
-                vu_np = np.arange(max(0, T - 1), dtype=np.int64)
-                vv_np = vu_np + 1
-                hu_np, hv_np = extract_held_edges_np(t_1d, dur_1d, sl_1d)
-                # Also explicitly test E_h == 0 on T==17!
-                if T == 17:
-                    hu_np = np.zeros(0, dtype=np.int64)
-                    hv_np = np.zeros(0, dtype=np.int64)
+                    vu_np = np.arange(max(0, T - 1), dtype=np.int64)
+                    vv_np = vu_np + 1
+                    hu_np, hv_np = extract_held_edges_np(t_1d, dur_1d, sl_1d)
+                    if T == 17:
+                        hu_np = np.zeros(0, dtype=np.int64)
+                        hv_np = np.zeros(0, dtype=np.int64)
 
-                bx = torch.from_numpy(x_np)
-                bpos = torch.from_numpy(pos_1d)[None, :]
-                bmid = torch.from_numpy(mid_1d)[None, :]
-                bt = torch.from_numpy(t_1d)[None, :]
-                bdur = torch.from_numpy(dur_1d)[None, :]
-                bsl = torch.from_numpy(sl_1d)[None, :]
-                bval = torch.ones((1, T), dtype=torch.bool)
-                vu_t = torch.from_numpy(vu_np)
-                vv_t = torch.from_numpy(vv_np)
-                vb_t = torch.zeros_like(vu_t)
-                hu_t = torch.from_numpy(hu_np)
-                hv_t = torch.from_numpy(hv_np)
-                hb_t = torch.zeros_like(hu_t)
-                sid_t = torch.tensor([fixed_style_id], dtype=torch.long)
-                rid_t = torch.tensor([rid_val], dtype=torch.long)
+                    bx = torch.from_numpy(x_np)
+                    bpos = torch.from_numpy(pos_1d)[None, :]
+                    bmid = torch.from_numpy(mid_1d)[None, :]
+                    bt = torch.from_numpy(t_1d)[None, :]
+                    bdur = torch.from_numpy(dur_1d)[None, :]
+                    bsl = torch.from_numpy(sl_1d)[None, :]
+                    bval = torch.ones((1, T), dtype=torch.bool)
+                    vu_t = torch.from_numpy(vu_np)
+                    vv_t = torch.from_numpy(vv_np)
+                    vb_t = torch.zeros_like(vu_t)
+                    hu_t = torch.from_numpy(hu_np)
+                    hv_t = torch.from_numpy(hv_np)
+                    hb_t = torch.zeros_like(hu_t)
+                    sid_t = torch.tensor([fixed_style_id], dtype=torch.long)
+                    rid_t = torch.tensor([rid_val], dtype=torch.long)
 
-                out_pt = pt_model.forward_v4(
-                    bx, bpos, bmid, bt, bdur, bsl, bval,
-                    voice_edges=(vb_t, vu_t, vv_t),
-                    held_edges=(hb_t, hu_t, hv_t),
-                    style_ids=sid_t,
-                    hand_role_ids=rid_t,
-                    all_valid=True,
-                )
-                h_pt_np = out_pt["h"].numpy()
-                lg_pt_np = out_pt["crf_logits"].numpy()
+                    out_pt = pt_model.forward_v4(
+                        bx, bpos, bmid, bt, bdur, bsl, bval,
+                        voice_edges=(vb_t, vu_t, vv_t),
+                        held_edges=(hb_t, hu_t, hv_t),
+                        style_ids=sid_t,
+                        hand_role_ids=rid_t,
+                        anatomy_vec=anat_t,
+                        all_valid=True,
+                    )
+                    h_pt_np = out_pt["h"].numpy()
+                    lg_pt_np = out_pt["crf_logits"].numpy()
 
-                feeds: dict[str, np.ndarray] = {
-                    "x": x_np,
-                    "pos": pos_1d[None, :],
-                    "midis": mid_1d[None, :],
-                    "t_sec": t_1d[None, :],
-                    "dur_sec": dur_1d[None, :],
-                    "slice_ids": sl_1d[None, :],
-                    "hand_role_id": np.array([rid_val], dtype=np.int64),
-                }
-                if "voice_u" in input_names:
-                    if len(vu_np) > 0:
-                        feeds["voice_u"], feeds["voice_v"], feeds["voice_w"] = vu_np, vv_np, np.ones(len(vu_np), dtype=np.float32)
-                    else:
-                        feeds["voice_u"], feeds["voice_v"], feeds["voice_w"] = np.zeros(1, dtype=np.int64), np.zeros(1, dtype=np.int64), np.zeros(1, dtype=np.float32)
-                    if len(hu_np) > 0:
-                        feeds["held_u"], feeds["held_v"], feeds["held_w"] = hu_np, hv_np, np.ones(len(hu_np), dtype=np.float32)
-                    else:
-                        feeds["held_u"], feeds["held_v"], feeds["held_w"] = np.zeros(1, dtype=np.int64), np.zeros(1, dtype=np.int64), np.zeros(1, dtype=np.float32)
+                    feeds: dict[str, np.ndarray] = {
+                        "x": x_np,
+                        "pos": pos_1d[None, :],
+                        "midis": mid_1d[None, :],
+                        "t_sec": t_1d[None, :],
+                        "dur_sec": dur_1d[None, :],
+                        "slice_ids": sl_1d[None, :],
+                        "hand_role_id": np.array([rid_val], dtype=np.int64),
+                    }
+                    if "voice_u" in input_names:
+                        if len(vu_np) > 0:
+                            feeds["voice_u"], feeds["voice_v"], feeds["voice_w"] = vu_np, vv_np, np.ones(len(vu_np), dtype=np.float32)
+                        else:
+                            feeds["voice_u"], feeds["voice_v"], feeds["voice_w"] = np.zeros(1, dtype=np.int64), np.zeros(1, dtype=np.int64), np.zeros(1, dtype=np.float32)
+                        if len(hu_np) > 0:
+                            feeds["held_u"], feeds["held_v"], feeds["held_w"] = hu_np, hv_np, np.ones(len(hu_np), dtype=np.float32)
+                        else:
+                            feeds["held_u"], feeds["held_v"], feeds["held_w"] = np.zeros(1, dtype=np.int64), np.zeros(1, dtype=np.int64), np.zeros(1, dtype=np.float32)
+                    if anat_np is not None:
+                        feeds["anatomy"] = anat_np
 
-                h_ort, lg_ort = sess_bb.run(None, feeds)
-                max_h_diff = max(max_h_diff, float(np.abs(h_ort - h_pt_np).max()))
-                max_lg_diff = max(max_lg_diff, float(np.abs(lg_ort - lg_pt_np).max()))
+                    h_ort, lg_ort = sess_bb.run(None, feeds)
+                    max_h_diff = max(max_h_diff, float(np.abs(h_ort - h_pt_np).max()))
+                    max_lg_diff = max(max_lg_diff, float(np.abs(lg_ort - lg_pt_np).max()))
 
         # Verify both voice_pair_head (is_intra=0) and intra_pair_head (is_intra=1)
         E = 24
@@ -1145,27 +1227,31 @@ def _verify_v4_exported_model(
         tu_np = rng.uniform(0, 10, size=E).astype(np.float32)
         tv_np = tu_np + rng.uniform(0.05, 0.5, size=E).astype(np.float32)
         du_np = rng.uniform(0.1, 0.6, size=E).astype(np.float32)
-        for is_intra_val, head in ((0.0, pt_model.voice_pair_head), (1.0, pt_model.intra_pair_head)):
-            sm = torch.full((E,), is_intra_val)
-            hm = torch.zeros(E)
-            phi_pt = pt_model.physics_engine.compute_pair_physics(
-                torch.from_numpy(pu_np), torch.from_numpy(pv_np),
-                torch.from_numpy(mu_np), torch.from_numpy(mv_np),
-                torch.from_numpy(bu_np), torch.from_numpy(bv_np),
-                torch.from_numpy(tu_np), torch.from_numpy(tv_np),
-                dur_u=torch.from_numpy(du_np), same_slice_mask=sm, held_overlap_mask=hm,
-            )
-            pr_pt = head(torch.from_numpy(hu_np), torch.from_numpy(hv_np), torch.from_numpy(rel_np), phi_phys=phi_pt).numpy()
-            pr_ort = sess_pr.run(
-                None,
-                {
+        pr_inputs = {inp.name for inp in sess_pr.get_inputs()}
+        for anat_np in anat_probes:
+            anat_t = torch.from_numpy(anat_np) if anat_np is not None else None
+            for is_intra_val, head in ((0.0, pt_model.voice_pair_head), (1.0, pt_model.intra_pair_head)):
+                sm = torch.full((E,), is_intra_val)
+                hm = torch.zeros(E)
+                phi_pt = pt_model.physics_engine.compute_pair_physics(
+                    torch.from_numpy(pu_np), torch.from_numpy(pv_np),
+                    torch.from_numpy(mu_np), torch.from_numpy(mv_np),
+                    torch.from_numpy(bu_np), torch.from_numpy(bv_np),
+                    torch.from_numpy(tu_np), torch.from_numpy(tv_np),
+                    dur_u=torch.from_numpy(du_np), same_slice_mask=sm, held_overlap_mask=hm,
+                    anatomy_vec=anat_t,
+                )
+                pr_pt = head(torch.from_numpy(hu_np), torch.from_numpy(hv_np), torch.from_numpy(rel_np), phi_phys=phi_pt).numpy()
+                pr_feeds: dict[str, np.ndarray] = {
                     "h_u": hu_np, "h_v": hv_np, "rel": rel_np,
                     "pos_u": pu_np, "pos_v": pv_np, "midi_u": mu_np, "midi_v": mv_np,
                     "blk_u": bu_np, "blk_v": bv_np, "t_u": tu_np, "t_v": tv_np,
                     "is_intra": np.array([is_intra_val], dtype=np.float32),
-                },
-            )[0]
-            max_pr_diff = max(max_pr_diff, float(np.abs(pr_ort - pr_pt).max()))
+                }
+                if "anatomy" in pr_inputs and anat_np is not None:
+                    pr_feeds["anatomy"] = anat_np
+                pr_ort = sess_pr.run(None, pr_feeds)[0]
+                max_pr_diff = max(max_pr_diff, float(np.abs(pr_ort - pr_pt).max()))
 
     if max_lg_diff > tol_fp32 or max_pr_diff > tol_fp32:
         raise RuntimeError(
@@ -1211,13 +1297,16 @@ def export_ensemble(
         repr_dim = int(getattr(model, "repr_dim", model.d_model))
         crf_order = int(getattr(model, "crf_order", cfg.get("crf_order", 1)))
         is_v4 = isinstance(model, V4FingeringBase)
+        supports_anatomy = is_v4 and bool(
+            getattr(model, "use_anatomy_film", False) or getattr(model, "use_ulnar_trigram", False)
+        )
         use_tta_default = False if is_v4 else bool(getattr(model, "use_tta_default", True))
         local_window = int(cfg.get("local_window", 0))
         stem = ckpt_path.stem
 
         bb_fp32 = out_dir / f"{stem}.onnx"
         pr_fp32 = out_dir / f"{stem}.pair.onnx"
-        pair_mode = "v4_physics" if is_v4 else "v2"
+        pair_mode = ("v4_physics_anatomy" if supports_anatomy else "v4_physics") if is_v4 else "v2"
 
         if isinstance(model, PhysicsSliceBiLSTM):
             wrapper: nn.Module = V4PhysicsSliceBiLSTMOnnxWrapper(model, fixed_style_id=fixed_style_id)
@@ -1231,6 +1320,9 @@ def export_ensemble(
                 torch.arange(32, dtype=torch.long).unsqueeze(0),
                 torch.zeros(1, dtype=torch.long),
             )
+            if supports_anatomy:
+                input_names.append("anatomy")
+                dummy_inputs = dummy_inputs + (torch.tensor([[1.0, 0.5, 0.5]], dtype=torch.float32),)
             dynamic_axes: dict[str, dict[int, str]] = {
                 "x": {1: "T"},
                 "pos": {1: "T"},
@@ -1268,6 +1360,9 @@ def export_ensemble(
                 torch.arange(1, 9, dtype=torch.long),
                 torch.ones(8, dtype=torch.float32),
             )
+            if supports_anatomy:
+                input_names.append("anatomy")
+                dummy_inputs = dummy_inputs + (torch.tensor([[1.0, 0.5, 0.5]], dtype=torch.float32),)
             dynamic_axes = {
                 "x": {1: "T"},
                 "pos": {1: "T"},
@@ -1364,27 +1459,32 @@ def export_ensemble(
 
         if is_v4:
             pair_wrapper: nn.Module = V4PhysicsPairHeadOnnxWrapper(model)
+            pr_dummy: tuple[torch.Tensor, ...] = (
+                torch.randn(8, repr_dim),
+                torch.randn(8, repr_dim),
+                torch.randn(8, 18),
+                torch.randn(8),
+                torch.randn(8),
+                torch.full((8,), 60, dtype=torch.long),
+                torch.full((8,), 62, dtype=torch.long),
+                torch.zeros(8),
+                torch.zeros(8),
+                torch.arange(8, dtype=torch.float32) * 0.25,
+                torch.arange(8, dtype=torch.float32) * 0.25 + 0.2,
+                torch.zeros(1, dtype=torch.float32),
+            )
+            pr_in_names = [
+                "h_u", "h_v", "rel", "pos_u", "pos_v", "midi_u", "midi_v",
+                "blk_u", "blk_v", "t_u", "t_v", "is_intra",
+            ]
+            if supports_anatomy:
+                pr_dummy = pr_dummy + (torch.tensor([[1.0, 0.5, 0.5]], dtype=torch.float32),)
+                pr_in_names.append("anatomy")
             _export_single_onnx(
                 pair_wrapper,
-                (
-                    torch.randn(8, repr_dim),
-                    torch.randn(8, repr_dim),
-                    torch.randn(8, 18),
-                    torch.randn(8),
-                    torch.randn(8),
-                    torch.full((8,), 60, dtype=torch.long),
-                    torch.full((8,), 62, dtype=torch.long),
-                    torch.zeros(8),
-                    torch.zeros(8),
-                    torch.arange(8, dtype=torch.float32) * 0.25,
-                    torch.arange(8, dtype=torch.float32) * 0.25 + 0.2,
-                    torch.zeros(1, dtype=torch.float32),
-                ),
+                pr_dummy,
                 pr_fp32,
-                input_names=[
-                    "h_u", "h_v", "rel", "pos_u", "pos_v", "midi_u", "midi_v",
-                    "blk_u", "blk_v", "t_u", "t_v", "is_intra",
-                ],
+                input_names=pr_in_names,
                 output_names=["pair_logits"],
                 dynamic_axes={
                     k: {0: "E"}
@@ -1452,6 +1552,7 @@ def export_ensemble(
                 "local_window": local_window,
                 "max_slice_size_exact": max_slice_exact,
                 "use_tta_default": use_tta_default,
+                "supports_anatomy": supports_anatomy,
                 "inputs": input_names,
                 "weight": float(entry.get("weight", 1.0)),
                 "temperature": float(entry.get("temperature", ckpt.get("temperature", 1.0))),
@@ -1469,6 +1570,7 @@ def export_ensemble(
         "motif_pool": float(src_manifest.get("motif_pool", 0.0)),
         "ar_alpha": float(src_manifest.get("ar_alpha", 0.0)),
         "ar_beam": int(src_manifest.get("ar_beam", 8)),
+        "supports_anatomy": any(bool(e.get("supports_anatomy", False)) for e in exported_entries),
         "structured_weights": src_manifest.get("structured_weights", {}),
         "models": exported_entries,
     }

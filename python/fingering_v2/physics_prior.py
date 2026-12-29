@@ -25,6 +25,7 @@ from torch import nn
 from torch.nn import functional as F
 
 ATLAS_PATH = Path(__file__).resolve().parent / "mujoco_physics_atlas.npz"
+ULNAR_ATLAS_PATH = Path(__file__).resolve().parent / "mujoco_physics_atlas_ulnar.npz"
 
 # Exact white-key units per semitone (matches `src/solver/keyboard.ts`)
 _SEMITONE_KEY_POS = np.array(
@@ -68,6 +69,32 @@ TRANS_PHYS_DIM = 18
 EDGE_PHYS_DIM = 18
 TRIGRAM_PHYS_DIM = 7
 CHORD_TRIGRAM_PHYS_DIM = 10
+ULNAR_TRIGRAM_PHYS_DIM = 8
+CHORD_ULNAR_TRIGRAM_PHYS_DIM = 11
+
+
+def _normalize_pair_static(ps: np.ndarray) -> np.ndarray:
+    """Normalize raw `(..., 6)` MuJoCo static pair metrics into O(1) channels."""
+    ps_norm = ps.astype(np.float32, copy=True)
+    ps_norm[..., 0] = np.clip(ps[..., 0] / 10.0, 0.0, 4.0)             # tip_err (10mm scale)
+    ps_norm[..., 1] = np.clip(ps[..., 1] / 3.0, 0.0, 3.0)              # joint_effort
+    ps_norm[..., 2] = np.clip(ps[..., 2] / 0.8, 0.0, 3.0)              # wrist_rot_strain
+    ps_norm[..., 3] = np.clip((20.0 - ps[..., 3]) / 12.0, 0.0, 2.0)    # collision deficit (<20mm)
+    ps_norm[..., 4] = np.clip(ps[..., 4] / 0.10, -2.0, 2.0)            # wrist_rel_x (10cm)
+    ps_norm[..., 5] = np.clip((ps[..., 5] - 0.24) / 0.05, -2.0, 2.0)   # wrist_y centered around 240mm
+    return ps_norm
+
+
+def _normalize_pair_trans(pt: np.ndarray) -> np.ndarray:
+    """Normalize raw `(..., 6)` MuJoCo transition pair metrics into O(1) channels."""
+    pt_norm = pt.astype(np.float32, copy=True)
+    pt_norm[..., 0] = np.clip(pt[..., 0] / 2.5, 0.0, 4.0)              # dq_work
+    pt_norm[..., 1] = np.clip(np.abs(pt[..., 1]) / 0.12, 0.0, 3.0)     # |wrist_dx| (12cm)
+    pt_norm[..., 2] = np.clip(np.abs(pt[..., 2]) / 0.05, 0.0, 3.0)     # |wrist_dy| (5cm)
+    pt_norm[..., 3] = np.clip(pt[..., 3] / 0.6, 0.0, 3.0)              # wrist_drot
+    pt_norm[..., 4] = np.clip(pt[..., 4] / 3.0, 0.0, 3.0)              # curr_effort
+    pt_norm[..., 5] = np.clip(pt[..., 5] / 12.0, 0.0, 4.0)             # continuity_tip_err (12mm)
+    return pt_norm
 
 
 def load_mujoco_atlas(path: Path = ATLAS_PATH) -> dict[str, np.ndarray]:
@@ -80,14 +107,24 @@ def load_mujoco_atlas(path: Path = ATLAS_PATH) -> dict[str, np.ndarray]:
     return {k: data[k] for k in data.files}
 
 
+def load_mujoco_ulnar_atlas(path: Path = ULNAR_ATLAS_PATH) -> dict[str, np.ndarray] | None:
+    if not path.exists():
+        return None
+    data = np.load(path)
+    return {k: data[k] for k in data.files}
+
+
 class BiomechanicalPhysicsEngine(nn.Module):
     """Pure-PyTorch vectorized 3D MuJoCo + 2D Biomechanics feature & target generator.
 
     All tables are registered as non-trainable buffers so `.to(device)` moves them once
     and ONNX export sees pure tensor gather/arithmetic ops.
+    Supports continuous anatomy conditioning `anatomy_vec = [span_scale, flex34, flex45]`
+    with exact 2D bilinear interpolation over the 3x3 ulnar MuJoCo atlas and strict bitwise
+    equivalence when `anatomy_vec` is `None` or `[1.0, 1.0, 1.0]`.
     """
 
-    def __init__(self, atlas_path: Path = ATLAS_PATH):
+    def __init__(self, atlas_path: Path = ATLAS_PATH, ulnar_atlas_path: Path = ULNAR_ATLAS_PATH):
         super().__init__()
         atlas = load_mujoco_atlas(atlas_path)
         self.ds_min = int(atlas["ds_min"])
@@ -95,29 +132,48 @@ class BiomechanicalPhysicsEngine(nn.Module):
         self.n_ds = self.ds_max - self.ds_min + 1
 
         # Flatten (5, 5, 2, 2, 37, 6) -> (4 * 37, 25, 6) for fast coalesced row gather
-        ps = atlas["pair_static"].reshape(25, 4 * self.n_ds, 6).transpose(1, 0, 2).astype(np.float32)
-        pt = atlas["pair_trans"].reshape(25, 4 * self.n_ds, 6).transpose(1, 0, 2).astype(np.float32)
-        # Normalize scales so every channel sits cleanly in O(1)
-        ps_norm = ps.copy()
-        ps_norm[..., 0] = np.clip(ps[..., 0] / 10.0, 0.0, 4.0)             # tip_err (10mm scale)
-        ps_norm[..., 1] = np.clip(ps[..., 1] / 3.0, 0.0, 3.0)              # joint_effort
-        ps_norm[..., 2] = np.clip(ps[..., 2] / 0.8, 0.0, 3.0)              # wrist_rot_strain
-        ps_norm[..., 3] = np.clip((20.0 - ps[..., 3]) / 12.0, 0.0, 2.0)    # collision deficit (<20mm)
-        ps_norm[..., 4] = np.clip(ps[..., 4] / 0.10, -2.0, 2.0)            # wrist_rel_x (10cm)
-        ps_norm[..., 5] = np.clip((ps[..., 5] - 0.24) / 0.05, -2.0, 2.0)   # wrist_y centered around 240mm
-
-        pt_norm = pt.copy()
-        pt_norm[..., 0] = np.clip(pt[..., 0] / 2.5, 0.0, 4.0)              # dq_work
-        pt_norm[..., 1] = np.clip(np.abs(pt[..., 1]) / 0.12, 0.0, 3.0)     # |wrist_dx| (12cm)
-        pt_norm[..., 2] = np.clip(np.abs(pt[..., 2]) / 0.05, 0.0, 3.0)     # |wrist_dy| (5cm)
-        pt_norm[..., 3] = np.clip(pt[..., 3] / 0.6, 0.0, 3.0)              # wrist_drot
-        pt_norm[..., 4] = np.clip(pt[..., 4] / 3.0, 0.0, 3.0)              # curr_effort
-        pt_norm[..., 5] = np.clip(pt[..., 5] / 12.0, 0.0, 4.0)             # continuity_tip_err (12mm)
+        ps_raw = atlas["pair_static"].astype(np.float32)
+        pt_raw = atlas["pair_trans"].astype(np.float32)
+        ps = ps_raw.reshape(25, 4 * self.n_ds, 6).transpose(1, 0, 2)
+        pt = pt_raw.reshape(25, 4 * self.n_ds, 6).transpose(1, 0, 2)
+        ps_norm = _normalize_pair_static(ps)
+        pt_norm = _normalize_pair_trans(pt)
 
         self.register_buffer("pair_static_tbl", torch.from_numpy(np.ascontiguousarray(ps_norm)))  # (148, 25, 6)
         self.register_buffer("pair_trans_tbl", torch.from_numpy(np.ascontiguousarray(pt_norm)))   # (148, 25, 6)
         self.register_buffer("single_wrist_rel", torch.from_numpy(atlas["single_wrist_rel"].astype(np.float32)))  # (5, 2, 4)
         self.register_buffer("single_effort", torch.from_numpy(atlas["single_effort"].astype(np.float32)))        # (5, 2, 3)
+
+        # Optional 3x3 (flex34, flex45) MuJoCo ulnar delta tables for exact 2D bilinear interpolation.
+        # Stored with persistent=False so legacy V4 checkpoints load cleanly without state_dict mismatch.
+        u_atlas = load_mujoco_ulnar_atlas(ulnar_atlas_path)
+        self.has_ulnar_atlas = u_atlas is not None
+        if u_atlas is not None:
+            ps_u = np.zeros((4 * self.n_ds, 9, 25, 6), dtype=np.float32)
+            pt_u = np.zeros((4 * self.n_ds, 9, 25, 6), dtype=np.float32)
+            se_u = np.zeros((9, 5, 2, 3), dtype=np.float32)
+            sw_u = np.zeros((9, 5, 2, 4), dtype=np.float32)
+            for i in range(3):
+                for j in range(3):
+                    idx9 = i * 3 + j
+                    if i == 2 and j == 2:
+                        # Standard (1.0, 1.0) anchor is strictly zero delta for bitwise invariance
+                        continue
+                    ps_ij = (ps_raw + u_atlas["pair_static_delta"][i, j].astype(np.float32)).reshape(25, 4 * self.n_ds, 6).transpose(1, 0, 2)
+                    pt_ij = (pt_raw + u_atlas["pair_trans_delta"][i, j].astype(np.float32)).reshape(25, 4 * self.n_ds, 6).transpose(1, 0, 2)
+                    ps_u[:, idx9] = _normalize_pair_static(ps_ij) - ps_norm
+                    pt_u[:, idx9] = _normalize_pair_trans(pt_ij) - pt_norm
+                    se_u[idx9] = u_atlas["single_effort_delta"][i, j].astype(np.float32)
+                    sw_u[idx9] = u_atlas["single_wrist_rel_delta"][i, j].astype(np.float32)
+        else:
+            ps_u = np.zeros((4 * self.n_ds, 9, 25, 6), dtype=np.float32)
+            pt_u = np.zeros((4 * self.n_ds, 9, 25, 6), dtype=np.float32)
+            se_u = np.zeros((9, 5, 2, 3), dtype=np.float32)
+            sw_u = np.zeros((9, 5, 2, 4), dtype=np.float32)
+        self.register_buffer("pair_static_ulnar_delta", torch.from_numpy(np.ascontiguousarray(ps_u)), persistent=False)
+        self.register_buffer("pair_trans_ulnar_delta", torch.from_numpy(np.ascontiguousarray(pt_u)), persistent=False)
+        self.register_buffer("single_effort_ulnar_delta", torch.from_numpy(np.ascontiguousarray(se_u)), persistent=False)
+        self.register_buffer("single_wrist_rel_ulnar_delta", torch.from_numpy(np.ascontiguousarray(sw_u)), persistent=False)
 
         # Pairwise anatomical matrices flattened to (25,)
         fa = np.repeat(np.arange(5), 5)
@@ -133,6 +189,12 @@ class BiomechanicalPhysicsEngine(nn.Module):
         is_non_thumb_inv = ((fa != 0) & (fb != 0) & (fa != fb)).astype(np.float32)
         is_ulnar_pair = ((fa >= 2) & (fb >= 2) & (fa != fb)).astype(np.float32)
         is_34_pair = (((fa == 2) & (fb == 3)) | ((fa == 3) & (fb == 2))).astype(np.float32)
+        is_45_pair = (((fa == 3) & (fb == 4)) | ((fa == 4) & (fb == 3))).astype(np.float32)
+        is_35_pair = (((fa == 2) & (fb == 4)) | ((fa == 4) & (fb == 2))).astype(np.float32)
+        dir_sign = np.where(fa < fb, 1.0, np.where(fa > fb, -1.0, 0.0)).astype(np.float32)
+        tau_awk = (0.55 * is_34_pair + 0.75 * is_45_pair + 0.45 * is_35_pair).astype(np.float32)
+        held_w_ulnar = (5.5 * is_34_pair + 4.2 * is_45_pair).astype(np.float32)
+        adj_ulnar = (is_34_pair + is_45_pair).astype(np.float32)
         f_gap = np.abs(fb - fa).astype(np.float32)
 
         self.register_buffer("max_span_25", torch.from_numpy(max_span))
@@ -146,6 +208,12 @@ class BiomechanicalPhysicsEngine(nn.Module):
         self.register_buffer("non_thumb_pair_25", torch.from_numpy(is_non_thumb_inv))
         self.register_buffer("ulnar_pair_25", torch.from_numpy(is_ulnar_pair))
         self.register_buffer("pair_34_25", torch.from_numpy(is_34_pair))
+        self.register_buffer("pair_45_25", torch.from_numpy(is_45_pair), persistent=False)
+        self.register_buffer("pair_35_25", torch.from_numpy(is_35_pair), persistent=False)
+        self.register_buffer("dir_sign_25", torch.from_numpy(dir_sign), persistent=False)
+        self.register_buffer("tau_awk_25", torch.from_numpy(tau_awk), persistent=False)
+        self.register_buffer("held_w_ulnar_25", torch.from_numpy(held_w_ulnar), persistent=False)
+        self.register_buffer("adj_ulnar_25", torch.from_numpy(adj_ulnar), persistent=False)
         self.register_buffer("f_gap_25", torch.from_numpy(f_gap))
         self.register_buffer("rest_offset_5", torch.from_numpy(_REST_OFFSET_WK))
         self.register_buffer("finger_weak_5", torch.from_numpy(_FINGER_WEAKNESS))
@@ -167,14 +235,71 @@ class BiomechanicalPhysicsEngine(nn.Module):
         self.register_buffer("trig_rep_rot_125", torch.from_numpy((((fa3 > fb3) & (fb3 > fc3)) | ((fa3 < fb3) & (fb3 < fc3))).astype(np.float32)), persistent=False)
         self.register_buffer("trig_ab_inc_125", torch.from_numpy((fa3 < fb3).astype(np.float32)), persistent=False)
         self.register_buffer("trig_bc_inc_125", torch.from_numpy((fb3 < fc3).astype(np.float32)), persistent=False)
+        trig_osc34 = (((fa3 == 2) & (fb3 == 3) & (fc3 == 2)) | ((fa3 == 3) & (fb3 == 2) & (fc3 == 3))).astype(np.float32)
+        trig_osc45 = (((fa3 == 3) & (fb3 == 4) & (fc3 == 3)) | ((fa3 == 4) & (fb3 == 3) & (fc3 == 4))).astype(np.float32)
+        trig_roll345 = (((fa3 == 2) & (fb3 == 3) & (fc3 == 4)) | ((fa3 == 4) & (fb3 == 3) & (fc3 == 2))).astype(np.float32)
+        self.register_buffer("trig_osc34_125", torch.from_numpy(trig_osc34), persistent=False)
+        self.register_buffer("trig_osc45_125", torch.from_numpy(trig_osc45), persistent=False)
+        self.register_buffer("trig_roll345_125", torch.from_numpy(trig_roll345), persistent=False)
+
+    @staticmethod
+    def _bilinear_weights_3x3(flex34: torch.Tensor, flex45: torch.Tensor) -> torch.Tensor:
+        """Exact ONNX-safe 2D bilinear hat weights `(..., 9)` on uniform grid `{0.0, 0.5, 1.0}^2`."""
+        u = flex34.clamp(0.0, 1.0)
+        v = flex45.clamp(0.0, 1.0)
+        bu = torch.stack(
+            [(1.0 - 2.0 * u).clamp(0.0, 1.0), (1.0 - (2.0 * u - 1.0).abs()).clamp(0.0, 1.0), (2.0 * u - 1.0).clamp(0.0, 1.0)],
+            dim=-1,
+        )  # (..., 3)
+        bv = torch.stack(
+            [(1.0 - 2.0 * v).clamp(0.0, 1.0), (1.0 - (2.0 * v - 1.0).abs()).clamp(0.0, 1.0), (2.0 * v - 1.0).clamp(0.0, 1.0)],
+            dim=-1,
+        )  # (..., 3)
+        return (bu.unsqueeze(-1) * bv.unsqueeze(-2)).reshape(*u.shape, 9)
+
+    def _expand_anatomy(
+        self,
+        anatomy_vec: torch.Tensor | None,
+        target_shape: tuple[int, ...],
+        batch_idx: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        """Broadcast `(B, 3)` anatomy `[span_scale, flex34, flex45]` to `target_shape` + 9-pt bilinear weights."""
+        if anatomy_vec is None:
+            return None
+        av = anatomy_vec.float()
+        if av.ndim == 1:
+            av = av.unsqueeze(0)
+        if batch_idx is not None:
+            av_exp = av[batch_idx]  # (E, 3)
+        elif len(target_shape) == 2:
+            # (B, T)
+            av_exp = av.unsqueeze(1).expand(target_shape[0], target_shape[1], 3)
+        elif len(target_shape) == 1:
+            # (E,) with single-item anatomy (1, 3) or exact (E, 3)
+            if av.shape[0] == 1:
+                av_exp = av.expand(target_shape[0], 3)
+            else:
+                av_exp = av
+        else:
+            view_shape = (av.shape[0],) + (1,) * (len(target_shape) - 1) + (3,)
+            av_exp = av.view(view_shape).expand(*target_shape, 3)
+        span_scale = av_exp[..., 0].clamp(0.70, 1.30)
+        flex34 = av_exp[..., 1].clamp(0.0, 1.0)
+        flex45 = av_exp[..., 2].clamp(0.0, 1.0)
+        w9 = self._bilinear_weights_3x3(flex34, flex45)  # (*target_shape, 9)
+        return span_scale, flex34, flex45, w9
 
     def _lookup_tables(
         self,
         blk_u: torch.Tensor,
         blk_v: torch.Tensor,
         ds_hf: torch.Tensor,
+        w9: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Lookup MuJoCo static & transition tables for shape `(...)` -> `(..., 25, 6)`."""
+        """Lookup MuJoCo static & transition tables for shape `(...)` -> `(..., 25, 6)`.
+
+        When `w9` (`(..., 9)`) is supplied, adds exact 2D bilinearly interpolated 3x3 ulnar deltas.
+        """
         bu = (blk_u > 0.5).long()
         bv = (blk_v > 0.5).long()
         ds_idx = ds_hf.round().long().clamp(self.ds_min, self.ds_max) - self.ds_min
@@ -182,19 +307,51 @@ class BiomechanicalPhysicsEngine(nn.Module):
         # Coalesced row gather: tbl is (148, 25, 6) -> select dim=0 -> (M, 25, 6)
         st = self.pair_static_tbl[flat_key].reshape(*blk_u.shape, 25, 6)
         tr = self.pair_trans_tbl[flat_key].reshape(*blk_u.shape, 25, 6)
+        if w9 is not None and self.has_ulnar_atlas:
+            w9_exp = w9.to(st.dtype).unsqueeze(-1).unsqueeze(-1)  # (..., 9, 1, 1)
+            st_d = self.pair_static_ulnar_delta[flat_key].reshape(*blk_u.shape, 9, 25, 6)
+            tr_d = self.pair_trans_ulnar_delta[flat_key].reshape(*blk_u.shape, 9, 25, 6)
+            st = st + (st_d * w9_exp).sum(dim=-3)
+            tr = tr + (tr_d * w9_exp).sum(dim=-3)
         return st, tr
 
     def compute_unary_physics(
         self,
         x_feat: torch.Tensor,
         black: torch.Tensor,
+        anatomy_vec: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Compute per-note 5-finger unary physics affordances `(B, T, 5, 8)`."""
         B, T = black.shape
         blk_idx = (black > 0.5).long()  # (B, T)
-        # single_effort: (5, 2, 3) -> gather by blk_idx -> (B, T, 5, 3)
-        se = self.single_effort[:, blk_idx, :].permute(1, 2, 0, 3)
-        sw = self.single_wrist_rel[:, blk_idx, :].permute(1, 2, 0, 3)
+        if anatomy_vec is not None and self.has_ulnar_atlas:
+            av = anatomy_vec.float()
+            if av.ndim == 1:
+                av = av.unsqueeze(0)
+            w9_b = self._bilinear_weights_3x3(av[:, 1], av[:, 2])  # (B, 9)
+            # (B, 5, 2, 3) & (B, 5, 2, 4)
+            se_tbl = self.single_effort.unsqueeze(0) + (
+                w9_b[:, :, None, None, None] * self.single_effort_ulnar_delta.unsqueeze(0)
+            ).sum(dim=1)
+            sw_tbl = self.single_wrist_rel.unsqueeze(0) + (
+                w9_b[:, :, None, None, None] * self.single_wrist_rel_ulnar_delta.unsqueeze(0)
+            ).sum(dim=1)
+            # Gather by blk_idx (B, T) -> (B, T, 5, C)
+            b_idx_g = blk_idx.unsqueeze(1).unsqueeze(-1)  # (B, 1, T, 1)
+            se = torch.gather(
+                se_tbl.unsqueeze(2).expand(B, 5, T, 2, 3),
+                3,
+                b_idx_g.unsqueeze(-1).expand(B, 5, T, 1, 3),
+            ).squeeze(3).permute(0, 2, 1, 3)
+            sw = torch.gather(
+                sw_tbl.unsqueeze(2).expand(B, 5, T, 2, 4),
+                3,
+                b_idx_g.unsqueeze(-1).expand(B, 5, T, 1, 4),
+            ).squeeze(3).permute(0, 2, 1, 3)
+        else:
+            # single_effort: (5, 2, 3) -> gather by blk_idx -> (B, T, 5, 3)
+            se = self.single_effort[:, blk_idx, :].permute(1, 2, 0, 3)
+            sw = self.single_wrist_rel[:, blk_idx, :].permute(1, 2, 0, 3)
         # Note chord position features from x_feat[:, :, 4] = rank/4, x_feat[:, :, 5] = rem_after/4
         rank_i = (x_feat[:, :, 4] * 4.0).round()       # 0..k-1
         rem_i = (x_feat[:, :, 5] * 4.0).round()        # k-1..0
@@ -229,6 +386,83 @@ class BiomechanicalPhysicsEngine(nn.Module):
             dim=-1,
         )
 
+    def _compute_ulnar_pair_guardrail_raw(
+        self,
+        d_wk_25: torch.Tensor,
+        bu_25: torch.Tensor,
+        bv_25: torch.Tensor,
+        dt_25: torch.Tensor,
+        is_sim_25: torch.Tensor,
+        is_held_25: torch.Tensor,
+        is_seq_25: torch.Tensor,
+        span_scale: torch.Tensor,
+        flex34: torch.Tensor,
+        flex45: torch.Tensor,
+        bcast: tuple[int, ...],
+    ) -> torch.Tensor:
+        """Exact Plan §3.3 2D analytical ulnar guardrail energy `(..., 25)` aligned with TS `costModel.ts`."""
+        s34 = (1.0 - flex34).clamp(0.0, 1.0).unsqueeze(-1)
+        s45 = (1.0 - flex45).clamp(0.0, 1.0).unsqueeze(-1)
+        s35 = 0.6 * s34 + 0.4 * s45
+        sc = span_scale.unsqueeze(-1)
+
+        p34 = self.pair_34_25.view(bcast)
+        p45 = self.pair_45_25.view(bcast)
+        p35 = self.pair_35_25.view(bcast)
+        ulnar_p = self.ulnar_pair_25.view(bcast)
+        dir_sign = self.dir_sign_25.view(bcast)
+        tau_awk = self.tau_awk_25.view(bcast)
+        held_w = self.held_w_ulnar_25.view(bcast)
+        adj_ulnar = self.adj_ulnar_25.view(bcast)
+        hard_max = torch.minimum(self.max_span_25.view(bcast) * sc, self.ceil_span_25.view(bcast))
+
+        pair_stiff = p34 * s34 + p45 * s45 + p35 * s35
+        guard_raw = sc * (
+            p34 * (2.40 - 0.95 * s34)
+            + p45 * (2.60 - 0.95 * s45)
+            + p35 * (4.30 - 0.75 * s35).clamp_min(3.20)
+            + (1.0 - ulnar_p) * self.max_span_25.view(bcast)
+        )
+        guard_sp = torch.minimum(hard_max, guard_raw).clamp_min(0.8)
+        ucomf_sp = sc * (
+            p34 * (1.65 - 0.55 * s34).clamp_min(1.10)
+            + p45 * (1.80 - 0.60 * s45).clamp_min(1.15)
+            + p35 * (3.20 - 0.65 * s35).clamp_min(2.15)
+            + (1.0 - ulnar_p) * self.max_span_25.view(bcast)
+        )
+
+        # Order pair anatomically (f_low < f_high) via dir_sign so RH & LH share identical shear semantics
+        directed_dx = d_wk_25 * dir_sign
+        delta_b = (bv_25 - bu_25) * dir_sign
+        tau_shear = (delta_b > 0.5).float() * tau_awk + (delta_b < -0.5).float() * 0.15
+        d_eff = F.relu(directed_dx) + pair_stiff * tau_shear
+
+        e_span = pair_stiff * (
+            2.2 * F.relu(d_eff - ucomf_sp).pow(2)
+            + 14.0 * F.relu(d_eff - guard_sp).pow(2)
+        )
+        e_cross = (directed_dx < 0.0).float() * pair_stiff * 12.0 * (F.relu(-directed_dx) + 0.35).pow(2)
+        # Span/cross applies to simultaneous chords, held pairs, and fast-to-moderate legato transitions
+        seq_span_gate = is_sim_25 + is_seq_25 * (1.0 - is_held_25) * (dt_25 < 0.65).float() * 0.65
+        e_geom = (e_span + e_cross) * seq_span_gate.clamp_max(1.0)
+
+        e_held = (
+            is_held_25
+            * held_w
+            * pair_stiff
+            * (1.0 + 0.5 * d_eff / guard_sp)
+            * (1.0 + 0.12 / (dt_25 + 0.08))
+        )
+        e_alt1 = (
+            is_seq_25
+            * (1.0 - is_held_25)
+            * adj_ulnar
+            * pair_stiff
+            * 0.85
+            * F.relu(1.0 / (dt_25 + 0.08) - 1.0 / (0.35 + 0.08))
+        )
+        return (e_geom + e_held + e_alt1) * ulnar_p
+
     def compute_pair_physics(
         self,
         pos_u: torch.Tensor,
@@ -242,6 +476,8 @@ class BiomechanicalPhysicsEngine(nn.Module):
         dur_u: torch.Tensor | None = None,
         same_slice_mask: torch.Tensor | None = None,
         held_overlap_mask: torch.Tensor | None = None,
+        anatomy_vec: torch.Tensor | None = None,
+        batch_idx: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Compute exact 18-dim 3D MuJoCo + 2D Biomechanics physics tensor for ANY pair `(..., 25, 18)`.
 
@@ -272,8 +508,11 @@ class BiomechanicalPhysicsEngine(nn.Module):
         is_simult = (same_sl + is_held).clamp_max(1.0)
         is_seq = 1.0 - same_sl
 
-        # 1. Exact 3D MuJoCo Atlas lookup (..., 25, 6)
-        st_mj, tr_mj = self._lookup_tables(blk_u, blk_v, ds_hf)
+        anat = self._expand_anatomy(anatomy_vec, tuple(d_wk.shape), batch_idx=batch_idx)
+        w9 = anat[3] if anat is not None else None
+
+        # 1. Exact 3D MuJoCo Atlas lookup (..., 25, 6) with 2D bilinear ulnar interpolation
+        st_mj, tr_mj = self._lookup_tables(blk_u, blk_v, ds_hf, w9=w9)
 
         # Broadcast geometry to (..., 25)
         d_wk_25 = d_wk.unsqueeze(-1)
@@ -287,8 +526,11 @@ class BiomechanicalPhysicsEngine(nn.Module):
 
         # Reshape buffers for broadcasting
         bcast = (1,) * d_wk.ndim + (25,)
-        max_sp = self.max_span_25.view(bcast)
         ceil_sp = self.ceil_span_25.view(bcast)
+        if anat is not None:
+            max_sp = self.max_span_25.view(bcast) * anat[0].unsqueeze(-1)
+        else:
+            max_sp = self.max_span_25.view(bcast)
         rest_d = self.rest_diff_25.view(bcast)
         same_f = self.same_f_25.view(bcast)
         inc_f = self.strict_inc_25.view(bcast)
@@ -337,8 +579,14 @@ class BiomechanicalPhysicsEngine(nn.Module):
         same_f_travel = is_seq_25 * same_f * (1.0 - same_pitch_25) * ((abs_d_25 + 0.5) / (dt_25 + 0.10) / 10.0).clamp(0.0, 4.0)
         fast_rep_same_f = is_seq_25 * same_f * same_pitch_25 * (dt_25 < 0.35).float()
         slow_rep_diff_f = is_seq_25 * (1.0 - same_f) * same_pitch_25 * (dt_25 >= 0.45).float()
-        # (d) Ulnar 3-4-5 tendon-coupled splay strain
+        # (d) Ulnar 3-4-5 tendon-coupled splay strain (+ anatomy-conditioned guardrail features; 0 delta at flex=1.0)
         ulnar_strain = ulnar_p * F.relu((abs_d_25 / fgap.clamp_min(1.0)) - 1.15).clamp(0.0, 3.0) * is_sim_25
+        if anat is not None:
+            ulnar_raw = self._compute_ulnar_pair_guardrail_raw(
+                d_wk_25, bu_25, bv_25, dt_25, is_sim_25, is_held_25, is_seq_25,
+                anat[0], anat[1], anat[2], bcast,
+            )
+            ulnar_strain = ulnar_strain + torch.log1p(ulnar_raw).clamp(0.0, 4.0)
 
         # Combine 6 MuJoCo 3D channels + 12 analytical 2D/3D biomechanics channels = 18 dims
         # Blend MuJoCo static metrics (for simultaneous/held) with transition metrics (for sequential)
@@ -382,6 +630,7 @@ class BiomechanicalPhysicsEngine(nn.Module):
         dur_sec: torch.Tensor,
         slice_ids: torch.Tensor,
         valid_mask: torch.Tensor,
+        anatomy_vec: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Compute adjacent step `(t-1 -> t)` 25-pair physics tensor `(B, T, 25, 18)`."""
         B, T = pos.shape
@@ -400,10 +649,77 @@ class BiomechanicalPhysicsEngine(nn.Module):
             t_sec[:, 1:],
             dur_u=dur_sec[:, :-1],
             same_slice_mask=same_sl,
+            anatomy_vec=anatomy_vec,
         )
         pair_valid = (valid_mask[:, 1:] & valid_mask[:, :-1]).to(step_phys.dtype)
         out[:, 1:] = step_phys * pair_valid[:, :, None, None]
         return out
+
+    def compute_ulnar_guardrail_energies(
+        self,
+        pos: torch.Tensor,
+        midis: torch.Tensor,
+        black: torch.Tensor,
+        t_sec: torch.Tensor,
+        dur_sec: torch.Tensor,
+        slice_ids: torch.Tensor,
+        valid_mask: torch.Tensor,
+        anatomy_vec: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute exact unclipped Plan §3.3 guardrail energies `(guard_25 [B,T,25], osc_125 [B,T,125])`."""
+        B, T = pos.shape
+        guard_25 = pos.new_zeros((B, T, 25), dtype=torch.float32)
+        osc_125 = pos.new_zeros((B, T, 125), dtype=torch.float32)
+        av = anatomy_vec.float()
+        if av.ndim == 1:
+            av = av.unsqueeze(0).expand(B, 3)
+
+        if T > 1:
+            d_wk = (pos[:, 1:] - pos[:, :-1]) * 0.5
+            dt = (t_sec[:, 1:] - t_sec[:, :-1]).abs()
+            same_sl = (slice_ids[:, 1:] == slice_ids[:, :-1]).float()
+            is_held = ((same_sl < 0.5) & ((t_sec[:, :-1] + dur_sec[:, :-1]) > (t_sec[:, 1:] + 0.015))).float()
+            is_sim = (same_sl + is_held).clamp_max(1.0)
+            is_seq = 1.0 - same_sl
+            anat = self._expand_anatomy(av, (B, T - 1))
+            assert anat is not None
+            raw = self._compute_ulnar_pair_guardrail_raw(
+                d_wk.unsqueeze(-1),
+                black[:, :-1].unsqueeze(-1),
+                black[:, 1:].unsqueeze(-1),
+                dt.unsqueeze(-1),
+                is_sim.unsqueeze(-1),
+                is_held.unsqueeze(-1),
+                is_seq.unsqueeze(-1),
+                anat[0],
+                anat[1],
+                anat[2],
+                (1, 1, 25),
+            )
+            pv = (valid_mask[:, 1:] & valid_mask[:, :-1]).float().unsqueeze(-1)
+            guard_25[:, 1:] = raw * pv
+
+        if T > 2:
+            v3 = valid_mask[:, 2:] & valid_mask[:, 1:-1] & valid_mask[:, :-2]
+            seq3 = (
+                v3
+                & (slice_ids[:, 2:] > slice_ids[:, 1:-1])
+                & (slice_ids[:, 1:-1] > slice_ids[:, :-2])
+            ).float()
+            dt_win = (t_sec[:, 2:] - t_sec[:, :-2]).clamp_min(0.05).unsqueeze(-1)
+            s34 = (1.0 - av[:, 1].clamp(0.0, 1.0)).view(B, 1, 1)
+            s45 = (1.0 - av[:, 2].clamp(0.0, 1.0)).view(B, 1, 1)
+            s35 = 0.6 * s34 + 0.4 * s45
+            osc_decay = F.relu((0.70 - dt_win) / 0.70) / (dt_win + 0.12)
+            roll_decay = F.relu((0.32 - dt_win) / 0.32)
+            e_osc = (
+                2.6 * s34 * self.trig_osc34_125.view(1, 1, 125)
+                + 2.0 * s45 * self.trig_osc45_125.view(1, 1, 125)
+            ) * osc_decay
+            e_roll = 0.75 * s35 * self.trig_roll345_125.view(1, 1, 125) * roll_decay
+            osc_125[:, 2:] = (e_osc + e_roll) * seq3.unsqueeze(-1)
+
+        return guard_25, osc_125
 
     def compute_trigram_physics(
         self,
@@ -414,14 +730,20 @@ class BiomechanicalPhysicsEngine(nn.Module):
         slice_ids: torch.Tensor,
         valid_mask: torch.Tensor,
         include_chord: bool = False,
+        anatomy_vec: torch.Tensor | None = None,
+        include_ulnar_osc: bool = False,
     ) -> torch.Tensor:
         """Compute exact 2nd-order 3-note Minimum-Jerk 3D MuJoCo wrist acceleration & scale kinematics.
 
-        Returns `(B, T, 125, 7)` by default, or `(B, T, 125, 10)` when `include_chord=True`
-        adding cross-chord & intra-chord 2nd-order wrist coherence/shift/voice-continuity channels.
+        Returns `(B, T, 125, D)` where `D` is:
+          - 7 (`include_chord=False, include_ulnar_osc=False`)
+          - 8 (`include_chord=False, include_ulnar_osc=True`)
+          - 10 (`include_chord=True, include_ulnar_osc=False`)
+          - 11 (`include_chord=True, include_ulnar_osc=True`, appending `ulnar_osc_strain`)
         """
         B, T = pos.shape
-        out_dim = CHORD_TRIGRAM_PHYS_DIM if include_chord else TRIGRAM_PHYS_DIM
+        base_dim = CHORD_TRIGRAM_PHYS_DIM if include_chord else TRIGRAM_PHYS_DIM
+        out_dim = base_dim + (1 if include_ulnar_osc else 0)
         out = pos.new_zeros((B, T, 125, out_dim))
         if T <= 2:
             return out
@@ -492,39 +814,58 @@ class BiomechanicalPhysicsEngine(nn.Module):
             [acc_x, acc_y, dyn_acc, smooth_scale, zigzag_pen, alberti_consist, rep3_rot],
             dim=-1,
         )
-        if not include_chord:
-            out[:, 2:] = feat * seq3[:, :, None, None]
-            return out
-
-        # Cross-chord & intra-chord 2nd-order wrist physics (unmasks k>=2 dyads & chord progressions!)
-        c_in = (v3 & (slice_ids[:, 1:-1] == slice_ids[:, :-2]) & (slice_ids[:, 2:] > slice_ids[:, 1:-1])).float()
-        c_out = (v3 & (slice_ids[:, 1:-1] > slice_ids[:, :-2]) & (slice_ids[:, 2:] == slice_ids[:, 1:-1])).float()
-        ab_inc = self.trig_ab_inc_125.view(1, 1, 125)
-        bc_inc = self.trig_bc_inc_125.view(1, 1, 125)
-
-        # 7: Intra-chord wrist X coherence |wx_u - wx_v| for monotonic pairs in the chord half of the trigram
-        coh_in = c_in.unsqueeze(-1) * ab_inc * ((wx1 - wx0).abs() / 4.0).clamp(0.0, 4.0)
-        coh_out = c_out.unsqueeze(-1) * bc_inc * ((wx2 - wx1).abs() / 4.0).clamp(0.0, 4.0)
-        chord_coh = coh_in + coh_out
-
-        # 8: Cross-chord wrist center velocity |w_chord_center - w_neighbor| / (dt + 0.08)
-        w_prev_mid = 0.5 * (wx0 + wx1)
-        w_curr_mid = 0.5 * (wx1 + wx2)
-        shift_in = c_in.unsqueeze(-1) * ab_inc * ((wx2 - w_prev_mid).abs() / (dt2 + 0.08) / 15.0).clamp(0.0, 4.0)
-        shift_out = c_out.unsqueeze(-1) * bc_inc * ((w_curr_mid - wx0).abs() / (dt1 + 0.08) / 15.0).clamp(0.0, 4.0)
-        chord_shift = shift_in + shift_out
-
-        # 9: Stepwise chord-to-chord voice-line wrist smoothness (parallel 3rds/6ths/8ves: (t-2)->t)
-        dp02 = (pos[:, 2:] - pos[:, :-2]).abs().unsqueeze(-1)
-        is_step_voice = (dp02 <= 6.0).float()
-        voice_smooth = (c_in.unsqueeze(-1) * ab_inc + c_out.unsqueeze(-1) * bc_inc) * is_step_voice * (
-            (wx2 - wx0).abs() / 4.0
-        ).clamp(0.0, 4.0)
-
         out[:, 2:, :, :7] = feat * seq3[:, :, None, None]
-        out[:, 2:, :, 7] = chord_coh
-        out[:, 2:, :, 8] = chord_shift
-        out[:, 2:, :, 9] = voice_smooth
+
+        if include_chord:
+            # Cross-chord & intra-chord 2nd-order wrist physics (unmasks k>=2 dyads & chord progressions!)
+            c_in = (v3 & (slice_ids[:, 1:-1] == slice_ids[:, :-2]) & (slice_ids[:, 2:] > slice_ids[:, 1:-1])).float()
+            c_out = (v3 & (slice_ids[:, 1:-1] > slice_ids[:, :-2]) & (slice_ids[:, 2:] == slice_ids[:, 1:-1])).float()
+            ab_inc = self.trig_ab_inc_125.view(1, 1, 125)
+            bc_inc = self.trig_bc_inc_125.view(1, 1, 125)
+
+            # 7: Intra-chord wrist X coherence |wx_u - wx_v| for monotonic pairs in the chord half of the trigram
+            coh_in = c_in.unsqueeze(-1) * ab_inc * ((wx1 - wx0).abs() / 4.0).clamp(0.0, 4.0)
+            coh_out = c_out.unsqueeze(-1) * bc_inc * ((wx2 - wx1).abs() / 4.0).clamp(0.0, 4.0)
+            chord_coh = coh_in + coh_out
+
+            # 8: Cross-chord wrist center velocity |w_chord_center - w_neighbor| / (dt + 0.08)
+            w_prev_mid = 0.5 * (wx0 + wx1)
+            w_curr_mid = 0.5 * (wx1 + wx2)
+            shift_in = c_in.unsqueeze(-1) * ab_inc * ((wx2 - w_prev_mid).abs() / (dt2 + 0.08) / 15.0).clamp(0.0, 4.0)
+            shift_out = c_out.unsqueeze(-1) * bc_inc * ((w_curr_mid - wx0).abs() / (dt1 + 0.08) / 15.0).clamp(0.0, 4.0)
+            chord_shift = shift_in + shift_out
+
+            # 9: Stepwise chord-to-chord voice-line wrist smoothness (parallel 3rds/6ths/8ves: (t-2)->t)
+            dp02 = (pos[:, 2:] - pos[:, :-2]).abs().unsqueeze(-1)
+            is_step_voice = (dp02 <= 6.0).float()
+            voice_smooth = (c_in.unsqueeze(-1) * ab_inc + c_out.unsqueeze(-1) * bc_inc) * is_step_voice * (
+                (wx2 - wx0).abs() / 4.0
+            ).clamp(0.0, 4.0)
+
+            out[:, 2:, :, 7] = chord_coh
+            out[:, 2:, :, 8] = chord_shift
+            out[:, 2:, :, 9] = voice_smooth
+
+        if include_ulnar_osc and anatomy_vec is not None:
+            av = anatomy_vec.float()
+            if av.ndim == 1:
+                av = av.unsqueeze(0).expand(B, 3)
+            s34 = (1.0 - av[:, 1].clamp(0.0, 1.0)).view(B, 1, 1)
+            s45 = (1.0 - av[:, 2].clamp(0.0, 1.0)).view(B, 1, 1)
+            s35 = 0.6 * s34 + 0.4 * s45
+            dt_win = (t_sec[:, 2:] - t_sec[:, :-2]).clamp_min(0.05).unsqueeze(-1)
+            osc_decay = F.relu((0.70 - dt_win) / 0.70) / (dt_win + 0.12)
+            roll_decay = F.relu((0.32 - dt_win) / 0.32)
+            ulnar_osc = (
+                (
+                    0.65 * s34 * self.trig_osc34_125.view(1, 1, 125)
+                    + 0.50 * s45 * self.trig_osc45_125.view(1, 1, 125)
+                )
+                * osc_decay
+                + 0.25 * s35 * self.trig_roll345_125.view(1, 1, 125) * roll_decay
+            ).clamp(0.0, 6.0)
+            out[:, 2:, :, base_dim] = ulnar_osc * seq3.unsqueeze(-1)
+
         return out
 
     def compute_slice_target_wrist_pose(

@@ -330,6 +330,52 @@ describe("Phase 1B: calibration, telemetry, scoreRepair, comparison, 3D strain &
     expect(restored?.handSpanProfile?.ulnarPreset).toBe("custom");
     expect(restored?.handSpanProfile?.ulnarByHand?.LH.flex34).toBe(0.25);
     expect(restored?.handSpanProfile?.ulnarByHand?.RH.measuredAltHz34).toBe(4.5);
+
+    // Cross-device merge: local has newer LH calibration, imported has newer RH calibration
+    const localMerge = createInMemoryStorage();
+    await localMerge.commit({
+      workspacePrefs: [
+        {
+          scopeKey: "default",
+          updatedAtMs: 1_700_000_010_000,
+          handSpanProfile: {
+            preset: "M",
+            avoidThumbOnBlack: true,
+            preferStablePosition: false,
+            ulnarPreset: "custom",
+            ulnarByHand: {
+              LH: { flex34: 0.42, flex45: 0.52, source: "midi-calibrated", calibratedAt: 1_700_000_020_000 },
+              RH: { flex34: 0.2, flex45: 0.3, source: "midi-calibrated", calibratedAt: 1_700_000_001_000 },
+            },
+          },
+        },
+      ],
+    });
+    const remoteMerge = createInMemoryStorage();
+    await remoteMerge.commit({
+      workspacePrefs: [
+        {
+          scopeKey: "default",
+          updatedAtMs: 1_700_000_005_000,
+          handSpanProfile: {
+            preset: "M",
+            avoidThumbOnBlack: true,
+            preferStablePosition: false,
+            ulnarPreset: "custom",
+            ulnarByHand: {
+              LH: { flex34: 0.15, flex45: 0.25, source: "midi-calibrated", calibratedAt: 1_700_000_002_000 },
+              RH: { flex34: 0.65, flex45: 0.72, source: "midi-calibrated", calibratedAt: 1_700_000_030_000 },
+            },
+          },
+        },
+      ],
+    });
+    const remoteBackup = await createPracticeBackup(remoteMerge);
+    await importPracticeBackup(localMerge, remoteBackup.fullJson);
+    const mergedPrefs = await localMerge.get("workspacePrefs", "default");
+    expect(mergedPrefs?.handSpanProfile?.ulnarPreset).toBe("custom");
+    expect(mergedPrefs?.handSpanProfile?.ulnarByHand?.LH.flex34).toBe(0.42);
+    expect(mergedPrefs?.handSpanProfile?.ulnarByHand?.RH.flex34).toBe(0.65);
   });
 
   it("round-trips 3D handSim ulnarProfile & ulnarStrain and preserves standard hash invariance", () => {

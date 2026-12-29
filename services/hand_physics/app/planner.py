@@ -16,8 +16,9 @@ from .controller import (
     PianoRigIndex,
     apply_hand_impedance_control,
     make_resting_qpos,
+    normalize_ulnar_flex,
 )
-from .protocol import Hand, KeyContactInput, is_black_key, key_x_mm
+from .protocol import Hand, HandSimUlnarProfile, KeyContactInput, is_black_key, key_x_mm
 
 
 @dataclass(frozen=True)
@@ -63,11 +64,20 @@ class DualHandMotionPlanner:
         contacts: Sequence[KeyContactInput],
         *,
         cold_start_sec: float | None = None,
+        ulnar_profile: HandSimUlnarProfile | None = None,
     ) -> None:
         self.rig_index = rig_index
         self.ik_solver = ik_solver
         self.contacts = list(contacts)
         self.cold_start_sec = cold_start_sec
+        self.ulnar_flex_by_hand: dict[Hand, tuple[float, float] | None] = {
+            "LH": normalize_ulnar_flex((ulnar_profile.LH.flex34, ulnar_profile.LH.flex45))
+            if ulnar_profile is not None
+            else None,
+            "RH": normalize_ulnar_flex((ulnar_profile.RH.flex34, ulnar_profile.RH.flex45))
+            if ulnar_profile is not None
+            else None,
+        }
         self.segments: dict[Hand, list[HandSegment]] = {
             "LH": self._build_hand_segments("LH"),
             "RH": self._build_hand_segments("RH"),
@@ -462,6 +472,7 @@ class DualHandMotionPlanner:
                 shift_m = abs(float(wrist_prior[0] - est_wrists[i][0]))
                 held_xy_weight = 240.0 if (len(notes) <= 2 and shift_m <= 0.022) else (45.0 if len(notes) > 2 and shift_m <= 0.028 else 18.0)
 
+            ulnar_flex = self.ulnar_flex_by_hand[hand]
             q_hover, q_ready, q_contact, q_press = self.ik_solver.get_posture_pack(
                 hand,
                 list(notes),
@@ -469,6 +480,7 @@ class DualHandMotionPlanner:
                 wrist_prior_xy_weight=held_xy_weight,
                 finger_x_offsets=interval_x_offsets[i] or None,
                 finger_y_offsets=interval_y_offsets[i] or None,
+                ulnar_flex=ulnar_flex,
             )
             # In mixed black+white low-wrist stretches (e.g. thumb on Eb4 + finger 3 on B4),
             # boost shallow white finger flexion so black key bottom (+12mm) doesn't leave white key bouncing.
@@ -502,7 +514,7 @@ class DualHandMotionPlanner:
                 q_oct = octave_partner_cache.get(oct_key)
                 if q_oct is None:
                     q_oct = self.ik_solver.get_posture_pack(
-                        hand, list(oct_key), wrist_prior=wrist_prior, wrist_prior_xy_weight=320.0
+                        hand, list(oct_key), wrist_prior=wrist_prior, wrist_prior_xy_weight=320.0, ulnar_flex=ulnar_flex
                     )[3]
                     octave_partner_cache[oct_key] = q_oct
                 q_press = q_press.copy()
@@ -548,6 +560,7 @@ class DualHandMotionPlanner:
                         q_press,
                         finger_x_offsets=bridge_x_off,
                         finger_y_offsets=bridge_y_off,
+                        ulnar_flex=ulnar_flex,
                     )
                 elif held_from_prev:
                     wrist_delta = float(np.linalg.norm(q_press[0:3] - prev_seg.q_press[0:3]))
@@ -559,6 +572,7 @@ class DualHandMotionPlanner:
                             prev_seg.q_press,
                             q_press,
                             alpha=0.5,
+                            ulnar_flex=ulnar_flex,
                         )
 
             tip_xy = self.ik_solver.measure_tip_xy(hand, q_contact, list(notes))
@@ -651,12 +665,17 @@ class DualHandMotionPlanner:
         is_over: bool,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Solve a Z-layered IK pack (over-hand or under-hand) for crossed dual-hand passages."""
+        ulnar_flex = self.ulnar_flex_by_hand[hand]
+        ulnar_bucket = (
+            (round(ulnar_flex[0], 2), round(ulnar_flex[1], 2)) if ulnar_flex is not None else None
+        )
         cache_key = (
             hand,
             tuple(sorted((int(f), int(m)) for f, m in notes)),
             round(float(target_z), 4),
             round(float(target_y_bias), 4),
             bool(is_over),
+            ulnar_bucket,
         )
         cached = self.ik_solver._layered_cache.get(cache_key)
         if cached is not None:
@@ -677,6 +696,7 @@ class DualHandMotionPlanner:
             lock_wrist=lw,
             lock_wrist_xy_weight=12.0,
             lock_wrist_z_weight=240.0,
+            ulnar_flex=ulnar_flex,
         )
         _, ready_t, _, press_t = self.ik_solver.build_stage_targets(notes, regions, chosen_xy)
         q_press = self.ik_solver.solve_ik(
@@ -688,6 +708,7 @@ class DualHandMotionPlanner:
             lock_wrist=np.array([q_contact[0], q_contact[1], target_z], dtype=float),
             lock_wrist_xy_weight=80.0,
             lock_wrist_z_weight=180.0,
+            ulnar_flex=ulnar_flex,
         )
         q_ready = self.ik_solver.solve_ik(
             hand,
@@ -701,6 +722,7 @@ class DualHandMotionPlanner:
             ),
             lock_wrist_xy_weight=600.0,
             lock_wrist_z_weight=180.0,
+            ulnar_flex=ulnar_flex,
         )
         q_hover = q_press.copy()
         if is_over:
@@ -967,12 +989,16 @@ class DualHandMotionPlanner:
                 rh_prior[0] = max(rh_prior[0], mid_x + 0.5 * req_gap)
 
             if idx_l not in under_lh:
-                q_lh = self.ik_solver.get_posture_pack("LH", list(sl.notes), wrist_prior=lh_prior)
+                q_lh = self.ik_solver.get_posture_pack(
+                    "LH", list(sl.notes), wrist_prior=lh_prior, ulnar_flex=self.ulnar_flex_by_hand["LH"]
+                )
                 lh_segs[idx_l] = self._tuck_inactive_thumb(
                     replace(sl, q_hover=q_lh[0], q_ready=q_lh[1], q_contact=q_lh[2], q_press=q_lh[3])
                 )
             if idx_r not in under_rh:
-                q_rh = self.ik_solver.get_posture_pack("RH", list(sr.notes), wrist_prior=rh_prior)
+                q_rh = self.ik_solver.get_posture_pack(
+                    "RH", list(sr.notes), wrist_prior=rh_prior, ulnar_flex=self.ulnar_flex_by_hand["RH"]
+                )
                 rh_segs[idx_r] = self._tuck_inactive_thumb(
                     replace(sr, q_hover=q_rh[0], q_ready=q_rh[1], q_contact=q_rh[2], q_press=q_rh[3])
                 )

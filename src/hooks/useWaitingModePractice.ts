@@ -13,7 +13,9 @@ import type { AbPickStep } from "../components/ScoreViewer";
 import {
   createDefaultAbLoopBounds,
   normalizeAbLoopBounds,
+  resolveHandUlnarProfile,
   type AbLoopBounds,
+  type Hand,
   type OnsetSlice,
   type PracticeMode,
   type PracticeStep,
@@ -34,6 +36,15 @@ import {
   type PracticeAnalyticsState,
   type PracticeRepeatRecommendation,
 } from "../practice/practiceAnalytics";
+import {
+  createUlnarTelemetryState,
+  proposeNonDestructiveFlexUpgrade,
+  proposeUlnarTighteningSuggestion,
+  recordUlnarPracticeObservation,
+  type UlnarFlexUpgradeProposal,
+  type UlnarTelemetryState,
+  type UlnarTighteningSuggestion,
+} from "../practice/ulnarTelemetry";
 import { useScreenWakeLock } from "../practice/useScreenWakeLock";
 import {
   advanceWaitingHoldProgress,
@@ -214,6 +225,30 @@ export function useWaitingModePractice({
   const [practiceAnalytics, setPracticeAnalytics] = useState<PracticeAnalyticsState>(() =>
     createPracticeAnalyticsState(),
   );
+  const handSpanProfile = useStudioStore((s) => s.handSpanProfile);
+  const [ulnarTelemetry, setUlnarTelemetry] = useState<UlnarTelemetryState>(() =>
+    createUlnarTelemetryState(),
+  );
+  const [dismissedUlnarKey, setDismissedUlnarKey] = useState<string | null>(null);
+  const stepWrongHitsRef = useRef<Array<{ midi: number; timeSec: number }>>([]);
+  const stepEarlyReleaseRef = useRef<boolean>(false);
+  const lastStepDoneSecRef = useRef<number | null>(null);
+  const lastStepSliceByHandRef = useRef<Partial<Record<Hand, OnsetSlice>>>({});
+  const resetUlnarStepTracking = () => {
+    stepWrongHitsRef.current = [];
+    stepEarlyReleaseRef.current = false;
+    lastStepDoneSecRef.current = null;
+    lastStepSliceByHandRef.current = {};
+  };
+  const sliceByNoteUid = useMemo(() => {
+    const map = new Map<string, OnsetSlice>();
+    for (const slice of onsetSlices) {
+      for (const note of slice.notes) {
+        map.set(note.noteUid, slice);
+      }
+    }
+    return map;
+  }, [onsetSlices]);
   const [practiceReportOpen, setPracticeReportOpen] = useState<boolean>(false);
   const [handsRejoinSpeed, setHandsRejoinSpeed] = useState<{ from: number; to: number } | null>(
     null,
@@ -330,10 +365,60 @@ export function useWaitingModePractice({
     ],
   );
 
+  const ulnarTighteningSuggestion = useMemo<UlnarTighteningSuggestion | null>(() => {
+    const proposal = proposeUlnarTighteningSuggestion(ulnarTelemetry);
+    if (!proposal) return null;
+    const key = `tighten:${proposal.hand}:${proposal.startMeasure}`;
+    return dismissedUlnarKey === key ? null : proposal;
+  }, [ulnarTelemetry, dismissedUlnarKey]);
+
+  const ulnarUpgradeProposal = useMemo<{
+    hand: Hand;
+    pair: "3-4" | "4-5";
+    proposal: UlnarFlexUpgradeProposal;
+  } | null>(() => {
+    for (const hand of ["RH", "LH"] as const) {
+      const resolved = resolveHandUlnarProfile(handSpanProfile, hand);
+      if (!resolved) continue;
+      for (const pair of ["3-4", "4-5"] as const) {
+        const pairKey = pair === "3-4" ? "p34" : "p45";
+        const currentFlex = pair === "3-4" ? resolved.flex34 : resolved.flex45;
+        const cleanPasses = ulnarTelemetry.challengingCleanPasses[hand][pairKey];
+        const total = ulnarTelemetry.challengingTotalAttempts[hand][pairKey];
+        const missRate = total > 0 ? ulnarTelemetry.challengingMisstrikes[hand][pairKey] / total : 0;
+        const proposal = proposeNonDestructiveFlexUpgrade(currentFlex, cleanPasses, missRate);
+        if (proposal.shouldPrompt) {
+          const key = `upgrade:${hand}:${pair}:${proposal.suggestedFlex}`;
+          if (dismissedUlnarKey !== key) {
+            return { hand, pair, proposal };
+          }
+        }
+      }
+    }
+    return null;
+  }, [ulnarTelemetry, handSpanProfile, dismissedUlnarKey]);
+
+  const dismissUlnarSuggestion = () => {
+    if (ulnarTighteningSuggestion) {
+      setDismissedUlnarKey(
+        `tighten:${ulnarTighteningSuggestion.hand}:${ulnarTighteningSuggestion.startMeasure}`,
+      );
+      return;
+    }
+    if (ulnarUpgradeProposal) {
+      setDismissedUlnarKey(
+        `upgrade:${ulnarUpgradeProposal.hand}:${ulnarUpgradeProposal.pair}:${ulnarUpgradeProposal.proposal.suggestedFlex}`,
+      );
+    }
+  };
+
   const resetPracticeProgress = () => {
     setWaitingStateSync(createWaitingModeState());
     setLastWrongMidi(null);
     setPracticeAnalytics(createPracticeAnalyticsState());
+    setUlnarTelemetry(createUlnarTelemetryState());
+    setDismissedUlnarKey(null);
+    resetUlnarStepTracking();
     setHandsRejoinSpeed(null);
     setPracticeReportOpen(false);
   };
@@ -353,6 +438,7 @@ export function useWaitingModePractice({
     const target = rehearsal.at(index);
     setWaitingStateSync(createWaitingModeState(target?.stepIndex));
     setPracticeAnalytics(resetCurrentPracticePass);
+    resetUlnarStepTracking();
     if (playbackState !== "stopped") syncToPracticeStep(target ?? null, playbackState);
     else if (target?.primarySliceId) useStudioStore.getState().selectSlice(target.primarySliceId);
   };
@@ -447,7 +533,7 @@ export function useWaitingModePractice({
   const applyWaitingAdvanceSideEffects = (result: WaitingStepAdvanceResult) => {
     if (!result.completedStep) return;
 
-    const passCompleted = result.completedScore || result.loopWrapped;
+    const passCompleted = result.completedStep ? (result.completedScore || result.loopWrapped) : false;
     const nowSec = getWaitingClockSec();
     setPracticeAnalytics((prev) =>
       recordPracticeStepCompleted(prev, {
@@ -458,6 +544,62 @@ export function useWaitingModePractice({
         practiceMode: effectivePracticeMode,
       }),
     );
+
+    if (
+      guidedControllerRef.current?.studioMode !== "guided" &&
+      solveResult?.fingerByNoteUid
+    ) {
+      const slicesByHand = new Map<Hand, OnsetSlice>();
+      for (const note of result.completedStep.expectedNotes) {
+        if (!slicesByHand.has(note.hand)) {
+          const slice = sliceByNoteUid.get(note.noteUid);
+          if (slice) slicesByHand.set(note.hand, slice);
+        }
+      }
+      if (slicesByHand.size > 0) {
+        const extraMidisWithin80ms = stepWrongHitsRef.current
+          .filter((hit) => Math.abs(nowSec - hit.timeSec) <= 0.08)
+          .map((hit) => hit.midi);
+        const hadHeldEarlyRelease = stepEarlyReleaseRef.current;
+        const prevDoneSec = lastStepDoneSecRef.current;
+        const prevByHand = { ...lastStepSliceByHandRef.current };
+        const fingerByNoteUid = solveResult.fingerByNoteUid;
+        setUlnarTelemetry((prev) => {
+          let next = prev;
+          for (const [hand, slice] of slicesByHand.entries()) {
+            const prevSlice = prevByHand[hand] ?? null;
+            let extraDelaySec = 0;
+            if (prevDoneSec !== null && prevSlice && prevSlice.phraseId === slice.phraseId) {
+              const expectedGap = Math.max(
+                0.05,
+                (slice.onsetSec - prevSlice.onsetSec) / Math.max(0.25, playbackSpeed),
+              );
+              const actualGap = Math.max(0, nowSec - prevDoneSec);
+              extraDelaySec = Math.max(0, actualGap - expectedGap);
+            }
+            next = recordUlnarPracticeObservation(next, {
+              slice,
+              prevSlice,
+              fingerByNoteUid,
+              profile: handSpanProfile,
+              extraMidisWithin80ms,
+              hadHeldEarlyRelease,
+              extraDelaySec,
+            });
+          }
+          return next;
+        });
+        for (const [hand, slice] of slicesByHand.entries()) {
+          lastStepSliceByHandRef.current[hand] = slice;
+        }
+      }
+    }
+    stepWrongHitsRef.current = [];
+    stepEarlyReleaseRef.current = false;
+    lastStepDoneSecRef.current = passCompleted ? null : nowSec;
+    if (passCompleted) {
+      lastStepSliceByHandRef.current = {};
+    }
 
     clearFlashedWrongMidis();
     playAccompanimentNotes(result.completedStep);
@@ -571,6 +713,10 @@ export function useWaitingModePractice({
       if (isGuidedStage0) {
         guided!.handleStage0WrongNote(midi);
       } else {
+        stepWrongHitsRef.current = [
+          ...stepWrongHitsRef.current.slice(-11),
+          { midi, timeSec: getWaitingClockSec() },
+        ];
         setPracticeAnalytics((prev) =>
           recordPracticeStepFault(prev, activeStep, "wrong-note", midi),
         );
@@ -609,6 +755,7 @@ export function useWaitingModePractice({
       flashWrongMidi(midi);
     }
     if (!isGuidedStage0 && res.faultReason === "early-release") {
+      stepEarlyReleaseRef.current = true;
       setPracticeAnalytics((prev) =>
         recordPracticeStepFault(prev, activeStep, "early-release", midi),
       );
@@ -689,6 +836,7 @@ export function useWaitingModePractice({
     setPopoverOpen(false);
     cancelWaitingLoopGapIfActive(false);
     clearFlashedWrongMidis();
+    resetUlnarStepTracking();
     setWaitingStateSync(createWaitingModeState(step?.stepIndex));
     updatePlaybackState(step ? state : "paused");
     playbackEngineRef.current?.setMetronomePaused(true);
@@ -794,6 +942,9 @@ export function useWaitingModePractice({
 
   const handleResetPracticeAnalytics = () => {
     setPracticeAnalytics(createPracticeAnalyticsState());
+    setUlnarTelemetry(createUlnarTelemetryState());
+    setDismissedUlnarKey(null);
+    resetUlnarStepTracking();
     setHandsRejoinSpeed(null);
     setPracticeReportOpen(false);
   };
@@ -1060,6 +1211,10 @@ export function useWaitingModePractice({
     repeatRecommendations,
     totalPracticeFaults,
     practiceProgression,
+    ulnarTelemetry,
+    ulnarTighteningSuggestion,
+    ulnarUpgradeProposal,
+    dismissUlnarSuggestion,
     resetPracticeProgress,
     getWaitingStep: () => rehearsal.at(waitingStateRef.current.currentStepIndex),
     resetWaitingCursor: (stepIndex = 0) => setWaitingStateSync(createWaitingModeState(stepIndex)),

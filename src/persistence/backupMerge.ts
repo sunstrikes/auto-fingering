@@ -727,6 +727,40 @@ export async function previewPracticeBackupImport(
   };
 }
 
+function mergeHandSpanProfileUlnar(
+  preferred: WorkspacePrefs["handSpanProfile"],
+  other: WorkspacePrefs["handSpanProfile"],
+): WorkspacePrefs["handSpanProfile"] {
+  if (!preferred || !other) return preferred;
+  const prefByHand = preferred.ulnarByHand;
+  const otherByHand = other.ulnarByHand;
+  if (!otherByHand) return preferred;
+
+  const prefLh = prefByHand?.LH;
+  const prefRh = prefByHand?.RH;
+  const otherLh = otherByHand.LH;
+  const otherRh = otherByHand.RH;
+
+  const pickLhOther =
+    otherLh?.calibratedAt !== undefined &&
+    otherLh.calibratedAt > (prefLh?.calibratedAt ?? -Infinity);
+  const pickRhOther =
+    otherRh?.calibratedAt !== undefined &&
+    otherRh.calibratedAt > (prefRh?.calibratedAt ?? -Infinity);
+
+  if (!pickLhOther && !pickRhOther) return preferred;
+
+  const fallbackStd = { flex34: 1.0, flex45: 1.0, source: "preset" as const };
+  return {
+    ...preferred,
+    ulnarPreset: "custom",
+    ulnarByHand: {
+      LH: pickLhOther ? { ...otherLh } : { ...(prefLh ?? fallbackStd) },
+      RH: pickRhOther ? { ...otherRh } : { ...(prefRh ?? fallbackStd) },
+    },
+  };
+}
+
 /**
  * Unifies PieceProfiles across overlapping ScoreFingerprints, takes the `eventId`-deduplicated
  * union of PracticeEvents, deterministically replays Motor-FSRS to rebuild `derivedSnapshots`
@@ -840,6 +874,7 @@ export async function importPracticeBackup(
       continue;
     }
     const explicit = choiceByConflictId.get(`prefs:${scopeKey}`);
+    const userExplicitChoice = resolutions?.choicesByConflictId?.[`prefs:${scopeKey}`];
     const adopt =
       explicit !== undefined
         ? explicit === "adopt-imported"
@@ -848,7 +883,14 @@ export async function importPracticeBackup(
     const other = adopt ? locPref : impPref;
     const base = preferred.resumePractice ?? (preferred.scoreFingerprint ? { fingerprint: preferred.scoreFingerprint } : undefined);
     const resumePractice = base && other.resumePractice ? mergeResumeEvidence(base, other.resumePractice) : base;
-    const merged = resumePractice !== base ? { ...preferred, resumePractice } : preferred;
+    const mergedHandSpanProfile =
+      userExplicitChoice === undefined
+        ? mergeHandSpanProfileUlnar(preferred.handSpanProfile, other.handSpanProfile)
+        : preferred.handSpanProfile;
+    let merged = resumePractice !== base ? { ...preferred, resumePractice } : preferred;
+    if (mergedHandSpanProfile !== preferred.handSpanProfile) {
+      merged = { ...merged, handSpanProfile: mergedHandSpanProfile };
+    }
     if (adopt || merged !== locPref) {
       mergedPrefs.push(merged);
       effectivePrefsByScope.set(scopeKey, merged);

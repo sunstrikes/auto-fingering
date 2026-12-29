@@ -607,6 +607,92 @@ def _make_nominal_playing_qpos(
     return np.clip(q, rig.q_lo, rig.q_hi)
 
 
+def normalize_ulnar_flex(ulnar_flex: tuple[float, float] | None) -> tuple[float, float] | None:
+    """Return clamped `(flex34, flex45)` or `None` when standard (`>= 1.0 - 1e-6`)."""
+    if ulnar_flex is None:
+        return None
+    f34 = max(0.0, min(1.0, float(ulnar_flex[0])))
+    f45 = max(0.0, min(1.0, float(ulnar_flex[1])))
+    if f34 >= 1.0 - 1e-6 and f45 >= 1.0 - 1e-6:
+        return None
+    return (f34, f45)
+
+
+def compute_ulnar_tendon_energy(
+    q: np.ndarray,
+    ulnar_flex: tuple[float, float] | None,
+    *,
+    active_fingers: set[int] | frozenset[int] | None = None,
+) -> float:
+    """Compute scalar biomechanical strain energy from ulnar juncturae tendinum coupling on 28-DoF pose `q`.
+
+    Uses empirically verified `piano_hands_m.xml` joint conventions (identical for LH & RH):
+      - `+mcp_abd` (indices 16, 20, 24 for f3, f4, f5) moves ulnarward -> splay = q[b] - q[a].
+      - `+mcp_flex` (indices 17, 21, 25) flexes downward toward keybed; `-mcp_flex` lifts dorsally.
+    Returns strictly `0.0` when `ulnar_flex` is `None` or `(1.0, 1.0)`.
+    """
+    norm = normalize_ulnar_flex(ulnar_flex)
+    if norm is None:
+        return 0.0
+    s34 = 1.0 - norm[0]
+    s45 = 1.0 - norm[1]
+    s35 = 0.6 * s34 + 0.4 * s45
+    energy = 0.0
+
+    # 1. Abduction splay & reverse crossover energy (calibrated to MJCF neutral fan)
+    for fa, fb, abd_a, abd_b, stiff, comf_base, comf_slope, max_base, max_slope, w_soft, w_hard in (
+        (3, 4, 16, 20, s34, 0.24, 0.10, 0.44, 0.20, 2.8, 22.0),
+        (4, 5, 20, 24, s45, 0.28, 0.12, 0.50, 0.22, 2.2, 16.0),
+    ):
+        if stiff <= 1e-6:
+            continue
+        both_act = active_fingers is None or ((fa in active_fingers) and (fb in active_fingers))
+        any_act = active_fingers is None or ((fa in active_fingers) or (fb in active_fingers))
+        if not any_act:
+            continue
+        p_scale = 1.0 if both_act else 0.20
+        d_abd = float(q[abd_b] - q[abd_a])
+        splay_comf = max(0.14, comf_base - comf_slope * stiff)
+        splay_max = max(0.24, max_base - max_slope * stiff)
+        if d_abd > splay_comf:
+            energy += w_soft * stiff * p_scale * ((d_abd - splay_comf) ** 2)
+        if d_abd > splay_max:
+            energy += w_hard * stiff * p_scale * ((d_abd - splay_max) ** 2)
+        if both_act and d_abd < -0.18:
+            energy += 10.0 * stiff * ((-0.18 - d_abd) ** 2)
+
+    if s35 > 1e-6 and (active_fingers is None or ((3 in active_fingers) and (5 in active_fingers))):
+        d_abd35 = float(q[24] - q[16])
+        splay35_max = max(0.42, 0.76 - 0.30 * s35)
+        if d_abd35 > splay35_max:
+            energy += 10.0 * s35 * ((d_abd35 - splay35_max) ** 2)
+
+    # 2. Asymmetric extensor tendon coupling (juncturae tendinum) across MCP flexion differences
+    for fa, fb, mcp_a, mcp_b, stiff, w_a_down_b_up, w_b_down_a_up in (
+        (3, 4, 17, 21, s34, 4.5, 3.0),
+        (4, 5, 21, 25, s45, 2.2, 3.6),
+    ):
+        if stiff <= 1e-6:
+            continue
+        both_act = active_fingers is None or ((fa in active_fingers) and (fb in active_fingers))
+        any_act = active_fingers is None or ((fa in active_fingers) or (fb in active_fingers))
+        if not any_act:
+            continue
+        if both_act:
+            deadzone = max(0.24, 0.46 - 0.20 * stiff)
+            c_scale = 1.0
+        else:
+            deadzone = max(0.32, 0.56 - 0.20 * stiff) if (fa == 3 and fb == 4) else max(0.42, 0.68 - 0.20 * stiff)
+            c_scale = 0.25 if (fa == 3 and fb == 4) else 0.12
+        diff_ab = float(q[mcp_a] - q[mcp_b])
+        if diff_ab > deadzone:
+            energy += w_a_down_b_up * stiff * c_scale * ((diff_ab - deadzone) ** 2)
+        elif -diff_ab > deadzone:
+            energy += w_b_down_a_up * stiff * c_scale * (((-diff_ab) - deadzone) ** 2)
+
+    return float(energy)
+
+
 class HandIKSolver:
     """OSQP damped quadratic-program IK solver with convex key-surface contact regions."""
 
@@ -696,10 +782,16 @@ class HandIKSolver:
         wrist_prior_xy_weight: float = 10.0,
         q_anchor: np.ndarray | None = None,
         q_anchor_weights: np.ndarray | None = None,
+        ulnar_flex: tuple[float, float] | None = None,
     ) -> tuple[np.ndarray, dict[int, tuple[float, float]]]:
         rig = self.rig_index.hands[hand]
         q_nom = _make_nominal_playing_qpos(rig, notes, has_black)
         q_cur = np.clip(q_init.copy() if q_init is not None else q_nom.copy(), rig.q_lo, rig.q_hi)
+        ulnar_norm = normalize_ulnar_flex(ulnar_flex)
+        stiff34 = 0.0 if ulnar_norm is None else (1.0 - ulnar_norm[0])
+        stiff45 = 0.0 if ulnar_norm is None else (1.0 - ulnar_norm[1])
+        stiff35 = 0.6 * stiff34 + 0.4 * stiff45
+        has_ulnar_stiffness = (stiff34 > 1e-6) or (stiff45 > 1e-6)
 
         span_semitones = (max(m for _, m in notes) - min(m for _, m in notes)) if len(notes) > 1 else 0
         wide_span = span_semitones >= 7
@@ -818,6 +910,18 @@ class HandIKSolver:
                         ]
 
         mujoco.mj_resetData(self.model, self.d_ik)
+        if has_ulnar_stiffness:
+            # Anti-cheat PIP regularization on inactive/suspended ulnar fingers around pip_rest
+            # (active white/black fingers keep natural curl flexibility; only extreme PIP>1.35 is penalized in-loop),
+            # plus mild wrist-compensation stiffness so IK shares strain rather than extreme wrist twist.
+            s_max = max(stiff34, stiff45)
+            w_reg[3:6] += np.array([1.0 * s_max, 0.4 * s_max, 1.2 * s_max], dtype=float)
+            if 3 not in active_set:
+                w_reg[18] += 1.2 * stiff34
+            if 4 not in active_set:
+                w_reg[22] += 1.8 * s_max
+            if 5 not in active_set:
+                w_reg[26] += 1.2 * stiff45
         base_w_tip = np.array([4200.0, 3200.0, 5200.0], dtype=float)
         white_note_set = {f for f, m in notes if not is_black_key(m)}
 
@@ -836,6 +940,142 @@ class HandIKSolver:
                 pitch_clamped = min(0.45, max(-0.12, float(q_cur[4])))
                 H[4, 4] += 2400.0
                 g[4] += 2400.0 * (q_cur[4] - pitch_clamped)
+
+            # Active-Set ulnar juncturae tendinum coupling (abduction splay resistance + asymmetric MCP extensor lock).
+            # Dimensionally calibrated to fingertip angular stiffness (~27 N*m/rad^2) so comfortable adjacent
+            # white-key steps stay cleanly planted while wide 3-4/4-5 stretches & reverse B/W shear build real resistance.
+            # Strictly skipped when standard (flex34 == 1.0, flex45 == 1.0) for bitwise zero drift.
+            if has_ulnar_stiffness:
+                for fa, fb, abd_a, abd_b, stiff, comf_base, comf_slope, max_base, max_slope, w_soft, w_hard in (
+                    (3, 4, 16, 20, stiff34, 0.24, 0.10, 0.44, 0.20, 2.8, 22.0),
+                    (4, 5, 20, 24, stiff45, 0.28, 0.12, 0.50, 0.22, 2.2, 16.0),
+                ):
+                    if stiff <= 1e-6:
+                        continue
+                    both_active = (fa in active_set) and (fb in active_set)
+                    pair_scale = 1.0 if both_active else 0.35
+                    d_abd = float(q_cur[abd_b] - q_cur[abd_a])
+                    splay_comf = max(0.14, comf_base - comf_slope * stiff)
+                    splay_max = max(0.24, max_base - max_slope * stiff)
+                    if d_abd > splay_comf:
+                        r_soft = d_abd - splay_comf
+                        w_s = w_soft * stiff * pair_scale
+                        if both_active:
+                            H[abd_b, abd_b] += w_s
+                            H[abd_a, abd_a] += w_s
+                            H[abd_b, abd_a] -= w_s
+                            H[abd_a, abd_b] -= w_s
+                            g[abd_b] += w_s * r_soft
+                            g[abd_a] -= w_s * r_soft
+                        elif fa in active_set and fb not in active_set:
+                            H[abd_b, abd_b] += w_s
+                            g[abd_b] += w_s * r_soft
+                        elif fb in active_set and fa not in active_set:
+                            H[abd_a, abd_a] += w_s
+                            g[abd_a] -= w_s * r_soft
+                    if d_abd > splay_max:
+                        r_hard = d_abd - splay_max
+                        w_h = w_hard * stiff * pair_scale
+                        if both_active:
+                            H[abd_b, abd_b] += w_h
+                            H[abd_a, abd_a] += w_h
+                            H[abd_b, abd_a] -= w_h
+                            H[abd_a, abd_b] -= w_h
+                            g[abd_b] += w_h * r_hard
+                            g[abd_a] -= w_h * r_hard
+                        elif fa in active_set and fb not in active_set:
+                            H[abd_b, abd_b] += w_h
+                            g[abd_b] += w_h * r_hard
+                        elif fb in active_set and fa not in active_set:
+                            H[abd_a, abd_a] += w_h
+                            g[abd_a] -= w_h * r_hard
+                    if both_active and d_abd < -0.18:
+                        r_rev = d_abd + 0.18
+                        w_r = 10.0 * stiff
+                        H[abd_b, abd_b] += w_r
+                        H[abd_a, abd_a] += w_r
+                        H[abd_b, abd_a] -= w_r
+                        H[abd_a, abd_b] -= w_r
+                        g[abd_b] += w_r * r_rev
+                        g[abd_a] -= w_r * r_rev
+
+                if stiff35 > 1e-6 and (3 in active_set) and (5 in active_set):
+                    d_abd35 = float(q_cur[24] - q_cur[16])
+                    splay35_max = max(0.42, 0.76 - 0.30 * stiff35)
+                    if d_abd35 > splay35_max:
+                        r35 = d_abd35 - splay35_max
+                        w35 = 10.0 * stiff35
+                        H[24, 24] += w35
+                        H[16, 16] += w35
+                        H[24, 16] -= w35
+                        H[16, 24] -= w35
+                        g[24] += w35 * r35
+                        g[16] -= w35 * r35
+
+                # Active-set PIP over-curl anti-cheat for active ulnar fingers
+                for f_u, idx_pip, s_u in ((3, 18, stiff34), (4, 22, max(stiff34, stiff45)), (5, 26, stiff45)):
+                    if s_u > 1e-6 and f_u in active_set and float(q_cur[idx_pip]) > 1.35:
+                        r_pip = float(q_cur[idx_pip]) - 1.35
+                        w_p = 4.0 * s_u
+                        H[idx_pip, idx_pip] += w_p
+                        g[idx_pip] += w_p * r_pip
+
+                # Asymmetric MCP extensor coupling: +mcp_flex presses downward, -mcp_flex lifts dorsally.
+                # Lifting finger 4 while 3 or 5 presses incurs strongest juncturae resistance.
+                # For active-vs-inactive pairs, soften coupling so trailing fingers sympathetically droop
+                # without lifting active pressed fingers off the keybed.
+                for fa, fb, mcp_a, mcp_b, stiff, w_a_down_b_up, w_b_down_a_up in (
+                    (3, 4, 17, 21, stiff34, 4.5, 3.0),
+                    (4, 5, 21, 25, stiff45, 2.2, 3.6),
+                ):
+                    if stiff <= 1e-6:
+                        continue
+                    both_active = (fa in active_set) and (fb in active_set)
+                    any_active = (fa in active_set) or (fb in active_set)
+                    if not any_active:
+                        continue
+                    # When one finger is merely hovering passively, only couple the passive finger gently
+                    # (and apply a wider deadzone for 4-down/5-hover since 5 has independent extensor digiti minimi).
+                    if both_active:
+                        deadzone = max(0.24, 0.46 - 0.20 * stiff)
+                        c_scale = 1.0
+                    else:
+                        deadzone = max(0.32, 0.56 - 0.20 * stiff) if (fa == 3 and fb == 4) else max(0.42, 0.68 - 0.20 * stiff)
+                        c_scale = 0.55 if (fa == 3 and fb == 4) else 0.30
+                    diff_ab = float(q_cur[mcp_a] - q_cur[mcp_b])
+                    if diff_ab > deadzone:
+                        r_cpl = diff_ab - deadzone
+                        w_c = w_a_down_b_up * stiff * c_scale
+                        if both_active:
+                            H[mcp_a, mcp_a] += w_c
+                            H[mcp_b, mcp_b] += w_c
+                            H[mcp_a, mcp_b] -= w_c
+                            H[mcp_b, mcp_a] -= w_c
+                            g[mcp_a] += w_c * r_cpl
+                            g[mcp_b] -= w_c * r_cpl
+                        elif fa in active_set and fb not in active_set:
+                            # Pull inactive b sympathetically downward toward active a without yanking a off its key
+                            H[mcp_b, mcp_b] += w_c
+                            g[mcp_b] -= w_c * r_cpl
+                        else:
+                            H[mcp_a, mcp_a] += w_c
+                            g[mcp_a] += w_c * r_cpl
+                    elif -diff_ab > deadzone:
+                        r_cpl = (-diff_ab) - deadzone
+                        w_c = w_b_down_a_up * stiff * c_scale
+                        if both_active:
+                            H[mcp_b, mcp_b] += w_c
+                            H[mcp_a, mcp_a] += w_c
+                            H[mcp_b, mcp_a] -= w_c
+                            H[mcp_a, mcp_b] -= w_c
+                            g[mcp_b] += w_c * r_cpl
+                            g[mcp_a] -= w_c * r_cpl
+                        elif fb in active_set and fa not in active_set:
+                            H[mcp_a, mcp_a] += w_c
+                            g[mcp_a] -= w_c * r_cpl
+                        else:
+                            H[mcp_b, mcp_b] += w_c
+                            g[mcp_b] += w_c * r_cpl
 
             max_err = 0.0
             clear_err = 0.0
@@ -1152,6 +1392,7 @@ class HandIKSolver:
         wrist_prior_xy_weight: float = 10.0,
         q_anchor: np.ndarray | None = None,
         q_anchor_weights: np.ndarray | None = None,
+        ulnar_flex: tuple[float, float] | None = None,
     ) -> np.ndarray:
         """Solve fixed-target IK returning joint configuration qpos."""
         q_opt, _ = self._solve_ik_core(
@@ -1170,6 +1411,7 @@ class HandIKSolver:
             wrist_prior_xy_weight=wrist_prior_xy_weight,
             q_anchor=q_anchor,
             q_anchor_weights=q_anchor_weights,
+            ulnar_flex=ulnar_flex,
         )
         return q_opt
 
@@ -1190,6 +1432,7 @@ class HandIKSolver:
         wrist_prior_xy_weight: float = 10.0,
         q_anchor: np.ndarray | None = None,
         q_anchor_weights: np.ndarray | None = None,
+        ulnar_flex: tuple[float, float] | None = None,
     ) -> tuple[np.ndarray, dict[int, tuple[float, float]]]:
         """Jointly optimize hand qpos and key-surface contact points (c_x, c_y) within feasible boxes."""
         return self._solve_ik_core(
@@ -1208,6 +1451,7 @@ class HandIKSolver:
             wrist_prior_xy_weight=wrist_prior_xy_weight,
             q_anchor=q_anchor,
             q_anchor_weights=q_anchor_weights,
+            ulnar_flex=ulnar_flex,
         )
 
     def build_stage_targets(
@@ -1286,8 +1530,13 @@ class HandIKSolver:
         wrist_prior_xy_weight: float = 10.0,
         finger_x_offsets: Mapping[int, float] | None = None,
         finger_y_offsets: Mapping[int, float] | None = None,
+        ulnar_flex: tuple[float, float] | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Return (q_hover, q_ready, q_contact, q_press) for a set of (finger, midi) notes."""
+        ulnar_norm = normalize_ulnar_flex(ulnar_flex)
+        ulnar_bucket = (
+            (round(ulnar_norm[0], 2), round(ulnar_norm[1], 2)) if ulnar_norm is not None else None
+        )
         prior_bucket = (
             tuple(round(float(v), 2) for v in wrist_prior) if wrist_prior is not None else None
         )
@@ -1299,7 +1548,7 @@ class HandIKSolver:
             if finger_y_offsets
             else (),
         )
-        key = (hand, tuple(sorted(notes)), prior_bucket, round(wrist_prior_xy_weight, 1), offset_key)
+        key = (hand, tuple(sorted(notes)), prior_bucket, round(wrist_prior_xy_weight, 1), offset_key, ulnar_bucket)
         cached = self._cache.get(key)
         if cached is not None:
             return cached
@@ -1330,6 +1579,7 @@ class HandIKSolver:
             wrist_prior=wrist_prior,
             wrist_prior_xy_weight=wrist_prior_xy_weight,
             tip_weights=tw,
+            ulnar_flex=ulnar_norm,
         )
         # Stage 1b (Two-Zone White Key L-Shape): If a white finger on a mixed black+white chord hit the
         # rear ceiling (y_max) of its front wide pad AND its upper rear_geom corridor geometrically fits
@@ -1362,6 +1612,7 @@ class HandIKSolver:
                     wrist_prior=wrist_prior,
                     wrist_prior_xy_weight=wrist_prior_xy_weight,
                     tip_weights=tw,
+                    ulnar_flex=ulnar_norm,
                 )
                 rig = self.rig_index.hands[hand]
                 self.d_ik.qpos[rig.qpos_idx] = q_contact_u
@@ -1435,6 +1686,7 @@ class HandIKSolver:
             lock_wrist_xy_weight=120.0,
             lock_wrist_z_weight=4.0 if (has_black and len(notes) == 2) else 22.0,
             tip_weights=tw,
+            ulnar_flex=ulnar_norm,
         )
         if wrist_prior is not None:
             rig = self.rig_index.hands[hand]
@@ -1462,6 +1714,7 @@ class HandIKSolver:
                     wrist_prior_xy_weight=0.0,
                     finger_x_offsets=finger_x_offsets,
                     finger_y_offsets=finger_y_offsets,
+                    ulnar_flex=ulnar_norm,
                 )
                 self.d_ik.qpos[rig.qpos_idx] = fb_pack[3]
                 mujoco.mj_kinematics(self.model, self.d_ik)
@@ -1489,6 +1742,7 @@ class HandIKSolver:
             has_black=has_black,
             lock_wrist=wrist_anchor + np.array([0.0, 0.0, 0.002]),
             lock_wrist_xy_weight=800.0,
+            ulnar_flex=ulnar_norm,
         )
         if has_black and (abs(float(q_press[5])) > 0.25 or abs(float(q_press[3])) > 0.22 or wrist_shifted):
             q_hover_prior = q_ready.copy()
@@ -1508,6 +1762,7 @@ class HandIKSolver:
                 has_black=has_black,
                 q_anchor=q_hover_prior,
                 q_anchor_weights=w_hover_anchor,
+                ulnar_flex=ulnar_norm,
             )
         elif has_black and (abs(float(q_press[5])) > 0.13 or abs(float(q_press[3])) > 0.14):
             q_hover_prior = q_ready.copy()
@@ -1526,6 +1781,7 @@ class HandIKSolver:
                 has_black=has_black,
                 q_anchor=q_hover_prior,
                 q_anchor_weights=w_hover_anchor,
+                ulnar_flex=ulnar_norm,
             )
         else:
             q_hover = self.solve_ik(
@@ -1536,6 +1792,7 @@ class HandIKSolver:
                 has_black=has_black,
                 lock_wrist=wrist_anchor + np.array([0.0, 0.0, 0.008]),
                 lock_wrist_xy_weight=800.0,
+                ulnar_flex=ulnar_norm,
             )
         result = (q_hover, q_ready, q_contact, q_press)
         self._cache[key] = result
@@ -1548,6 +1805,7 @@ class HandIKSolver:
         *,
         wrist_prior: np.ndarray | None = None,
         wrist_prior_xy_weight: float = 10.0,
+        ulnar_flex: tuple[float, float] | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Return (q_hover, q_ready, q_press) for a set of (finger, midi) notes."""
         q_hover, q_ready, _, q_press = self.get_posture_pack(
@@ -1555,6 +1813,7 @@ class HandIKSolver:
             notes,
             wrist_prior=wrist_prior,
             wrist_prior_xy_weight=wrist_prior_xy_weight,
+            ulnar_flex=ulnar_flex,
         )
         return q_hover, q_ready, q_press
 
@@ -1566,6 +1825,7 @@ class HandIKSolver:
         q_from: np.ndarray,
         q_to: np.ndarray,
         alpha: float = 0.5,
+        ulnar_flex: tuple[float, float] | None = None,
     ) -> np.ndarray:
         """Compute intermediate posture pinning held fingertip(s) while entering fingers align over destination XY."""
         _ = alpha
@@ -1624,6 +1884,7 @@ class HandIKSolver:
             tip_weights=tip_weights,
             q_anchor=q_to,
             q_anchor_weights=w_anchor,
+            ulnar_flex=ulnar_flex,
         )
 
     def solve_substitution_bridge(
@@ -1637,6 +1898,7 @@ class HandIKSolver:
         q_to: np.ndarray,
         finger_x_offsets: Mapping[int, float] | None = None,
         finger_y_offsets: Mapping[int, float] | None = None,
+        ulnar_flex: tuple[float, float] | None = None,
     ) -> np.ndarray:
         """Solve simultaneous dual-pad bridge posture for silent finger substitution on the same key."""
         _ = sub_midi
@@ -1661,6 +1923,7 @@ class HandIKSolver:
             wrist_prior_xy_weight=14.0,
             max_iters=22,
             tip_weights=tip_weights,
+            ulnar_flex=ulnar_flex,
         )
 
 

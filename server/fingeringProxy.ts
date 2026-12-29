@@ -15,12 +15,19 @@ const DEFAULT_MAX_DISK_ENTRIES = 256;
 const DEFAULT_TIMEOUT_MS = 180_000;
 const DISK_CACHE_SCHEMA_VERSION = 1;
 
+export interface HandAnatomyPayload {
+  spanScale: number;
+  flex34: number;
+  flex45: number;
+}
+
 export interface HandPredictPayload {
   hand: "RH" | "LH";
   sec: number;
   notes: number[][];
   anchors?: number[] | null;
   other_hand_notes?: number[][] | null;
+  anatomy?: HandAnatomyPayload | null;
 }
 
 export interface FingeringPredictRequest {
@@ -122,6 +129,22 @@ function readJsonBody(req: IncomingMessage): Promise<unknown> {
   });
 }
 
+function quantizeAnatomyValue(raw: unknown, lo: number, hi: number, fallback = 1.0): number {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return fallback;
+  const clamped = Math.max(lo, Math.min(hi, raw));
+  return Number((Math.round(clamped * 20) / 20).toFixed(2));
+}
+
+function normalizeHandAnatomy(raw: unknown): HandAnatomyPayload | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const obj = raw as Record<string, unknown>;
+  const spanScale = quantizeAnatomyValue(obj.spanScale ?? obj.span_scale, 0.7, 1.3, 1.0);
+  const flex34 = quantizeAnatomyValue(obj.flex34, 0.0, 1.0, 1.0);
+  const flex45 = quantizeAnatomyValue(obj.flex45, 0.0, 1.0, 1.0);
+  if (spanScale === 1.0 && flex34 === 1.0 && flex45 === 1.0) return undefined;
+  return { spanScale, flex34, flex45 };
+}
+
 function validatePredictRequest(raw: unknown): FingeringPredictRequest | null {
   if (!raw || typeof raw !== "object") return null;
   const obj = raw as Record<string, unknown>;
@@ -133,6 +156,7 @@ function validatePredictRequest(raw: unknown): FingeringPredictRequest | null {
     if (h.hand !== "RH" && h.hand !== "LH") return null;
     if (typeof h.sec !== "number" || !Number.isFinite(h.sec) || h.sec <= 0) return null;
     if (!Array.isArray(h.notes)) return null;
+    const anatomy = normalizeHandAnatomy(h.anatomy);
     hands.push({
       hand: h.hand,
       sec: h.sec,
@@ -141,6 +165,7 @@ function validatePredictRequest(raw: unknown): FingeringPredictRequest | null {
       ...(Array.isArray(h.other_hand_notes)
         ? { other_hand_notes: h.other_hand_notes as number[][] }
         : {}),
+      ...(anatomy ? { anatomy } : {}),
     });
   }
   return {
@@ -379,13 +404,20 @@ export function computePredictCacheKey(
 ): string {
   const canonicalHands = [...req.hands]
     .sort((a, b) => a.hand.localeCompare(b.hand))
-    .map((h) => [
-      h.hand,
-      Number(h.sec.toFixed(8)),
-      h.notes,
-      h.anchors ?? [],
-      h.other_hand_notes ?? null,
-    ]);
+    .map((h) => {
+      const anat = normalizeHandAnatomy(h.anatomy);
+      const base: unknown[] = [
+        h.hand,
+        Number(h.sec.toFixed(8)),
+        h.notes,
+        h.anchors ?? [],
+        h.other_hand_notes ?? null,
+      ];
+      if (anat) {
+        base.push([anat.spanScale, anat.flex34, anat.flex45]);
+      }
+      return base;
+    });
   return createHash("sha256")
     .update(JSON.stringify([modelFingerprint, canonicalHands]))
     .digest("hex");

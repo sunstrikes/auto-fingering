@@ -44,11 +44,18 @@ flowchart LR
 
 | 指法风格 | 运行位置 | 说明 |
 | --- | --- | --- |
-| 高精度服务（默认） | 本地 Python 按需子进程（`/api/fingering`） | V4.0 (`V4-PureReal4`) 四模型 3D 物理集成（2 个层次化 Slice-Note + 1 个 HybridConformerGraph + 1 个 PhysicsSliceBiLSTM，内置 28-DoF MuJoCo 1/2 阶物理与二阶 CRF，零旧教师蒸馏），优先使用轻量 ONNX Runtime，推理完即退出并写入磁盘缓存 |
+| 高精度服务（默认） | 本地 Python 按需子进程（`/api/fingering`） | V4.5 (`V4.5-UlnarCond3`) 三模型解剖条件 3D 物理集成（层次化 Slice-Note + HybridConformerGraph + PhysicsSliceBiLSTM，内置 28-DoF MuJoCo 1/2 阶物理、3x3 尺侧肌腱耦合图谱与 `HandAnatomyFiLM`），优先使用轻量 ONNX Runtime，推理完即退出并写入磁盘缓存 |
 | 乐句模型 | 浏览器 Web Worker（约 164 KiB） | 量化双向 LSTM + CRF，无需后端即可离线运行 |
 | 轻量网络 | 浏览器 Web Worker（约 120 KiB） | 时序卷积网络（TCN），体积更小 |
 | Lumikey | 浏览器 Web Worker（约 790 KiB） | 带指法历史的预训练 Transformer |
 | 经典 | 浏览器 Web Worker（零权重） | 纯人体工学代价、重复音型与约束搜索 |
+
+#### V4.5 (`V4.5-UlnarCond3`) 尺侧肌腱耦合条件指法与标准精度升级
+
+在 V4.0 纯真实演奏 3D 物理 CRF 架构基础上，V4.5 新增零中心 `HandAnatomyFiLM`、3x3 二维双线性 MuJoCo 尺侧肌腱耦合增量图谱（`mujoco_physics_atlas_ulnar.npz`）与三元尺侧振荡应变通道，并通过局部风险窗反事实双轨蒸馏训练（[GitHub Release `weights-v4.5-onnx`](https://github.com/sunstrikes/auto-fingering/releases/tag/weights-v4.5-onnx) / [HuggingFace `strike333/auto-fingering-v2`](https://huggingface.co/strike333/auto-fingering-v2)）。前端支持「初学护手 / 进阶过渡 / 标准演奏」预设、30 秒两指锚定 MIDI 标定、一键对比标准版与 3D 关节应变热区高亮：
+
+- **标准模式零回归且更轻更快**（`anatomy=[1.0, 1.0, 1.0]`，3 模型 76.5 MiB 压缩 ONNX 对比 V4.0 四模型 100 MiB）：未碰 `sequence-test.json`（54 首，7,994 音）达 **`71.99%` marg / `71.25%` vit**（较 V4.0 提升 `+0.59 / +0.48 pp`）；未碰 `test_v2.json` 达 **`72.32%` marg / `71.50%` vit**（提升 `+0.58 / +0.40 pp`）。
+- **Ulnar-Beginner 3D MuJoCo 闭环基准**（初学肌腱约束 `flex34=0.20, flex45=0.30`）：平均尺侧肌腱能由 `0.1276` 降至 **`0.0370`（-71.0%）**，高应变切片由 `14.5%` 降至 **`5.1%`**，快速 3–4/4–5 交替由 14 次降至 **3 次**，持音尺侧锁死清零（`1 -> 0`），同时拜厄/车尔尼常规邻键 4 指保留率维持 **`100.0%`**。
 
 #### V4.0 (`V4-PureReal4`) 性能与物理一致性提升
 
