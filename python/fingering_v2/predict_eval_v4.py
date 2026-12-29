@@ -36,6 +36,7 @@ from models.dual_hand_physics_refiner import (  # noqa: E402
     compute_stage2_physics_trajectory_features,
 )
 from models.heads import compute_pair_rel_features  # noqa: E402
+from models.slice_argi import encode_other_hand_slices  # noqa: E402
 from models.v4_architectures import V4FingeringBase, build_v4_model  # noqa: E402
 from train import load_checkpoint_model, predict_full_sequence  # noqa: E402
 from train_v4 import predict_v4_sequence  # noqa: E402
@@ -63,6 +64,9 @@ def load_v4_or_legacy(path: Path, device: torch.device) -> tuple[torch.nn.Module
             use_slice_lattice=cfg.get("use_slice_lattice", True),
             same_slice_barrier=cfg.get("same_slice_barrier", 0.0),
             use_trigram_physics=cfg.get("use_trigram_physics", False),
+            use_chord_trigram=cfg.get("use_chord_trigram", False),
+            use_wrist_feedback=cfg.get("use_wrist_feedback", False),
+            use_slice_argi=cfg.get("use_slice_argi", False),
         ).to(device)
         missing, unexpected = m.load_state_dict(ckpt["state_dict"], strict=False)
         bad_missing = [k for k in missing if not k.startswith("physics_engine.")]
@@ -242,6 +246,9 @@ def stage1_compute_potentials(
     hu, hv = extract_held_edges(enc["t_sec"], enc["dur_sec"], enc["slice_ids"])
     enc["held_u"] = hu
     enc["held_v"] = hv
+    if example.get("other_hand_notes"):
+        t0_tick = int(min(nt[0] for nt in example["notes"]))
+        enc.update(encode_other_hand_slices(example["other_hand_notes"], t0_tick, float(example["sec"]), int(enc["hand_sign"])))
     n = len(enc["x"])
 
     voice_u, voice_v = enc["voice_u"], enc["voice_v"]

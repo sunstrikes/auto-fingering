@@ -67,6 +67,7 @@ UNARY_PHYS_DIM = 8
 TRANS_PHYS_DIM = 18
 EDGE_PHYS_DIM = 18
 TRIGRAM_PHYS_DIM = 7
+CHORD_TRIGRAM_PHYS_DIM = 10
 
 
 def load_mujoco_atlas(path: Path = ATLAS_PATH) -> dict[str, np.ndarray]:
@@ -164,6 +165,8 @@ class BiomechanicalPhysicsEngine(nn.Module):
         self.register_buffer("trig_ac_eq_125", torch.from_numpy((fa3 == fc3).astype(np.float32)), persistent=False)
         self.register_buffer("trig_zigzag_125", torch.from_numpy((((fa3 < fb3) & (fb3 > fc3)) | ((fa3 > fb3) & (fb3 < fc3))).astype(np.float32)), persistent=False)
         self.register_buffer("trig_rep_rot_125", torch.from_numpy((((fa3 > fb3) & (fb3 > fc3)) | ((fa3 < fb3) & (fb3 < fc3))).astype(np.float32)), persistent=False)
+        self.register_buffer("trig_ab_inc_125", torch.from_numpy((fa3 < fb3).astype(np.float32)), persistent=False)
+        self.register_buffer("trig_bc_inc_125", torch.from_numpy((fb3 < fc3).astype(np.float32)), persistent=False)
 
     def _lookup_tables(
         self,
@@ -410,18 +413,23 @@ class BiomechanicalPhysicsEngine(nn.Module):
         t_sec: torch.Tensor,
         slice_ids: torch.Tensor,
         valid_mask: torch.Tensor,
+        include_chord: bool = False,
     ) -> torch.Tensor:
-        """Compute exact 2nd-order 3-note Minimum-Jerk 3D MuJoCo wrist acceleration & scale kinematics `(B, T, 125, 7)`."""
+        """Compute exact 2nd-order 3-note Minimum-Jerk 3D MuJoCo wrist acceleration & scale kinematics.
+
+        Returns `(B, T, 125, 7)` by default, or `(B, T, 125, 10)` when `include_chord=True`
+        adding cross-chord & intra-chord 2nd-order wrist coherence/shift/voice-continuity channels.
+        """
         B, T = pos.shape
-        out = pos.new_zeros((B, T, 125, TRIGRAM_PHYS_DIM))
+        out_dim = CHORD_TRIGRAM_PHYS_DIM if include_chord else TRIGRAM_PHYS_DIM
+        out = pos.new_zeros((B, T, 125, out_dim))
         if T <= 2:
             return out
 
+        v3 = valid_mask[:, 2:] & valid_mask[:, 1:-1] & valid_mask[:, :-2]
         # Only active on 3 sequential notes across distinct onset slices
         seq3 = (
-            valid_mask[:, 2:]
-            & valid_mask[:, 1:-1]
-            & valid_mask[:, :-2]
+            v3
             & (slice_ids[:, 2:] > slice_ids[:, 1:-1])
             & (slice_ids[:, 1:-1] > slice_ids[:, :-2])
         ).float()  # (B, T-2)
@@ -484,8 +492,95 @@ class BiomechanicalPhysicsEngine(nn.Module):
             [acc_x, acc_y, dyn_acc, smooth_scale, zigzag_pen, alberti_consist, rep3_rot],
             dim=-1,
         )
-        out[:, 2:] = feat * seq3[:, :, None, None]
+        if not include_chord:
+            out[:, 2:] = feat * seq3[:, :, None, None]
+            return out
+
+        # Cross-chord & intra-chord 2nd-order wrist physics (unmasks k>=2 dyads & chord progressions!)
+        c_in = (v3 & (slice_ids[:, 1:-1] == slice_ids[:, :-2]) & (slice_ids[:, 2:] > slice_ids[:, 1:-1])).float()
+        c_out = (v3 & (slice_ids[:, 1:-1] > slice_ids[:, :-2]) & (slice_ids[:, 2:] == slice_ids[:, 1:-1])).float()
+        ab_inc = self.trig_ab_inc_125.view(1, 1, 125)
+        bc_inc = self.trig_bc_inc_125.view(1, 1, 125)
+
+        # 7: Intra-chord wrist X coherence |wx_u - wx_v| for monotonic pairs in the chord half of the trigram
+        coh_in = c_in.unsqueeze(-1) * ab_inc * ((wx1 - wx0).abs() / 4.0).clamp(0.0, 4.0)
+        coh_out = c_out.unsqueeze(-1) * bc_inc * ((wx2 - wx1).abs() / 4.0).clamp(0.0, 4.0)
+        chord_coh = coh_in + coh_out
+
+        # 8: Cross-chord wrist center velocity |w_chord_center - w_neighbor| / (dt + 0.08)
+        w_prev_mid = 0.5 * (wx0 + wx1)
+        w_curr_mid = 0.5 * (wx1 + wx2)
+        shift_in = c_in.unsqueeze(-1) * ab_inc * ((wx2 - w_prev_mid).abs() / (dt2 + 0.08) / 15.0).clamp(0.0, 4.0)
+        shift_out = c_out.unsqueeze(-1) * bc_inc * ((w_curr_mid - wx0).abs() / (dt1 + 0.08) / 15.0).clamp(0.0, 4.0)
+        chord_shift = shift_in + shift_out
+
+        # 9: Stepwise chord-to-chord voice-line wrist smoothness (parallel 3rds/6ths/8ves: (t-2)->t)
+        dp02 = (pos[:, 2:] - pos[:, :-2]).abs().unsqueeze(-1)
+        is_step_voice = (dp02 <= 6.0).float()
+        voice_smooth = (c_in.unsqueeze(-1) * ab_inc + c_out.unsqueeze(-1) * bc_inc) * is_step_voice * (
+            (wx2 - wx0).abs() / 4.0
+        ).clamp(0.0, 4.0)
+
+        out[:, 2:, :, :7] = feat * seq3[:, :, None, None]
+        out[:, 2:, :, 7] = chord_coh
+        out[:, 2:, :, 8] = chord_shift
+        out[:, 2:, :, 9] = voice_smooth
         return out
+
+    def compute_slice_target_wrist_pose(
+        self,
+        pos: torch.Tensor,
+        black: torch.Tensor,
+        y: torch.Tensor,
+        sl_idx: torch.Tensor,
+        sl_pos: torch.Tensor,
+        M: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute slice-shared D4-equivariant wrist target `(B, M, 2) = [delta_wx_wk, wy_norm]` and `sl_lbl_mask (B, M)`.
+
+        Removes the dead `yaw=0` channel and aggregates absolute wrist X (`0.5*pos + sw_x`) across all
+        labeled notes in each onset slice before subtracting slice center `0.5*sl_pos`.
+        """
+        B = pos.shape[0]
+        lbl_f = (y > 0).float()
+        f_idx = (y - 1).clamp(0, 4)
+        b_idx = (black > 0.5).long()
+        sw = self.single_wrist_rel[f_idx, b_idx]  # (B, T, 4)
+        wx_abs = pos.float() * 0.5 + sw[..., 0].float() / (_REAL_WHITE_KEY_MM / 1000.0)
+        wy_n = (sw[..., 1].float() - 0.24) / 0.05
+
+        sl_cnt = pos.new_zeros((B, M), dtype=torch.float32)
+        sl_wx = pos.new_zeros((B, M), dtype=torch.float32)
+        sl_wy = pos.new_zeros((B, M), dtype=torch.float32)
+        sl_cnt.scatter_add_(1, sl_idx, lbl_f)
+        sl_wx.scatter_add_(1, sl_idx, wx_abs * lbl_f)
+        sl_wy.scatter_add_(1, sl_idx, wy_n * lbl_f)
+
+        has_lbl = sl_cnt > 0.5
+        denom = sl_cnt.clamp_min(1.0)
+        wx_mean = sl_wx / denom
+        wy_mean = sl_wy / denom
+        delta_wx = (wx_mean - sl_pos.float() * 0.5).clamp(-4.0, 4.0)
+        wy_mean = wy_mean.clamp(-3.0, 3.0)
+        return torch.stack([delta_wx, wy_mean], dim=-1), has_lbl
+
+    def compute_wrist_finger_errors(
+        self,
+        w_x_abs_note: torch.Tensor,
+        w_y_note: torch.Tensor,
+        pos: torch.Tensor,
+        black: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute per-note 5-finger kinematic misalignment `(err_x [B,T,5], err_y [B,T,5])` against planned wrist."""
+        b_idx = (black > 0.5).long()
+        sw_x_tbl = (self.single_wrist_rel[:, :, 0] / (_REAL_WHITE_KEY_MM / 1000.0)).T.contiguous()  # (2, 5)
+        sw_y_tbl = ((self.single_wrist_rel[:, :, 1] - 0.24) / 0.05).T.contiguous()                 # (2, 5)
+        expected_wx_rel = sw_x_tbl[b_idx]  # (B, T, 5): wrist_x - key_x for each finger
+        expected_wy = sw_y_tbl[b_idx]      # (B, T, 5)
+        actual_wx_rel = (w_x_abs_note.float() - pos.float() * 0.5).unsqueeze(-1)
+        err_x = (actual_wx_rel - expected_wx_rel).abs().clamp(0.0, 6.0) / 2.0
+        err_y = (w_y_note.float().unsqueeze(-1) - expected_wy).abs().clamp(0.0, 4.0) / 2.0
+        return err_x, err_y
 
     def compute_target_wrist_pose(
         self,
@@ -572,16 +667,17 @@ class PhysicsPotentialLayer(nn.Module):
 class TrigramPhysicsPotentialLayer(nn.Module):
     """Context-Modulated 2nd-Order Minimum-Jerk 3D Wrist Acceleration & Scale-Momentum Potential `(B, T, 125)`."""
 
-    def __init__(self, d_model: int, hidden: int = 24):
+    def __init__(self, d_model: int, hidden: int = 24, in_dim: int = TRIGRAM_PHYS_DIM):
         super().__init__()
+        self.in_dim = int(in_dim)
         self.h_norm = nn.LayerNorm(d_model)
-        self.gate = nn.Linear(d_model, TRIGRAM_PHYS_DIM)
+        self.gate = nn.Linear(d_model, self.in_dim)
         self.mlp = nn.Sequential(
-            nn.Linear(TRIGRAM_PHYS_DIM, hidden),
+            nn.Linear(self.in_dim, hidden),
             nn.SiLU(),
             nn.Linear(hidden, 1),
         )
-        self.lin = nn.Linear(TRIGRAM_PHYS_DIM, 1, bias=False)
+        self.lin = nn.Linear(self.in_dim, 1, bias=False)
         nn.init.zeros_(self.gate.weight)
         nn.init.zeros_(self.gate.bias)
         nn.init.zeros_(self.mlp[-1].weight)

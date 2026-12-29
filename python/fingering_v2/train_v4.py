@@ -41,6 +41,7 @@ from crf import (  # noqa: E402
 )
 from features import F_DIM  # noqa: E402
 from models.heads import compute_pair_rel_features  # noqa: E402
+from models.slice_argi import OTHER_SLICE_DIM, slice_other_hand_for_window  # noqa: E402
 from models.v4_architectures import V4FingeringBase, build_v4_model  # noqa: E402
 
 POS_TIME_COLS = [2, 9, 37, 73, 74, 87, 88, 222, 228]
@@ -80,6 +81,10 @@ def _slice_v4(enc: dict, start: int, end: int) -> dict:
             sub[f"{prefix}_v"] = np.zeros(0, dtype=np.int64)
     if "teacher_logits" in enc and enc["teacher_logits"] is not None:
         sub["teacher_logits"] = enc["teacher_logits"][start:end]
+    if "other_x" in enc and enc["other_x"] is not None and len(enc["other_x"]) > 0:
+        t0_s = float(sub["t_sec"][0])
+        t1_s = float((sub["t_sec"] + sub["dur_sec"]).max())
+        sub.update(slice_other_hand_for_window(enc, t0_s, t1_s))
     return sub
 
 
@@ -124,6 +129,19 @@ def collate_v4(
         teacher_logits = None
         distill_mask = None
 
+    has_other_sl = any((it[0].get("other_x") is not None and len(it[0]["other_x"]) > 0) for it in items)
+    if has_other_sl:
+        mo_max = max((len(it[0]["other_x"]) if it[0].get("other_x") is not None else 0) for it in items)
+        other_x = torch.zeros((B, mo_max, OTHER_SLICE_DIM), dtype=torch.float32)
+        other_pos = torch.zeros((B, mo_max), dtype=torch.float32)
+        other_min_pos = torch.zeros((B, mo_max), dtype=torch.float32)
+        other_max_pos = torch.zeros((B, mo_max), dtype=torch.float32)
+        other_t = torch.zeros((B, mo_max), dtype=torch.float32)
+        other_end = torch.zeros((B, mo_max), dtype=torch.float32)
+        other_valid = torch.zeros((B, mo_max), dtype=torch.bool)
+    else:
+        other_x = other_pos = other_min_pos = other_max_pos = other_t = other_end = other_valid = None
+
     has_labels = False
     for b, (enc, w, ns, ts, sid) in enumerate(items):
         n = len(enc["x"])
@@ -162,6 +180,18 @@ def collate_v4(
                 teacher_logits[b, :n] = torch.from_numpy(np.asarray(tl, dtype=np.float32))
                 distill_mask[b, :n] = True
 
+        if other_x is not None:
+            ox = enc.get("other_x")
+            if ox is not None and len(ox) > 0:
+                mo = len(ox)
+                other_x[b, :mo] = torch.from_numpy(np.asarray(ox, dtype=np.float32))
+                other_pos[b, :mo] = torch.from_numpy(enc["other_pos"])
+                other_min_pos[b, :mo] = torch.from_numpy(enc["other_min_pos"])
+                other_max_pos[b, :mo] = torch.from_numpy(enc["other_max_pos"])
+                other_t[b, :mo] = torch.from_numpy(enc["other_t_sec"])
+                other_end[b, :mo] = torch.from_numpy(enc["other_end_sec"])
+                other_valid[b, :mo] = True
+
     def _cat(lst: list[torch.Tensor]) -> torch.Tensor:
         return torch.cat(lst, dim=0) if lst else torch.zeros(0, dtype=torch.long)
 
@@ -190,6 +220,14 @@ def collate_v4(
     if teacher_logits is not None:
         out["teacher_logits"] = teacher_logits
         out["distill_mask"] = distill_mask
+    if other_x is not None:
+        out["other_x"] = other_x
+        out["other_pos"] = other_pos
+        out["other_min_pos"] = other_min_pos
+        out["other_max_pos"] = other_max_pos
+        out["other_t"] = other_t
+        out["other_end"] = other_end
+        out["other_valid"] = other_valid
     return out
 
 
@@ -287,6 +325,10 @@ def prepare_v4_windows(
             continue
 
         if n <= window:
+            if enc.get("other_x") is not None and len(enc["other_x"]) > 0:
+                t0_s = float(enc["t_sec"][0])
+                t1_s = float((enc["t_sec"] + enc["dur_sec"]).max())
+                enc.update(slice_other_hand_for_window(enc, t0_s, t1_s))
             windows.append((enc, w_eff, noise, tempo_scale, style_id))
         else:
             offset = rng.randint(0, window - 1)
@@ -318,7 +360,10 @@ def compute_v4_loss(
     pair_weight: float = 0.15,
     held_pair_weight: float = 0.20,
     wrist_aux_weight: float = 0.10,
+    wrist_vel_weight: float = 0.0,
     distill_weight: float = 0.0,
+    distill_loss_type: str = "mse",
+    distill_temp: float = 1.5,
     logit_l2: float = 5e-5,
     trigram_l2: float = 1e-3,
 ) -> tuple[torch.Tensor, dict[str, float]]:
@@ -335,6 +380,17 @@ def compute_v4_loss(
     bsid = batch["style_ids"].to(device, non_blocking=True)
     bhs = batch["hand_signs"].to(device, non_blocking=True)
     B = bx.shape[0]
+
+    other_slices_t = None
+    if model.use_slice_argi and "other_x" in batch:
+        ox_t = batch["other_x"].to(device, non_blocking=True)
+        op_t = batch["other_pos"].to(device, non_blocking=True)
+        omin_t = batch["other_min_pos"].to(device, non_blocking=True)
+        omax_t = batch["other_max_pos"].to(device, non_blocking=True)
+        ot_t = batch["other_t"].to(device, non_blocking=True)
+        oe_t = batch["other_end"].to(device, non_blocking=True)
+        oval_t = batch["other_valid"].to(device, non_blocking=True)
+        other_slices_t = [ox_t, op_t, omin_t, omax_t, ot_t, oe_t, oval_t]
 
     # Hand-role disentangled D4 mirror augmentation:
     # role_id: 0 = RH_real, 1 = LH_real, 2 = RH_mirrored, 3 = LH_mirrored
@@ -355,6 +411,8 @@ def compute_v4_loss(
             drop_m = torch.rand(B, 1, 1, device=device) < float(drop_other_p)
             bx = bx.clone()
             bx[:, :, 158:166] = bx[:, :, 158:166].masked_fill(drop_m, 0.0)
+            if other_slices_t is not None:
+                other_slices_t[6] = other_slices_t[6].masked_fill(drop_m.squeeze(-1), False)
         if batch.get("has_tempo_jitter", False):
             ts = batch["tempo_scales"].to(device, non_blocking=True)
             bx = bx.clone()
@@ -362,10 +420,20 @@ def compute_v4_loss(
             bx[:, :, SIGNED_GAP_COLS] = (bx[:, :, SIGNED_GAP_COLS] * ts[:, None, None]).clamp_(-0.5, 0.5)
             bt = bt * ts[:, None]
             bdur = bdur * ts[:, None]
+            if other_slices_t is not None:
+                other_slices_t[4] = other_slices_t[4] * ts[:, None]
+                other_slices_t[5] = other_slices_t[5] * ts[:, None]
+                ox_j = other_slices_t[0].clone()
+                ox_j[:, :, [7, 10, 11]] = (ox_j[:, :, [7, 10, 11]] * ts[:, None, None]).clamp_(0.0, 1.0)
+                other_slices_t[0] = ox_j
         if bx.shape[-1] > 204:
             bx = bx.clone()
             reg_shift = torch.randint(-1, 2, (B, 1), device=device, dtype=bx.dtype) * (14.0 / 42.0)
             bx[:, :, 204] = (bx[:, :, 204] + reg_shift).clamp_(-2.0, 2.0)
+            if other_slices_t is not None:
+                ox_r = other_slices_t[0].clone()
+                ox_r[:, :, 0:3] = (ox_r[:, :, 0:3] + reg_shift[:, :, None]).clamp_(-2.0, 2.0)
+                other_slices_t[0] = ox_r
         if style_drop_p > 0.0:
             s_drop = torch.rand(B, device=device) < float(style_drop_p)
             bsid = torch.where(s_drop, torch.zeros_like(bsid), bsid)
@@ -398,6 +466,7 @@ def compute_v4_loss(
             held_edges=(hb, hu, hv),
             style_ids=bsid,
             hand_role_ids=hand_role_ids,
+            other_slices=(tuple(other_slices_t) if other_slices_t is not None else None),
             lengths=lengths_cpu,
             all_valid=all_valid,
         )
@@ -474,9 +543,53 @@ def compute_v4_loss(
             held_edge_scores=h_pack,
         )
 
-    # 3. Continuous 3D MuJoCo Wrist Trajectory Auxiliary Loss (smooth L1 on labeled notes + smoothness)
+    # 3. Continuous 3D MuJoCo Wrist Trajectory Auxiliary Loss
+    #    - When `use_wrist_feedback` is active: slice-shared D4-equivariant [delta_wx, wy] position loss
+    #      (dead yaw=0 dropped) + time-normalized 1st-order wrist velocity loss L_vel on adjacent labeled slices!
+    #    - Otherwise: backward-compatible note-level WristTrajectoryHead loss.
     loss_wrist = crf_f.sum() * 0.0
-    if wrist_pred is not None and model.physics_engine is not None and wrist_aux_weight > 0:
+    sl_w_preds = out.get("slice_wrist_preds")
+    sl_geom = out.get("sl_geom")
+    if sl_w_preds is not None and sl_geom is not None and model.physics_engine is not None and wrist_aux_weight > 0:
+        sl_idx, sl_pos, sl_t, sl_valid, _ = sl_geom
+        M = sl_pos.shape[1]
+        tgt_sl_w, sl_lbl_m = model.physics_engine.compute_slice_target_wrist_pose(
+            bpos, black, by, sl_idx, sl_pos, M
+        )
+        sl_lbl_m = sl_lbl_m & sl_valid
+        if sl_lbl_m.any():
+            w_sl_tok = bw[:, None] * sl_lbl_m.float()
+            w_sl_den = w_sl_tok.sum().clamp_min(1.0)
+            tgt_wx_abs = sl_pos.float() * 0.5 + tgt_sl_w[..., 0]
+            tgt_wy = tgt_sl_w[..., 1]
+            has_vel = (wrist_vel_weight > 0.0) and (M > 1)
+            if has_vel:
+                pair_m = sl_lbl_m[:, 1:] & sl_lbl_m[:, :-1]
+                dt_sl = (sl_t[:, 1:] - sl_t[:, :-1]).float().clamp_min(0.05) + 0.10
+                tgt_vx = (tgt_wx_abs[:, 1:] - tgt_wx_abs[:, :-1]) / dt_sl / 10.0
+                tgt_vy = (tgt_wy[:, 1:] - tgt_wy[:, :-1]) / dt_sl / 10.0
+                w_pair = bw[:, None] * pair_m.float()
+                w_pair_den = w_pair.sum().clamp_min(1.0)
+            else:
+                pair_m = None
+            acc_w = crf_f.sum() * 0.0
+            for wp in sl_w_preds:
+                wp_f = wp.float()
+                pos_err = F.smooth_l1_loss(wp_f, tgt_sl_w.float(), reduction="none").mean(dim=-1)
+                p_loss = (pos_err * w_sl_tok).sum() / w_sl_den
+                if has_vel and pair_m is not None and pair_m.any():
+                    pred_wx_abs = sl_pos.float() * 0.5 + wp_f[..., 0]
+                    pred_wy = wp_f[..., 1]
+                    pred_vx = (pred_wx_abs[:, 1:] - pred_wx_abs[:, :-1]) / dt_sl / 10.0
+                    pred_vy = (pred_wy[:, 1:] - pred_wy[:, :-1]) / dt_sl / 10.0
+                    v_err = 0.5 * (
+                        F.smooth_l1_loss(pred_vx, tgt_vx, reduction="none")
+                        + F.smooth_l1_loss(pred_vy, tgt_vy, reduction="none")
+                    )
+                    p_loss = p_loss + float(wrist_vel_weight) * ((v_err * w_pair).sum() / w_pair_den)
+                acc_w = acc_w + p_loss
+            loss_wrist = acc_w / float(len(sl_w_preds))
+    elif wrist_pred is not None and model.physics_engine is not None and wrist_aux_weight > 0:
         lbl_m = (by > 0) & bval
         if lbl_m.any():
             tgt_w = model.physics_engine.compute_target_wrist_pose(bpos, black, by)
@@ -484,7 +597,7 @@ def compute_v4_loss(
             w_tok = bw[:, None] * lbl_m.float()
             loss_wrist = (w_err * w_tok).sum() / w_tok.sum().clamp_min(1.0)
 
-    # 4. Optional teacher logit distillation
+    # 4. Optional teacher logit distillation (MSE, temperature-scaled KL, or hybrid KL+MSE)
     loss_distill = crf_f.sum() * 0.0
     if distill_weight > 0 and "teacher_logits" in batch:
         t_lg = batch["teacher_logits"].to(device, non_blocking=True).float()
@@ -499,9 +612,21 @@ def compute_v4_loss(
                 t_lg = t_lg.view(*t_lg.shape[:2], 1, 5, 5).expand(-1, -1, 5, -1, -1).reshape(*t_lg.shape[:2], 125)
             s_cent = crf_f - crf_f.mean(dim=-1, keepdim=True)
             t_cent = t_lg - t_lg.mean(dim=-1, keepdim=True)
-            mse_tok = (s_cent - t_cent).pow(2).mean(dim=-1)
+            if distill_loss_type in ("kl", "hybrid"):
+                tau = max(0.5, float(distill_temp))
+                log_ps = F.log_softmax(s_cent / tau, dim=-1)
+                pt = F.softmax(t_cent / tau, dim=-1)
+                log_pt = F.log_softmax(t_cent / tau, dim=-1)
+                kl_tok = (pt * (log_pt - log_ps)).sum(dim=-1) * (tau * tau)
+                if distill_loss_type == "hybrid":
+                    mse_tok = (s_cent - t_cent).pow(2).mean(dim=-1)
+                    d_tok = kl_tok + 0.15 * mse_tok
+                else:
+                    d_tok = kl_tok
+            else:
+                d_tok = (s_cent - t_cent).pow(2).mean(dim=-1)
             w_tok = bw[:, None] * d_mask.float()
-            loss_distill = (mse_tok * w_tok).sum() / w_tok.sum().clamp_min(1.0)
+            loss_distill = (d_tok * w_tok).sum() / w_tok.sum().clamp_min(1.0)
 
     # 5. Regularization
     reg = float(logit_l2) * crf_f.pow(2).mean() if logit_l2 > 0 else crf_f.sum() * 0.0
@@ -583,6 +708,19 @@ def predict_v4_sequence(
             rid_val = 0
         rid_t = torch.tensor([rid_val], dtype=torch.long, device=device)
 
+        other_sl_t = None
+        if model.use_slice_argi and sub.get("other_x") is not None and len(sub["other_x"]) > 0:
+            mo = len(sub["other_x"])
+            other_sl_t = (
+                torch.from_numpy(np.asarray(sub["other_x"], dtype=np.float32)).unsqueeze(0).to(device),
+                torch.from_numpy(sub["other_pos"]).unsqueeze(0).to(device),
+                torch.from_numpy(sub["other_min_pos"]).unsqueeze(0).to(device),
+                torch.from_numpy(sub["other_max_pos"]).unsqueeze(0).to(device),
+                torch.from_numpy(sub["other_t_sec"]).unsqueeze(0).to(device),
+                torch.from_numpy(sub["other_end_sec"]).unsqueeze(0).to(device),
+                torch.ones((1, mo), dtype=torch.bool, device=device),
+            )
+
         with torch.amp.autocast(device.type, dtype=torch.bfloat16, enabled=use_amp):
             o = model.forward_v4(
                 bx, bpos, bmid, bt, bdur, bsl, bval,
@@ -590,6 +728,7 @@ def predict_v4_sequence(
                 held_edges=(hb, hu, hv),
                 style_ids=sid_t,
                 hand_role_ids=rid_t,
+                other_slices=other_sl_t,
                 all_valid=True,
             )
         h_np = o["h"][0].float().cpu().numpy()
@@ -753,6 +892,11 @@ def parse_args() -> argparse.Namespace:
     cli.add_argument("--no-hand-role", action="store_true")
     cli.add_argument("--same-slice-barrier", type=float, default=0.0)
     cli.add_argument("--use-trigram-physics", action="store_true")
+    cli.add_argument("--use-chord-trigram", action="store_true")
+    cli.add_argument("--use-wrist-feedback", action="store_true")
+    cli.add_argument("--use-slice-argi", action="store_true")
+    cli.add_argument("--other-slices-cache", type=Path, default=None)
+    cli.add_argument("--wrist-vel-weight", type=float, default=0.5)
     cli.add_argument("--max-hands-per-source", type=str, nargs="*", default=None)
     cli.add_argument("--window", type=int, default=256)
     cli.add_argument("--batch-size", type=int, default=48)
@@ -772,6 +916,9 @@ def parse_args() -> argparse.Namespace:
     cli.add_argument("--held-pair-weight", type=float, default=0.20)
     cli.add_argument("--wrist-aux-weight", type=float, default=0.10)
     cli.add_argument("--distill-weight", type=float, default=0.0)
+    cli.add_argument("--final-distill-weight", type=float, default=-1.0, help="If >=0, linearly anneal distill-weight to this value over anneal-epochs")
+    cli.add_argument("--distill-loss", type=str, default="mse", choices=["mse", "kl", "hybrid"])
+    cli.add_argument("--distill-temp", type=float, default=1.5)
     cli.add_argument("--lh-weight", type=float, default=1.0)
     cli.add_argument("--source-weights", type=str, nargs="*", default=None)
     cli.add_argument("--final-source-weights", type=str, nargs="*", default=None)
@@ -824,6 +971,22 @@ def main() -> None:
         train_items = train_all
         sw_start = {it["meta"].get("source", "unknown"): 1.0 for it in train_items}
 
+    if args.other_slices_cache and args.other_slices_cache.exists():
+        os_map = torch.load(args.other_slices_cache, map_location="cpu", weights_only=False)
+        n_attached = 0
+        for lst in (train_items, dev_items, gdev_items):
+            for it in lst:
+                nm = it["meta"]["name"]
+                d0 = os_map.get((nm, False))
+                if d0 is not None:
+                    it["orig"].update(d0)
+                    n_attached += 1
+                if "rev" in it:
+                    d1 = os_map.get((nm, True))
+                    if d1 is not None:
+                        it["rev"].update(d1)
+        print(f"Attached {n_attached:,} opposite-hand slice tables from {args.other_slices_cache}", flush=True)
+
     teacher_dict = None
     if args.teacher_logits_pt:
         teacher_dict = {}
@@ -856,6 +1019,9 @@ def main() -> None:
         use_slice_lattice=use_slice_lattice,
         same_slice_barrier=args.same_slice_barrier,
         use_trigram_physics=args.use_trigram_physics,
+        use_chord_trigram=args.use_chord_trigram,
+        use_wrist_feedback=args.use_wrist_feedback,
+        use_slice_argi=args.use_slice_argi,
     ).to(device)
 
     n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
@@ -863,7 +1029,8 @@ def main() -> None:
     srcs = sorted({it["meta"].get("source") for it in train_items})
     print(
         f"[V4 {args.arch} d={args.d_model} L={args.n_layers} H={args.n_heads} params={n_params/1e6:.2f}M "
-        f"phys={use_physics} style={use_style_film} wrist={use_wrist_aux} slat={use_slice_lattice} "
+        f"phys={use_physics} ctrig={args.use_chord_trigram} wfb={args.use_wrist_feedback}(vel={args.wrist_vel_weight}) "
+        f"argi={args.use_slice_argi} style={use_style_film} wrist={use_wrist_aux} slat={use_slice_lattice} dloss={args.distill_loss} "
         f"role={disentangle_hand_role} win={args.window} flip={args.flip_hand_p:.2f} seed={args.seed} gpu={args.gpu}] "
         f"hands={len(train_items)} labels={lbl_cnt:,} sources={srcs}",
         flush=True,
@@ -890,12 +1057,16 @@ def main() -> None:
 
     for ep in range(1, args.epochs + 1):
         ep_sw = dict(sw_start)
-        if sw_end and args.anneal_epochs > 0:
+        ep_dw = float(args.distill_weight)
+        if args.anneal_epochs > 0:
             a_start = max(1, args.epochs - args.anneal_epochs + 1)
             if ep >= a_start:
                 frac = (ep - a_start + 1) / float(args.anneal_epochs)
-                for s, w_e in sw_end.items():
-                    ep_sw[s] = sw_start.get(s, 0.0) + frac * (w_e - sw_start.get(s, 0.0))
+                if sw_end:
+                    for s, w_e in sw_end.items():
+                        ep_sw[s] = sw_start.get(s, 0.0) + frac * (w_e - sw_start.get(s, 0.0))
+                if args.final_distill_weight >= 0.0:
+                    ep_dw = float(args.distill_weight) + frac * (float(args.final_distill_weight) - float(args.distill_weight))
 
         model.train()
         windows = prepare_v4_windows(
@@ -937,8 +1108,11 @@ def main() -> None:
                 slice_lattice_weight=args.slice_lattice_weight if use_slice_lattice else 0.0,
                 pair_weight=args.pair_weight,
                 held_pair_weight=args.held_pair_weight,
-                wrist_aux_weight=args.wrist_aux_weight if use_wrist_aux else 0.0,
-                distill_weight=args.distill_weight,
+                wrist_aux_weight=args.wrist_aux_weight if (use_wrist_aux or args.use_wrist_feedback) else 0.0,
+                wrist_vel_weight=args.wrist_vel_weight if args.use_wrist_feedback else 0.0,
+                distill_weight=ep_dw,
+                distill_loss_type=args.distill_loss,
+                distill_temp=args.distill_temp,
             )
             opt.zero_grad(set_to_none=True)
             loss.backward()
@@ -1007,6 +1181,9 @@ def main() -> None:
                 "disentangle_hand_role": disentangle_hand_role,
                 "same_slice_barrier": float(args.same_slice_barrier),
                 "use_trigram_physics": bool(args.use_trigram_physics),
+                "use_chord_trigram": bool(args.use_chord_trigram),
+                "use_wrist_feedback": bool(args.use_wrist_feedback),
+                "use_slice_argi": bool(args.use_slice_argi),
                 "eval_style_id": args.eval_style_id if use_style_film else 0,
                 "eval_tta_weight": args.eval_tta_weight,
             },
