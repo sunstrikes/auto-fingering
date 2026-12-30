@@ -96,6 +96,46 @@ def read_key_depths_mm(data: mujoco.MjData, rig_index: PianoRigIndex) -> list[fl
     return [0.0 if abs(float(d)) < 1e-3 else round(float(d), 3) for d in depths]
 
 
+_F6_BUF = np.empty(6, dtype=float)
+
+
+def record_pad_contact_times(
+    model: mujoco.MjModel,
+    data: mujoco.MjData,
+    rig_index: PianoRigIndex,
+    sim_t: float,
+    pad_contact_sec: dict[tuple[Hand, int, int], float],
+) -> None:
+    """Fast 2ms substep pad-key force tracker (exact MIN_CONTACT_FORCE_N check without per-contact wrappers)."""
+    ncon = int(data.ncon)
+    if ncon <= 0:
+        return
+    geoms = data.contact.geom[:ncon].tolist()
+    dp_map = rig_index.dp_geom_to_hand_finger
+    key_map = rig_index.key_geom_to_midi
+    f6 = _F6_BUF
+    for i, pair_g in enumerate(geoms):
+        g1, g2 = pair_g[0], pair_g[1]
+        m1 = key_map.get(g1)
+        if m1 is not None:
+            hf = dp_map.get(g2)
+            midi = m1
+        else:
+            m2 = key_map.get(g2)
+            if m2 is None:
+                continue
+            hf = dp_map.get(g1)
+            midi = m2
+        if hf is None:
+            continue
+        key_pair = (hf[0], hf[1], midi)
+        if pad_contact_sec.get(key_pair) == sim_t:
+            continue
+        mujoco.mj_contactForce(model, data, i, f6)
+        if float(f6[0]) > MIN_CONTACT_FORCE_N:
+            pad_contact_sec[key_pair] = sim_t
+
+
 def inspect_contacts(
     model: mujoco.MjModel,
     data: mujoco.MjData,
@@ -155,10 +195,12 @@ def evaluate_step_validation(
     contacts: list[KeyContactInput],
     time_sec: float,
     last_pad_contact_sec: dict[tuple[Hand, int, int], float] | None = None,
+    diag: ContactDiagnostics | None = None,
 ) -> StepValidationResult:
     """Evaluate honest key travel, pad forces, and collision overlap directly from MuJoCo `MjData`."""
     key_depths_mm = read_key_depths_mm(data, rig_index)
-    diag = inspect_contacts(model, data, rig_index)
+    if diag is None:
+        diag = inspect_contacts(model, data, rig_index)
 
     expected_by_hand: dict[Hand, list[KeyContactInput]] = {"LH": [], "RH": []}
     expected_midis: set[int] = set()
@@ -352,6 +394,7 @@ def build_validated_frame(
     time_sec: float,
     last_pad_contact_sec: dict[tuple[Hand, int, int], float] | None = None,
     ulnar_profile: HandSimUlnarProfile | None = None,
+    diag: ContactDiagnostics | None = None,
 ) -> HandSimFrame:
     """Construct a complete `HandSimFrame` exclusively from MuJoCo `MjData` + contact diagnostics."""
     step = evaluate_step_validation(
@@ -361,6 +404,7 @@ def build_validated_frame(
         contacts,
         time_sec,
         last_pad_contact_sec=last_pad_contact_sec,
+        diag=diag,
     )
     hand_states: dict[Hand, HandSimHandState] = {}
     for hand in ("LH", "RH"):

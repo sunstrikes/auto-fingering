@@ -369,10 +369,31 @@ def test_keys_geometry_rest_heights_pitch_and_zero_initial_interpenetration(asse
 
         if black:
             gid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, f"key_{midi}_geom")
-            gx, gy, _ = data.geom_xpos[gid]
-            hx, hy, hz = model.geom_size[gid]
-            black_boxes.append((midi, gx - hx, gx + hx, gy - hy, gy + hy))
-            assert data.geom_xpos[gid][2] + hz == pytest.approx(0.012, abs=1e-6)
+            gx, gy, gz = data.geom_xpos[gid]
+            if int(model.geom_type[gid]) == int(mujoco.mjtGeom.mjGEOM_MESH):
+                mesh_id = int(model.geom_dataid[gid])
+                v_adr = int(model.mesh_vertadr[mesh_id])
+                v_num = int(model.mesh_vertnum[mesh_id])
+                assert v_num == 8, f"Expected 8-vertex tapered frustum for key_{midi}, got {v_num}"
+                verts_l = model.mesh_vert[v_adr : v_adr + v_num]
+                rot = data.geom_xmat[gid].reshape(3, 3)
+                verts_w = verts_l @ rot.T + np.array([gx, gy, gz], dtype=float)
+                x0, x1 = float(np.min(verts_w[:, 0])), float(np.max(verts_w[:, 0]))
+                y0, y1 = float(np.min(verts_w[:, 1])), float(np.max(verts_w[:, 1]))
+                top_z = float(np.max(verts_w[:, 2]))
+                bot_z = float(np.min(verts_w[:, 2]))
+                assert top_z == pytest.approx(0.012, abs=1e-6)
+                assert bot_z == pytest.approx(0.0, abs=1e-6)
+                top_verts = verts_w[verts_w[:, 2] > 0.006]
+                bot_verts = verts_w[verts_w[:, 2] < 0.006]
+                assert float(np.max(bot_verts[:, 0]) - np.min(bot_verts[:, 0])) == pytest.approx(0.0138, abs=1e-5)
+                assert float(np.max(top_verts[:, 0]) - np.min(top_verts[:, 0])) == pytest.approx(0.0106, abs=1e-5)
+                assert float(np.min(top_verts[:, 1]) - np.min(bot_verts[:, 1])) == pytest.approx(0.006, abs=1e-5)
+                black_boxes.append((midi, x0, x1, y0, y1))
+            else:
+                hx, hy, hz = model.geom_size[gid]
+                black_boxes.append((midi, gx - hx, gx + hx, gy - hy, gy + hy))
+                assert gz + hz == pytest.approx(0.012, abs=1e-6)
         else:
             white_xs.append(float(site_pos[0]))
             gf = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, f"key_{midi}_front_geom")
@@ -514,3 +535,106 @@ def test_real_fingerpad_contact_depresses_c4_without_neighbor_cross_talk(assets)
         250,
     )
     assert abs(key_depth_mm(60)) < 0.1
+
+
+@pytest.mark.parametrize(
+    ("midi", "finger", "nbr_blacks"),
+    [
+        (62, 2, (61, 63)),  # D4 between C#4 and D#4 with F2
+        (67, 3, (66, 68)),  # G4 between F#4 and G#4 with F3 (widest fingerpad in narrowest canyon)
+        (69, 4, (68, 70)),  # A4 between G#4 and A#4 with F4
+    ],
+)
+def test_upper_corridor_tapered_black_keys_depress_d_g_a_without_cross_talk(
+    assets, midi: int, finger: int, nbr_blacks: tuple[int, int]
+):
+    """Verify tapered convex-frustum black keys + anisotropic phalanges allow F2/F3/F4 to depress
+    D4, G4, and A4 in the upper corridor (y > -110mm) to >= 8.0mm with < 0.5mm black-key cross-talk."""
+    manifest, model, data = assets
+    mujoco.mj_resetData(model, data)
+    mujoco.mj_forward(model, data)
+    rh_dofs = manifest["hands"]["RH"]["dofs"]
+    all_dofs = manifest["hands"]["LH"]["dofs"] + rh_dofs
+
+    # Exact center of rear_geom for the target white key
+    rgid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, f"key_{midi}_rear_geom")
+    rear_cx = float(data.geom_xpos[rgid][0])
+
+    # Place RH finger directly above the upper corridor (y ~ -102mm) aligned straight along +Y
+    tip_sid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, f"rh_f{finger}_tip")
+    q_pose = model.qpos0.copy()
+    # Set natural arched finger posture on target finger; lift non-target fingers cleanly
+    for f in (2, 3, 4, 5):
+        j_mcp = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, f"rh_f{f}_mcp_flex")
+        j_pip = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, f"rh_f{f}_pip_flex")
+        j_dip = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, f"rh_f{f}_dip_flex")
+        if f == finger:
+            q_pose[model.jnt_qposadr[j_mcp]] = 0.42
+            q_pose[model.jnt_qposadr[j_pip]] = 0.72
+            q_pose[model.jnt_qposadr[j_dip]] = 0.45
+        else:
+            q_pose[model.jnt_qposadr[j_mcp]] = -0.45
+            q_pose[model.jnt_qposadr[j_pip]] = 0.55
+            q_pose[model.jnt_qposadr[j_dip]] = 0.30
+    j_t1_abd = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, "rh_f1_cmc_abd")
+    j_t1_flx = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, "rh_f1_cmc_flex")
+    q_pose[model.jnt_qposadr[j_t1_abd]] = -0.30
+    q_pose[model.jnt_qposadr[j_t1_flx]] = -0.35
+
+    # Solve wrist_tx, wrist_ty, wrist_tz analytically from FK offset at this fixed finger posture
+    data.qpos[:] = q_pose
+    mujoco.mj_kinematics(model, data)
+    tip0 = data.site_xpos[tip_sid].copy()
+    j_tx = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, "rh_wrist_tx")
+    j_ty = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, "rh_wrist_ty")
+    j_tz = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, "rh_wrist_tz")
+    pad_r = M_HAND_PAD_RADIUS_MM[finger] / 1000.0
+    target_y = -0.102  # firmly inside upper corridor (> -0.110m)
+
+    dx = rear_cx - float(tip0[0])
+    dy_mj = target_y - float(tip0[1])  # wrist_ty axis is -Y
+    q_hover = q_pose.copy()
+    q_hover[model.jnt_qposadr[j_tx]] += dx
+    q_hover[model.jnt_qposadr[j_ty]] -= dy_mj
+    q_hover[model.jnt_qposadr[j_tz]] += (0.024 + pad_r) - float(tip0[2])
+
+    # Compute exact depressed key height at target_y (lever = 175mm, hinge = +16.375mm)
+    lever_ratio = (0.016375 - target_y) / 0.175
+    z_bottom = -0.010 * lever_ratio + pad_r - 0.008  # overdrive to depress against key spring
+    q_press = q_hover.copy()
+    q_press[model.jnt_qposadr[j_tz]] += z_bottom - (0.024 + pad_r)
+
+    def run_to(q_t: np.ndarray, steps: int) -> None:
+        for _ in range(steps):
+            for act_idx, dof in enumerate(all_dofs):
+                jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, dof["mjcfJoint"])
+                qadr = model.jnt_qposadr[jid]
+                dadr = model.jnt_dofadr[jid]
+                kp = dof["defaultPdGains"]["kp"] * (20.0 if dof["index"] < 3 else 2.5)
+                kd = dof["defaultPdGains"]["kd"] * (5.0 if dof["index"] < 3 else 0.7)
+                data.ctrl[act_idx] = (
+                    data.qfrc_bias[dadr]
+                    + kp * (q_t[qadr] - data.qpos[qadr])
+                    - kd * data.qvel[dadr]
+                )
+            mujoco.mj_step(model, data)
+
+    mujoco.mj_resetData(model, data)
+    data.qpos[:] = q_hover
+    mujoco.mj_forward(model, data)
+    run_to(q_hover, 100)
+    run_to(q_press, 260)
+
+    tip_final_y = float(data.site_xpos[tip_sid][1])
+    assert tip_final_y > -0.110, f"Expected tip in upper corridor (> -110mm), got {tip_final_y*1000:.1f}mm"
+
+    def key_depth_mm(m: int) -> float:
+        jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, f"key_{m}_hinge")
+        lever = 0.135 if is_black_key(m) else 0.175
+        return float(lever * math.sin(float(data.qpos[model.jnt_qposadr[jid]])) * 1000.0)
+
+    assert key_depth_mm(midi) >= 8.0, f"midi={midi} F{finger} upper corridor depth={key_depth_mm(midi):.2f}mm < 8.0mm"
+    for nb in nbr_blacks:
+        assert abs(key_depth_mm(nb)) < 0.5, (
+            f"midi={midi} F{finger} caused black neighbor {nb} cross-talk={key_depth_mm(nb):.2f}mm >= 0.5mm"
+        )

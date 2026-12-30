@@ -203,18 +203,32 @@ def _build_hand_manifest_and_xml_data(
             "dofs": dofs_by_bone[bname],
         }
 
-        # Transform collider capsule endpoints from world into this bone's local frame
+        # Transform collider primitives from world into this bone's local frame
         col_spec = meta["colliders"][bname]
         m_inv = m_world.inverted()
         local_capsules = []
-        for cap in col_spec["capsules"]:
+        for cap in col_spec.get("capsules", []):
             p0 = m_inv @ Vector(cap["from"])
             p1 = m_inv @ Vector(cap["to"])
-            local_capsules.append({
+            cap_entry = {
                 "from": [float(p0.x), float(p0.y), float(p0.z)],
                 "to": [float(p1.x), float(p1.y), float(p1.z)],
                 "radius": float(cap["radius"]),
-            })
+            }
+            if "name" in cap:
+                cap_entry["name"] = str(cap["name"])
+            local_capsules.append(cap_entry)
+
+        local_ellipsoids = []
+        for ell in col_spec.get("ellipsoids", []):
+            center_l = m_inv @ Vector(ell["center"])
+            ell_entry = {
+                "pos": [float(center_l.x), float(center_l.y), float(center_l.z)],
+                "size": [float(v) for v in ell["size"]],
+            }
+            if "name" in ell:
+                ell_entry["name"] = str(ell["name"])
+            local_ellipsoids.append(ell_entry)
 
         bones_mjcf[bname] = {
             "name": bname,
@@ -226,6 +240,7 @@ def _build_hand_manifest_and_xml_data(
             "contype": int(col_spec["contype"]),
             "conaffinity": int(col_spec["conaffinity"]),
             "capsules": local_capsules,
+            "ellipsoids": local_ellipsoids,
         }
 
     manifest_hand = {
@@ -327,7 +342,7 @@ def _write_mjcf(
         "condim": "4",
         "friction": "0.65 0.015 0.003",
         "solref": "0.010 1.15",
-        "solimp": "0.90 0.96 0.001 0.5 2",
+        "solimp": "0.82 0.97 0.0015 0.5 2",
     })
     ET.SubElement(d_phalanx, "joint", {
         "solreflimit": "0.002 1.0",
@@ -347,8 +362,29 @@ def _write_mjcf(
         "solimplimit": "0.995 0.999 0.0001",
     })
 
-    # Assets (visual materials for MuJoCo viewer / offline sanity)
+    # Assets (visual materials & shared 8-vertex tapered black-key convex frustum mesh)
     asset = ET.SubElement(root, "asset")
+    sample_black = next(k for k in keys if bool(k["is_black"]))
+    bk_hy = float(sample_black["hinge_y_m"])
+    bk_fy_bot = float(sample_black["front_y_m"]) - bk_hy
+    bk_fy_top = bk_fy_bot + float(sample_black.get("front_bevel_m", 0.006))
+    bk_hw_bot = float(sample_black["half_width_m"])
+    bk_hw_top = float(sample_black.get("top_half_width_m", 0.0053))
+    bk_z_bot = -float(sample_black["thickness_m"])
+    bk_verts = [
+        -bk_hw_bot, bk_fy_bot, bk_z_bot,
+        bk_hw_bot, bk_fy_bot, bk_z_bot,
+        bk_hw_bot, 0.0, bk_z_bot,
+        -bk_hw_bot, 0.0, bk_z_bot,
+        -bk_hw_top, bk_fy_top, 0.0,
+        bk_hw_top, bk_fy_top, 0.0,
+        bk_hw_top, 0.0, 0.0,
+        -bk_hw_top, 0.0, 0.0,
+    ]
+    ET.SubElement(asset, "mesh", {
+        "name": "black_key_frustum",
+        "vertex": _fmt_vec(bk_verts),
+    })
     ET.SubElement(asset, "material", {"name": "mat_white_key", "rgba": "0.95 0.96 0.96 1"})
     ET.SubElement(asset, "material", {"name": "mat_black_key", "rgba": "0.10 0.13 0.14 1"})
     ET.SubElement(asset, "material", {"name": "mat_fallboard", "rgba": "0.13 0.20 0.20 1"})
@@ -426,12 +462,11 @@ def _write_mjcf(
 
         if is_black:
             fy = float(k["front_y_m"]) - hy
-            hw = float(k["half_width_m"])
             ET.SubElement(body, "geom", {
                 "name": f"key_{midi}_geom",
                 "class": "piano_key",
-                "pos": _fmt_vec([0.0, 0.5 * fy, -0.5 * thick]),
-                "size": _fmt_vec([hw, 0.5 * abs(fy), 0.5 * thick]),
+                "type": "mesh",
+                "mesh": "black_key_frustum",
                 "mass": "0.036",
                 "material": "mat_black_key",
             })
@@ -522,15 +557,32 @@ def _write_mjcf(
                     j_attrs["ref"] = f"{dof['refValueM']:.8g}"
                 ET.SubElement(body_el, "joint", j_attrs)
 
-            caps = binfo["capsules"]
-            per_cap_mass = binfo["mass"] / max(1, len(caps))
+            caps = binfo.get("capsules", [])
+            ells = binfo.get("ellipsoids", [])
+            n_prims = max(1, len(caps) + len(ells))
+            per_prim_mass = binfo["mass"] / n_prims
             for ci, cap in enumerate(caps):
+                gname = cap.get("name") or (f"{bname}_col{ci}" if n_prims > 1 else f"{bname}_col")
                 ET.SubElement(body_el, "geom", {
-                    "name": f"{bname}_col{ci}" if len(caps) > 1 else f"{bname}_col",
+                    "name": gname,
                     "class": cls_name,
+                    "type": "capsule",
                     "fromto": _fmt_vec(cap["from"] + cap["to"]),
                     "size": f"{cap['radius']:.6g}",
-                    "mass": f"{per_cap_mass:.6g}",
+                    "mass": f"{per_prim_mass:.6g}",
+                    "contype": str(binfo["contype"]),
+                    "conaffinity": str(binfo["conaffinity"]),
+                    "material": mat_name,
+                })
+            for ei, ell in enumerate(ells):
+                gname = ell.get("name") or (f"{bname}_ell{ei}" if n_prims > 1 else f"{bname}_col")
+                ET.SubElement(body_el, "geom", {
+                    "name": gname,
+                    "class": cls_name,
+                    "type": "ellipsoid",
+                    "pos": _fmt_vec(ell["pos"]),
+                    "size": _fmt_vec(ell["size"]),
+                    "mass": f"{per_prim_mass:.6g}",
                     "contype": str(binfo["contype"]),
                     "conaffinity": str(binfo["conaffinity"]),
                     "material": mat_name,

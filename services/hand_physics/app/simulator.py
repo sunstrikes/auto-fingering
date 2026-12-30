@@ -23,14 +23,14 @@ from .protocol import (
     KeyContactInput,
     compute_key_contacts_hash,
 )
-from .validator import build_validated_frame, inspect_contacts
+from .validator import MIN_CONTACT_FORCE_N, build_validated_frame, inspect_contacts, record_pad_contact_times
 
 DEFAULT_MJCF_PATH = Path(__file__).resolve().parent.parent / "assets" / "piano_hands_m.xml"
 DEFAULT_SAMPLE_RATE_HZ: float = 60.0
 PRE_ROLL_SEC: float = 0.080
 POST_TAIL_SEC: float = 0.250
 WINDOW_PREROLL_SEC: float = 0.300
-_CONTACT_CONTEXT_MARGIN_SEC: float = 0.600
+_CONTACT_CONTEXT_MARGIN_SEC: float = 0.500
 
 
 class ModelNotReadyError(RuntimeError):
@@ -126,6 +126,7 @@ class MuJoCoHandSimulator:
                 relevant_contacts,
                 cold_start_sec=sim_start if is_cold else None,
                 ulnar_profile=ulnar_profile,
+                sim_window=(sim_start, window_end),
             )
 
             dt = float(model.opt.timestep)
@@ -153,26 +154,36 @@ class MuJoCoHandSimulator:
                 dict(last_pad_contact_sec) if last_pad_contact_sec is not None else {}
             )
 
-            for _ in range(total_steps):
-                # Record fingerpad-key force timestamps across 500 Hz substeps for stop-bounce stability
+            for step_i in range(total_steps):
+                # Record fingerpad-key force timestamps on every 2ms substep so BOTTOM_STOP_HOLD_GRACE_SEC (22ms) is exact.
+                will_sample = sample_idx < len(sample_times) and t_sim >= sample_times[sample_idx] - 0.5 * dt
+                step_diag = None
                 if int(data.ncon) > 0:
-                    diag = inspect_contacts(model, data, rig_index)
-                    for pair in diag.pad_key_forces:
-                        pad_contact_sec[pair] = t_sim
+                    if will_sample:
+                        step_diag = inspect_contacts(model, data, rig_index)
+                        for pair, fn in step_diag.pad_key_forces.items():
+                            if fn > MIN_CONTACT_FORCE_N:
+                                pad_contact_sec[pair] = t_sim
+                    else:
+                        record_pad_contact_times(model, data, rig_index, t_sim, pad_contact_sec)
 
-                while sample_idx < len(sample_times) and t_sim >= sample_times[sample_idx] - 0.5 * dt:
-                    frames.append(
-                        build_validated_frame(
-                            model,
-                            data,
-                            rig_index,
-                            relevant_contacts,
-                            sample_times[sample_idx],
-                            last_pad_contact_sec=pad_contact_sec,
-                            ulnar_profile=ulnar_profile,
+                if will_sample:
+                    if step_i > 0:
+                        mujoco.mj_kinematics(model, data)
+                    while sample_idx < len(sample_times) and t_sim >= sample_times[sample_idx] - 0.5 * dt:
+                        frames.append(
+                            build_validated_frame(
+                                model,
+                                data,
+                                rig_index,
+                                relevant_contacts,
+                                sample_times[sample_idx],
+                                last_pad_contact_sec=pad_contact_sec,
+                                ulnar_profile=ulnar_profile,
+                                diag=step_diag,
+                            )
                         )
-                    )
-                    sample_idx += 1
+                        sample_idx += 1
 
                 if sample_idx >= len(sample_times):
                     break

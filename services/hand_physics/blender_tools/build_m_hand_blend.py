@@ -58,7 +58,10 @@ BLACK_KEY_LEVER_M = 0.135
 BLACK_KEY_HINGE_Y_M = BLACK_KEY_FRONT_Y_M + BLACK_KEY_LEVER_M  # +0.0175 m
 BLACK_KEY_THICKNESS_M = 0.012
 BLACK_KEY_WIDTH_M = 0.0138
+BLACK_KEY_TOP_WIDTH_M = 0.0106
+BLACK_KEY_FRONT_BEVEL_M = 0.006
 BLACK_TO_WHITE_STEM_GAP_M = 0.00045
+PHALANX_LATERAL_ASPECT = 0.84
 
 BLACK_SEMITONES = frozenset({1, 3, 6, 8, 10})
 SEMITONE_TO_KEY_POS = (
@@ -287,6 +290,7 @@ def _white_key_bounds(midi: int) -> dict[str, float]:
 def _black_key_bounds(midi: int) -> dict[str, float]:
     xc = key_x_m(midi)
     half_w = BLACK_KEY_WIDTH_M * 0.5
+    top_half_w = BLACK_KEY_TOP_WIDTH_M * 0.5
     return {
         "midi": midi,
         "is_black": 1,
@@ -299,6 +303,8 @@ def _black_key_bounds(midi: int) -> dict[str, float]:
         "top_z_m": BLACK_KEY_TOP_Z_M,
         "thickness_m": BLACK_KEY_THICKNESS_M,
         "half_width_m": half_w,
+        "top_half_width_m": top_half_w,
+        "front_bevel_m": BLACK_KEY_FRONT_BEVEL_M,
     }
 
 
@@ -376,13 +382,13 @@ def _create_white_key_mesh(name: str, b: dict[str, float]) -> bpy.types.Mesh:
 
 
 def _create_black_key_mesh(name: str, b: dict[str, float]) -> bpy.types.Mesh:
-    """Create a tapered black key mesh in local hinge coordinates."""
+    """Create a realistic tapered 8-vertex convex frustum black key mesh in local hinge coordinates."""
     hy = b["hinge_y_m"]
     hz = b["hinge_z_m"]
     hw_bot = b["half_width_m"]
-    hw_top = hw_bot * 0.86
+    hw_top = b["top_half_width_m"]
     fy_bot = b["front_y_m"] - hy
-    fy_top = fy_bot + 0.005
+    fy_top = fy_bot + b["front_bevel_m"]
     ry = 0.0
     z_top = b["top_z_m"] - hz
     z_bot = z_top - b["thickness_m"]
@@ -787,21 +793,65 @@ def _hand_colliders_and_masses(hand: str, landmarks: dict[str, tuple[Vector, Vec
         "capsules": [{"from": list(h_1d), "to": list(t_1d), "radius": PAD_RADIUS_M[1]}],
     }
 
-    # Fingers 2..5 phalanges
+    # Fingers 2..5 phalanges:
+    # - dp uses an anisotropic tip ellipsoid (r_x = 0.84*r_z, r_y = r_z, r_z = r_z) centered on the tip site
+    #   so dorsopalmar contact thickness matches M_HAND_PAD_RADIUS_MM at every pitch angle while narrowing lateral
+    #   width 16% to clear tapered double-black-key corridors (D/G/A), backed by a slim shaft capsule (r = 0.84*r_z).
+    # - mp uses an anisotropic ellipsoid (r_x = 0.84*r_mp, r_z = r_mp) preserving vertical thickness with slim width.
     for f in (2, 3, 4, 5):
         r_tip = PAD_RADIUS_M[f]
         r_mp = r_tip * 1.07
         r_pp = r_tip * 1.13
-        for seg, mass, r in (("pp", 0.014, r_pp), ("mp", 0.010, r_mp), ("dp", 0.008, r_tip)):
-            h, t, _ = landmarks[f"f{f}_{seg}"]
-            # Slightly inset capsule start from joint center on pp to leave MCP clearance
-            p0 = h.lerp(t, 0.12 if seg == "pp" else 0.05)
-            colliders[f"{prefix}_f{f}_{seg}"] = {
-                "mass": mass,
-                "contype": finger_ct,
-                "conaffinity": finger_ca,
-                "capsules": [{"from": list(p0), "to": list(t), "radius": r}],
-            }
+        h_pp, t_pp, _ = landmarks[f"f{f}_pp"]
+        p0_pp = h_pp.lerp(t_pp, 0.12)
+        colliders[f"{prefix}_f{f}_pp"] = {
+            "mass": 0.014,
+            "contype": finger_ct,
+            "conaffinity": finger_ca,
+            "capsules": [{"from": list(p0_pp), "to": list(t_pp), "radius": r_pp}],
+        }
+
+        h_mp, t_mp, _ = landmarks[f"f{f}_mp"]
+        p0_mp = h_mp.lerp(t_mp, 0.05)
+        mp_half_len = 0.5 * (t_mp - p0_mp).length
+        mp_mid = 0.5 * (p0_mp + t_mp)
+        colliders[f"{prefix}_f{f}_mp"] = {
+            "mass": 0.010,
+            "contype": finger_ct,
+            "conaffinity": finger_ca,
+            "capsules": [],
+            "ellipsoids": [
+                {
+                    "name": f"{prefix}_f{f}_mp_col",
+                    "center": list(mp_mid),
+                    "size": [r_mp * PHALANX_LATERAL_ASPECT, mp_half_len + r_mp * PHALANX_LATERAL_ASPECT, r_mp],
+                }
+            ],
+        }
+
+        h_dp, t_dp, _ = landmarks[f"f{f}_dp"]
+        p0_dp = h_dp.lerp(t_dp, 0.05)
+        r_lat_dp = r_tip * PHALANX_LATERAL_ASPECT
+        colliders[f"{prefix}_f{f}_dp"] = {
+            "mass": 0.008,
+            "contype": finger_ct,
+            "conaffinity": finger_ca,
+            "capsules": [
+                {
+                    "name": f"{prefix}_f{f}_dp_shaft",
+                    "from": list(p0_dp),
+                    "to": list(t_dp),
+                    "radius": r_lat_dp,
+                }
+            ],
+            "ellipsoids": [
+                {
+                    "name": f"{prefix}_f{f}_dp_col",
+                    "center": list(t_dp),
+                    "size": [r_lat_dp, r_tip, r_tip],
+                }
+            ],
+        }
 
     return colliders
 
