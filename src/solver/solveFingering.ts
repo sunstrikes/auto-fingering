@@ -20,6 +20,7 @@ import {
 import { buildPriorTableForSlices } from "../prior/lumikeyAdapter";
 import {
   computeCandidatePriorCost,
+  computeStructuredHeldCosts,
   computeStructuredSliceCosts,
   computeStructuredTransitionCosts,
   getStructuredErgonomicWeight,
@@ -1047,6 +1048,9 @@ export function advanceBeamLayer(opts: AdvanceBeamLayerOptions): BeamNode[] {
         const cand = candidates[cIdx];
         const vertCost = jointCost(slice, cand, relOpt.heldFingers, profile, ergoWeight);
         const priorCost = cachedPriorCosts !== null ? cachedPriorCosts[cIdx] : 0;
+        const heldPriorCost = relOpt.heldFingers.size > 0
+          ? computeStructuredHeldCosts(slice, cand, heldFingerByUid, relOpt.releasedUids, prior)
+          : 0;
         let horizCost = 0;
         if (prevPrefixSlice && prevPrefixFingers) {
           const hRes = computeHorizontalCost(
@@ -1060,7 +1064,7 @@ export function advanceBeamLayer(opts: AdvanceBeamLayerOptions): BeamNode[] {
           horizCost = ergoWeight * hRes.cost + hRes.guardrailCost;
         }
         if (!Number.isFinite(vertCost) || lookahead?.vertical[t][cIdx] === Infinity) continue;
-        const totalCost = vertCost + priorCost + horizCost + relOpt.releaseCost;
+        const totalCost = vertCost + priorCost + heldPriorCost + horizCost + relOpt.releaseCost;
         const { stateKey, penalty } = buildStateKeyAndLookaheadPenalty(
           slice,
           cand,
@@ -1121,20 +1125,20 @@ export function advanceBeamLayer(opts: AdvanceBeamLayerOptions): BeamNode[] {
       const prevExitFingers = ulnarCtx
         ? resolveDepartureFingers(prevSlice, prevNode.fingers, ignoreExistingFingerings)
         : prevNode.fingers;
-      const releaseOptions =
+      const heldFingerByUid =
         slice.heldNotes.length > 0
-          ? buildHeldReleaseOptions(
+          ? buildHeldFingerByUidFromBeam(
               slice,
-              buildHeldFingerByUidFromBeam(
-                slice,
-                slices,
-                layers,
-                t,
-                pIdx,
-                priorFingerByNoteUid
-              ),
-              rollReleasableUids
+              slices,
+              layers,
+              t,
+              pIdx,
+              priorFingerByNoteUid
             )
+          : null;
+      const releaseOptions =
+        heldFingerByUid !== null
+          ? buildHeldReleaseOptions(slice, heldFingerByUid, rollReleasableUids)
           : [{ heldFingers: EMPTY_HELD_MAP, releaseCost: 0 } as HeldReleaseOption];
 
       for (const relOpt of releaseOptions) {
@@ -1145,6 +1149,10 @@ export function advanceBeamLayer(opts: AdvanceBeamLayerOptions): BeamNode[] {
               ? cachedVertCosts[cIdx]
               : jointCost(slice, cand, relOpt.heldFingers, profile, ergoWeight);
           const priorCost = cachedPriorCosts !== null ? cachedPriorCosts[cIdx] : 0;
+          const heldPriorCost =
+            heldFingerByUid !== null && relOpt.heldFingers.size > 0
+              ? computeStructuredHeldCosts(slice, cand, heldFingerByUid, relOpt.releasedUids, prior)
+              : 0;
           if (!Number.isFinite(vertCost) || lookahead?.vertical[t][cIdx] === Infinity) continue;
           let horiz: number;
           if (transitions !== undefined) {
@@ -1184,7 +1192,7 @@ export function advanceBeamLayer(opts: AdvanceBeamLayerOptions): BeamNode[] {
             }
           }
           const totalCost =
-            prevNode.totalCost + vertCost + priorCost + horiz + oscCost + relOpt.releaseCost;
+            prevNode.totalCost + vertCost + priorCost + heldPriorCost + horiz + oscCost + relOpt.releaseCost;
           const { stateKey, penalty } = buildStateKeyAndLookaheadPenalty(
             slice,
             cand,
@@ -1585,7 +1593,8 @@ function solvePhraseSegmentAStar(
   rollReleasableUids: Set<string> = EMPTY_ROLL_UIDS,
   ergoWeight = 1.0,
   ulnarCtx?: UlnarSolveContext | null,
-  ignoreExistingFingerings = false
+  ignoreExistingFingerings = false,
+  prior?: PriorTable | null
 ): SegmentSolveOutput | null {
   const nSlices = slices.length;
   let expansionPerSlice = ASTAR_MAX_EXPANSIONS_PER_SLICE;
@@ -1741,8 +1750,11 @@ function solvePhraseSegmentAStar(
           }
         }
 
+        const heldPriorCost = relOpt.heldFingers.size > 0
+          ? computeStructuredHeldCosts(currSlice, cand, node.nextHeldByUid, relOpt.releasedUids, prior)
+          : 0;
         const losses = node.losses + (relOpt.releasedUids?.length ?? 0);
-        const g = node.g + vertical + transitions[cIdx] + oscCost + relOpt.releaseCost;
+        const g = node.g + vertical + heldPriorCost + transitions[cIdx] + oscCost + relOpt.releaseCost;
 
         const { nextHeldByUid, stateKey, heuristic } = buildNextHeldState(
           currSlice,
@@ -1937,7 +1949,8 @@ function solvePhraseSegment(
       heldAnalysis.rollReleasableUids,
       getStructuredErgonomicWeight(prior),
       ulnarCtx,
-      ignoreExistingFingerings
+      ignoreExistingFingerings,
+      prior
     );
   }
 

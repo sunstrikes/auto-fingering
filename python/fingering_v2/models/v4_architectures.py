@@ -31,12 +31,15 @@ from .heads import DropPath, LockedDropout, UnifiedCRFHeads
 from .slice_argi import OtherHandSliceEncoder, SliceARGIBlock
 from .v4_blocks import (
     HandAnatomyFiLM,
+    HandFrameShiftGate,
     MotifRoPEAttention,
+    MultiModalTrajectoryHead,
     PhysicsPairHead,
     PolyphonicGraphBlock,
     StyleHandFiLM,
     _rotate_half,
 )
+from chord_lattice_2nd import SliceLattice2ndOrderHead, compute_slice_state_wrist_centers
 from physics_prior import (
     BiomechanicalPhysicsEngine,
     CHORD_TRIGRAM_PHYS_DIM,
@@ -173,6 +176,10 @@ class V4FingeringBase(nn.Module):
         use_slice_argi: bool = False,
         use_anatomy_film: bool = False,
         use_ulnar_trigram: bool = False,
+        atlas_version: str = "v1",
+        use_slice_lattice_2nd: bool = False,
+        use_hand_frame_gate: bool = False,
+        num_modes: int = 1,
     ):
         super().__init__()
         self.repr_dim = int(repr_dim)
@@ -181,7 +188,8 @@ class V4FingeringBase(nn.Module):
         self.use_style_film = bool(use_style_film)
         self.use_hand_role = bool(use_hand_role)
         self.use_wrist_aux = bool(use_wrist_aux)
-        self.use_slice_lattice = bool(use_slice_lattice)
+        self.use_slice_lattice_2nd = bool(use_slice_lattice_2nd)
+        self.use_slice_lattice = bool(use_slice_lattice) or self.use_slice_lattice_2nd
         self.same_slice_barrier = float(same_slice_barrier)
         self.use_trigram_physics = bool(use_trigram_physics) and (self.crf_order == 2) and self.use_physics
         self.use_chord_trigram = bool(use_chord_trigram) and self.use_trigram_physics
@@ -189,6 +197,9 @@ class V4FingeringBase(nn.Module):
         self.use_slice_argi = bool(use_slice_argi)
         self.use_anatomy_film = bool(use_anatomy_film)
         self.use_ulnar_trigram = bool(use_ulnar_trigram) and self.use_trigram_physics
+        self.atlas_version = str(atlas_version)
+        self.use_hand_frame_gate = bool(use_hand_frame_gate)
+        self.num_modes = max(1, int(num_modes))
 
         self.style_film = (
             StyleHandFiLM(self.repr_dim, num_styles=(num_styles if self.use_style_film else 1))
@@ -220,7 +231,11 @@ class V4FingeringBase(nn.Module):
             else None
         )
 
-        self.physics_engine = BiomechanicalPhysicsEngine() if (self.use_physics or self.use_wrist_aux) else None
+        self.physics_engine = (
+            BiomechanicalPhysicsEngine(atlas_version=self.atlas_version)
+            if (self.use_physics or self.use_wrist_aux)
+            else None
+        )
         self.physics_pot = PhysicsPotentialLayer(self.repr_dim, hidden=32, dropout=min(0.20, dropout * 0.5)) if self.use_physics else None
         if self.use_chord_trigram:
             trig_dim = CHORD_ULNAR_TRIGRAM_PHYS_DIM if self.use_ulnar_trigram else CHORD_TRIGRAM_PHYS_DIM
@@ -248,6 +263,22 @@ class V4FingeringBase(nn.Module):
         else:
             self.final_slice_wrist_head = None
             self.wrist_crf_gate = None
+
+        self.slice_lattice_2nd_head = (
+            SliceLattice2ndOrderHead(self.repr_dim, dropout=dropout)
+            if self.use_slice_lattice_2nd
+            else None
+        )
+        self.multi_mode_head = (
+            MultiModalTrajectoryHead(
+                self.repr_dim,
+                num_modes=self.num_modes,
+                crf_dim=(125 if self.crf_order == 2 else 25),
+                dropout=dropout,
+            )
+            if self.num_modes > 1
+            else None
+        )
 
     def encode_backbone(
         self,
@@ -308,8 +339,12 @@ class V4FingeringBase(nn.Module):
         )
         aux_slice_wrist: list[torch.Tensor] = []
         sl_geom: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        shift_logits_list: list[torch.Tensor] = []
         if isinstance(h_out, tuple):
-            h, aux_slice_wrist, sl_geom = h_out
+            if len(h_out) == 4:
+                h, aux_slice_wrist, sl_geom, shift_logits_list = h_out
+            else:
+                h, aux_slice_wrist, sl_geom = h_out
         else:
             h = h_out
         if self.style_film is not None:
@@ -323,17 +358,25 @@ class V4FingeringBase(nn.Module):
         phi_unary = None
         wrist_unary_pot = None
         slice_wrist_preds: list[torch.Tensor] = list(aux_slice_wrist)
-        if self.use_wrist_feedback and self.physics_engine is not None and self.final_slice_wrist_head is not None and self.wrist_crf_gate is not None:
+        h_sl_pooled: torch.Tensor | None = None
+        need_h_sl = (
+            (self.use_wrist_feedback and self.physics_engine is not None and self.final_slice_wrist_head is not None and self.wrist_crf_gate is not None)
+            or (self.slice_lattice_2nd_head is not None and self.physics_engine is not None)
+        )
+        if need_h_sl:
             if sl_geom is None:
                 sl_geom = _compute_slice_geometry(pos, t_sec, slice_ids, valid_mask)
             sl_idx, sl_pos, sl_t, sl_valid, sl_cnt = sl_geom
             B, T, D = h.shape
             M = sl_pos.shape[1]
-            # Pool final note repr per slice in fp32
-            h_sl = h.new_zeros((B, M, D), dtype=torch.float32)
-            h_sl.scatter_add_(1, sl_idx.unsqueeze(-1).expand(B, T, D), h.float() * valid_mask.float().unsqueeze(-1))
-            h_sl = (h_sl / sl_cnt.clamp_min(1.0).unsqueeze(-1)).to(h.dtype)
-            w_fin = self.final_slice_wrist_head(h_sl)  # (B, M, 2)
+            h_sl_f = h.new_zeros((B, M, D), dtype=torch.float32)
+            h_sl_f.scatter_add_(1, sl_idx.unsqueeze(-1).expand(B, T, D), h.float() * valid_mask.float().unsqueeze(-1))
+            h_sl_pooled = (h_sl_f / sl_cnt.clamp_min(1.0).unsqueeze(-1)).to(h.dtype)
+
+        if self.use_wrist_feedback and self.physics_engine is not None and self.final_slice_wrist_head is not None and self.wrist_crf_gate is not None:
+            assert sl_geom is not None and h_sl_pooled is not None
+            sl_idx, sl_pos, sl_t, sl_valid, sl_cnt = sl_geom
+            w_fin = self.final_slice_wrist_head(h_sl_pooled)  # (B, M, 2)
             slice_wrist_preds.append(w_fin)
             _, wx_abs_n, wy_n = _build_wrist_kinematic_context(w_fin, sl_pos, sl_t, sl_valid, sl_idx, pos)
             err_x, err_y = self.physics_engine.compute_wrist_finger_errors(wx_abs_n, wy_n, pos, black)
@@ -381,14 +424,37 @@ class V4FingeringBase(nn.Module):
             if wrist_unary_pot is not None:
                 slice_unary = slice_unary + wrist_unary_pot.to(slice_unary.dtype)
 
+        slice_trans2 = None
+        if self.slice_lattice_2nd_head is not None and self.physics_engine is not None:
+            assert sl_geom is not None and h_sl_pooled is not None
+            _, sl_pos, sl_t, sl_valid, _ = sl_geom
+            M_sl = sl_pos.shape[1]
+            sl_wx, sl_wy, _, sl_k, _ = compute_slice_state_wrist_centers(
+                self.physics_engine.single_wrist_rel, pos, black, slice_ids, valid_mask, M_sl
+            )
+            slice_trans2 = self.slice_lattice_2nd_head.score_slice_trigrams(
+                h_sl_pooled, sl_k, sl_wx, sl_wy, sl_t, sl_valid
+            )
+
+        mode_crf_logits = None
+        mode_router_logits = None
+        if self.multi_mode_head is not None:
+            mode_crf_logits, mode_router_logits = self.multi_mode_head(h, crf_logits, valid_mask)
+            best_k = mode_router_logits.argmax(dim=-1)
+            crf_logits = mode_crf_logits[torch.arange(h.shape[0], device=h.device), best_k]
+
         wrist_pred = self.wrist_head(h) if self.wrist_head is not None else None
         return {
             "h": h,
             "crf_logits": crf_logits,
             "slice_unary": slice_unary,
+            "slice_trans2": slice_trans2,
             "wrist_pred": wrist_pred,
             "slice_wrist_preds": slice_wrist_preds if slice_wrist_preds else None,
             "sl_geom": sl_geom,
+            "shift_logits": shift_logits_list if shift_logits_list else None,
+            "mode_crf_logits": mode_crf_logits,
+            "mode_router_logits": mode_router_logits,
         }
 
     def forward(
@@ -451,6 +517,10 @@ class PhysicsSliceBiLSTM(V4FingeringBase):
             use_slice_argi=bool(kwargs.get("use_slice_argi", False)),
             use_anatomy_film=bool(kwargs.get("use_anatomy_film", False)),
             use_ulnar_trigram=bool(kwargs.get("use_ulnar_trigram", False)),
+            atlas_version=str(kwargs.get("atlas_version", "v1")),
+            use_slice_lattice_2nd=bool(kwargs.get("use_slice_lattice_2nd", False)),
+            use_hand_frame_gate=bool(kwargs.get("use_hand_frame_gate", False)),
+            num_modes=int(kwargs.get("num_modes", 1)),
         )
         self.lstm = nn.LSTM(
             in_dim,
@@ -525,6 +595,10 @@ class PolyGraphBiLSTM(V4FingeringBase):
             use_slice_argi=bool(kwargs.get("use_slice_argi", False)),
             use_anatomy_film=bool(kwargs.get("use_anatomy_film", False)),
             use_ulnar_trigram=bool(kwargs.get("use_ulnar_trigram", False)),
+            atlas_version=str(kwargs.get("atlas_version", "v1")),
+            use_slice_lattice_2nd=bool(kwargs.get("use_slice_lattice_2nd", False)),
+            use_hand_frame_gate=bool(kwargs.get("use_hand_frame_gate", False)),
+            num_modes=int(kwargs.get("num_modes", 1)),
         )
         self.in_proj = nn.Sequential(
             nn.Linear(in_dim, d_model),
@@ -756,6 +830,10 @@ class HierarchicalSliceNoteNet(V4FingeringBase):
             use_slice_argi=bool(kwargs.get("use_slice_argi", False)),
             use_anatomy_film=bool(kwargs.get("use_anatomy_film", False)),
             use_ulnar_trigram=bool(kwargs.get("use_ulnar_trigram", False)),
+            atlas_version=str(kwargs.get("atlas_version", "v1")),
+            use_slice_lattice_2nd=bool(kwargs.get("use_slice_lattice_2nd", False)),
+            use_hand_frame_gate=bool(kwargs.get("use_hand_frame_gate", False)),
+            num_modes=int(kwargs.get("num_modes", 1)),
         )
         self.in_proj = nn.Sequential(
             nn.Linear(in_dim, d_model),
@@ -784,6 +862,12 @@ class HierarchicalSliceNoteNet(V4FingeringBase):
             self.note_graphs.append(PolyphonicGraphBlock(d_model, n_heads=n_heads, dropout=dropout * 0.85, drop_path=dp))
 
         self.slice_res_proj = nn.Linear(d_slice, d_slice)
+        if self.use_hand_frame_gate:
+            self.hand_frame_gates = nn.ModuleList(
+                [HandFrameShiftGate(d_slice, dropout=dropout) for _ in range(n_cycles)]
+            )
+        else:
+            self.hand_frame_gates = None
         if self.use_slice_argi:
             self.other_enc = OtherHandSliceEncoder(
                 d_slice, d_other=min(128, max(64, d_slice // 2)), dropout=min(0.25, dropout * 0.7)
@@ -830,6 +914,7 @@ class HierarchicalSliceNoteNet(V4FingeringBase):
         h = self.note_stem(self.in_proj(x), valid_mask, lengths=lengths, all_valid=all_valid)
         S_prev = None
         cycle_w_preds: list[torch.Tensor] = []
+        cycle_shift_logits: list[torch.Tensor] = []
         last_sl_geom = None
         S_other = None
         o_pos = o_min = o_max = o_t = o_end = o_val = None
@@ -853,6 +938,10 @@ class HierarchicalSliceNoteNet(V4FingeringBase):
                     S, sl_pos, sl_t, sl_valid, is_lh,
                     S_other, o_pos, o_min, o_max, o_t, o_end, o_val,
                 )
+            if self.hand_frame_gates is not None:
+                dS_hf, sh_lg = self.hand_frame_gates[c_idx](S, sl_pos, sl_t, sl_valid)
+                S = S + dS_hf
+                cycle_shift_logits.append(sh_lg)
             S_prev = S
 
             # Top-down broadcast Slice Hand-Trajectory state back into every note of that slice
@@ -868,6 +957,8 @@ class HierarchicalSliceNoteNet(V4FingeringBase):
                 wgb = self.wrist_fb_films[c_idx](w_ctx.to(h.dtype))
                 wg, wb = wgb.chunk(2, dim=-1)
                 h = h * (1.0 + 0.5 * torch.tanh(wg)) + wb
+
+            if self.use_wrist_feedback or self.use_hand_frame_gate or self.use_slice_lattice_2nd:
                 sl_cnt = pos.new_zeros((pos.shape[0], sl_pos.shape[1]), dtype=torch.float32)
                 sl_cnt.scatter_add_(1, sl_idx, valid_mask.float())
                 last_sl_geom = (sl_idx, sl_pos, sl_t, sl_valid, sl_cnt)
@@ -878,8 +969,8 @@ class HierarchicalSliceNoteNet(V4FingeringBase):
                 voice_edges=voice_edges, held_edges=held_edges,
             )
         h_fin = self.final_norm(h)
-        if self.use_wrist_feedback:
-            return h_fin, cycle_w_preds, last_sl_geom
+        if self.use_wrist_feedback or self.use_hand_frame_gate or self.use_slice_lattice_2nd:
+            return h_fin, cycle_w_preds, last_sl_geom, cycle_shift_logits
         return h_fin
 
 
@@ -931,6 +1022,10 @@ class HybridConformerGraph(V4FingeringBase):
             use_slice_argi=bool(kwargs.get("use_slice_argi", False)),
             use_anatomy_film=bool(kwargs.get("use_anatomy_film", False)),
             use_ulnar_trigram=bool(kwargs.get("use_ulnar_trigram", False)),
+            atlas_version=str(kwargs.get("atlas_version", "v1")),
+            use_slice_lattice_2nd=bool(kwargs.get("use_slice_lattice_2nd", False)),
+            use_hand_frame_gate=bool(kwargs.get("use_hand_frame_gate", False)),
+            num_modes=int(kwargs.get("num_modes", 1)),
         )
         self.in_proj = nn.Sequential(
             nn.Linear(in_dim, d_model),
@@ -1012,6 +1107,10 @@ def build_v4_model(
     use_slice_argi: bool = False,
     use_anatomy_film: bool = False,
     use_ulnar_trigram: bool = False,
+    atlas_version: str = "v1",
+    use_slice_lattice_2nd: bool = False,
+    use_hand_frame_gate: bool = False,
+    num_modes: int = 1,
 ) -> V4FingeringBase:
     if arch == "phys_slice_bilstm":
         return PhysicsSliceBiLSTM(
@@ -1032,6 +1131,10 @@ def build_v4_model(
             use_slice_argi=use_slice_argi,
             use_anatomy_film=use_anatomy_film,
             use_ulnar_trigram=use_ulnar_trigram,
+            atlas_version=atlas_version,
+            use_slice_lattice_2nd=use_slice_lattice_2nd,
+            use_hand_frame_gate=use_hand_frame_gate,
+            num_modes=num_modes,
         )
     if arch == "polygraph_bilstm":
         return PolyGraphBiLSTM(
@@ -1055,6 +1158,10 @@ def build_v4_model(
             use_slice_argi=use_slice_argi,
             use_anatomy_film=use_anatomy_film,
             use_ulnar_trigram=use_ulnar_trigram,
+            atlas_version=atlas_version,
+            use_slice_lattice_2nd=use_slice_lattice_2nd,
+            use_hand_frame_gate=use_hand_frame_gate,
+            num_modes=num_modes,
         )
     if arch == "hier_slice_note":
         return HierarchicalSliceNoteNet(
@@ -1079,6 +1186,10 @@ def build_v4_model(
             use_slice_argi=use_slice_argi,
             use_anatomy_film=use_anatomy_film,
             use_ulnar_trigram=use_ulnar_trigram,
+            atlas_version=atlas_version,
+            use_slice_lattice_2nd=use_slice_lattice_2nd,
+            use_hand_frame_gate=use_hand_frame_gate,
+            num_modes=num_modes,
         )
     if arch == "hybrid_conformer":
         return HybridConformerGraph(
@@ -1102,5 +1213,9 @@ def build_v4_model(
             use_slice_argi=use_slice_argi,
             use_anatomy_film=use_anatomy_film,
             use_ulnar_trigram=use_ulnar_trigram,
+            atlas_version=atlas_version,
+            use_slice_lattice_2nd=use_slice_lattice_2nd,
+            use_hand_frame_gate=use_hand_frame_gate,
+            num_modes=num_modes,
         )
     raise ValueError(f"Unknown V4 arch: {arch}")

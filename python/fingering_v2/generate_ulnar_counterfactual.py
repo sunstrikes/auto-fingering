@@ -248,10 +248,10 @@ def soften_and_decode_counterfactual(
 _WORKER_ENG: BiomechanicalPhysicsEngine | None = None
 
 
-def _init_worker() -> None:
+def _init_worker(atlas_version: str = "v1") -> None:
     global _WORKER_ENG
     torch.set_num_threads(1)
-    _WORKER_ENG = BiomechanicalPhysicsEngine()
+    _WORKER_ENG = BiomechanicalPhysicsEngine(atlas_version=atlas_version)
 
 
 def _process_chunk(
@@ -293,6 +293,7 @@ def main() -> None:
     parser.add_argument("--beta-guard", type=float, default=0.65)
     parser.add_argument("--beta-osc", type=float, default=0.65)
     parser.add_argument("--beta-mj", type=float, default=0.55)
+    parser.add_argument("--atlas-version", type=str, default="v1", choices=["v1", "v2"])
     parser.add_argument("--workers", type=int, default=16)
     parser.add_argument("--limit", type=int, default=0, help="Optional max hands for fast debug")
     args = parser.parse_args()
@@ -347,7 +348,7 @@ def main() -> None:
         for _ in profiles
     ]
 
-    with ProcessPoolExecutor(max_workers=n_workers, initializer=_init_worker) as pool:
+    with ProcessPoolExecutor(max_workers=n_workers, initializer=_init_worker, initargs=(args.atlas_version,)) as pool:
         for out_rows, st_chunk in pool.map(_process_chunk, chunks):
             for nm, per_prof in out_rows:
                 cf_by_name[nm] = {
@@ -375,6 +376,7 @@ def main() -> None:
     torch.save(
         {
             "version": "ulnar-cf-v1",
+            "atlas_version": args.atlas_version,
             "profiles": profiles,
             "hyperparams": {
                 "alpha_cf": args.alpha_cf,

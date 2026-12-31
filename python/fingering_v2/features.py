@@ -5,6 +5,16 @@ from __future__ import annotations
 import numpy as np
 
 F_DIM = 240
+F_DIM_SEM = 24
+F_DIM_V5 = F_DIM + F_DIM_SEM  # 264
+
+# Semantic sub-block indices relative to the 24-dim semantic vector (cols 240..263):
+#   0..7:   meter/beat hierarchy (8 dims)
+#   8..15:  slur/articulation/pedal (8 dims)
+#   16..21: explicit voice + grace + arpeggio (6 dims)
+#   22..23: key signature scale + accidental (2 dims)
+SEM_METER_KEY_IDX = (0, 1, 2, 3, 4, 5, 6, 7, 22, 23)        # 10 dims (W1.3)
+SEM_SLUR_VOICE_IDX = (8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21)  # 14 dims (W1.4)
 
 BLACK_SEMITONES = np.array([0, 1, 0, 1, 0, 0, 1, 0, 1, 0, 1, 0], dtype=np.float32)
 # Exact half-white-key scale around D4 = 62 -> pos = 72.0 (invariant difference under m' = 124 - m)
@@ -26,6 +36,7 @@ def encode_sequence(
     example: dict,
     anchors: np.ndarray | None = None,
     domain: float | None = None,
+    include_semantics: bool = False,
 ) -> dict[str, np.ndarray]:
     """
     Vectorized, strictly D4-symmetric encoding of one hand sequence (F_DIM = 240).
@@ -391,6 +402,12 @@ def encode_sequence(
     x[:, 176:192] = p8[slice_ids]
 
     # Voice-aligned inter-slice pairs (u -> v) and intra-chord pairs for TS solver & aux pair head
+    raw_voice_ids = example.get("voice_ids")
+    voice_ids_ord = (
+        np.asarray(raw_voice_ids, dtype=np.int32)[order]
+        if raw_voice_ids is not None and len(raw_voice_ids) == n
+        else None
+    )
     voice_u: list[int] = []
     voice_v: list[int] = []
     for s_idx in range(nsl - 1):
@@ -406,12 +423,19 @@ def encode_sequence(
         m1_min, m1_max = int(midis[st1:en1].min()), int(midis[st1:en1].max())
         disjoint = both_chords and (m1_max <= m0_min or m1_min >= m0_max)
         for j in range(k1):
-            if both_chords and k0 == k1:
-                best_i = j
-            elif disjoint:
-                best_i = round(j * (k0 - 1) / max(1, k1 - 1))
-            else:
-                best_i = int(np.argmin(np.abs(midis[st0:en0] - midis[st1 + j])))
+            best_i = -1
+            if voice_ids_ord is not None and voice_ids_ord[st1 + j] > 0:
+                vj = int(voice_ids_ord[st1 + j])
+                same_v = [i for i in range(k0) if int(voice_ids_ord[st0 + i]) == vj]
+                if same_v:
+                    best_i = min(same_v, key=lambda i: abs(int(midis[st0 + i]) - int(midis[st1 + j])))
+            if best_i < 0:
+                if both_chords and k0 == k1:
+                    best_i = j
+                elif disjoint:
+                    best_i = round(j * (k0 - 1) / max(1, k1 - 1))
+                else:
+                    best_i = int(np.argmin(np.abs(midis[st0:en0] - midis[st1 + j])))
             voice_u.append(st0 + best_i)
             voice_v.append(st1 + j)
 
@@ -528,7 +552,19 @@ def encode_sequence(
         for k_idx in range(int(st), int(en)):
             active_held.append((int(end_ticks[k_idx]), float(pos[k_idx])))
 
-    return {
+    raw_sem = example.get("sem_features")
+    if include_semantics or raw_sem is not None:
+        sem_arr = np.zeros((n, F_DIM_SEM), dtype=np.float32)
+        if raw_sem is not None:
+            sem_in = np.asarray(raw_sem, dtype=np.float32)
+            if sem_in.shape == (n, F_DIM_SEM):
+                sem_arr = sem_in[order]
+        if include_semantics:
+            x = np.concatenate([x, sem_arr], axis=-1)
+    else:
+        sem_arr = None
+
+    out_dict = {
         "x": x,
         "y": y,
         "order": order.astype(np.int64),
@@ -545,3 +581,8 @@ def encode_sequence(
         "intra_u": np.asarray(intra_u, dtype=np.int64),
         "intra_v": np.asarray(intra_v, dtype=np.int64),
     }
+    if sem_arr is not None:
+        out_dict["sem"] = sem_arr
+    if voice_ids_ord is not None:
+        out_dict["voice_ids"] = voice_ids_ord
+    return out_dict

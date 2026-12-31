@@ -15,6 +15,7 @@ const { values } = parseArgs({
     unary: { type: "string", default: "1.0" },
     transition: { type: "string", default: "1.0" },
     "intra-chord": { type: "string", default: "0.7" },
+    "held-pair": { type: "string", default: "0.0" },
     ergonomic: { type: "string", default: "0.5" },
     locks: { type: "boolean", default: false },
     breakdown: { type: "boolean", default: false },
@@ -73,6 +74,10 @@ function buildPriorTable(row, pred, sw) {
   for (const [u, v, mat] of pred.intra_pairs) {
     intraChordLogitsByPair.set(`n${u}->n${v}`, Float32Array.from(mat));
   }
+  const heldLogitsByPair = new Map();
+  for (const [u, v, mat] of pred.held_pairs ?? []) {
+    heldLogitsByPair.set(`n${u}->n${v}`, Float32Array.from(mat));
+  }
   return {
     noteLogProbsByUid,
     lambda: 1.0,
@@ -80,10 +85,12 @@ function buildPriorTable(row, pred, sw) {
     unaryLogitsByUid,
     transitionLogitsByPair,
     intraChordLogitsByPair,
+    ...(heldLogitsByPair.size > 0 ? { heldLogitsByPair } : {}),
     structuredWeights: {
       unary: sw.unary,
       transition: sw.transition,
       intraChord: sw.intraChord,
+      heldPair: sw.heldPair ?? 0.0,
       chordTuple: 0.0,
       ergonomic: sw.ergonomic,
     },
@@ -92,6 +99,7 @@ function buildPriorTable(row, pred, sw) {
 
 function runEval(sw) {
   let hits = 0, total = 0, whole = 0, chordPairs = 0, quickReuse = 0, warn = 0, danger = 0;
+  let k2Exact = 0, k2Total = 0, heldSteals = 0, heldChecks = 0, drift3Notes = 0;
   const byGroup = {};
   const addGroup = (k, hit) => {
     byGroup[k] ??= { hits: 0, total: 0 };
@@ -117,13 +125,36 @@ function runEval(sw) {
     const predicted = row.notes.map((_, i) => res.fingerByNoteUid["n" + i]);
     const slots = evalLabels.filter(Boolean).length;
     let rowHits = 0;
+    const labeledDiffs = [];
     for (const slice of slices) {
       const kind = slice.notes.length > 1 ? "chord" : slice.heldNotes.length ? "over held" : "single";
+      if (slice.notes.length === 2) {
+        const i0 = Number(slice.notes[0].noteUid.slice(1));
+        const i1 = Number(slice.notes[1].noteUid.slice(1));
+        if (evalLabels[i0] && evalLabels[i1]) {
+          k2Total++;
+          if (predicted[i0] === evalLabels[i0] && predicted[i1] === evalLabels[i1]) k2Exact++;
+        }
+      }
+      if (slice.heldNotes.length > 0) {
+        for (const h of slice.heldNotes) {
+          const hi = Number(h.noteUid.slice(1));
+          const hf = predicted[hi];
+          if (!hf) continue;
+          for (const n of slice.notes) {
+            if (n.midi === h.midi) continue;
+            const ni = Number(n.noteUid.slice(1));
+            heldChecks++;
+            if (predicted[ni] === hf) heldSteals++;
+          }
+        }
+      }
       for (const n of slice.notes) {
         const idx = Number(n.noteUid.slice(1));
         const gt = evalLabels[idx];
         if (!gt) continue;
         const h = Number(predicted[idx] === gt);
+        labeledDiffs.push(predicted[idx] - gt);
         rowHits += h;
         if (values.breakdown) {
           addGroup(row.hand, h);
@@ -134,6 +165,17 @@ function runEval(sw) {
         }
       }
     }
+    let runLen = 0, runSign = 0;
+    for (const d of labeledDiffs) {
+      if ((d === 1 || d === -1) && d === runSign) {
+        runLen++;
+      } else {
+        if (runLen >= 3) drift3Notes += runLen;
+        runSign = (d === 1 || d === -1) ? d : 0;
+        runLen = runSign !== 0 ? 1 : 0;
+      }
+    }
+    if (runLen >= 3) drift3Notes += runLen;
     hits += rowHits;
     total += slots;
     if (rowHits === slots) whole++;
@@ -149,7 +191,10 @@ function runEval(sw) {
       }
     }
   }
-  return { hits, total, match: hits / Math.max(1, total), whole, chordPairs, quickReuse, warn, danger, byGroup };
+  return {
+    hits, total, match: hits / Math.max(1, total), whole, chordPairs, quickReuse, warn, danger,
+    k2Exact, k2Total, heldSteals, heldChecks, drift3Notes, byGroup,
+  };
 }
 
 if (values.calibrate) {
@@ -173,9 +218,24 @@ if (values.calibrate) {
     unary: Number(values.unary),
     transition: Number(values.transition),
     intraChord: Number(values["intra-chord"]),
+    heldPair: Number(values["held-pair"]),
     ergonomic: Number(values.ergonomic),
   };
   const r = runEval(sw);
-  console.log(JSON.stringify({ ...sw, hits: r.hits, total: r.total, match: +(r.match * 100).toFixed(2), whole: r.whole, chordPairs: r.chordPairs, quickReuse: r.quickReuse, warn: r.warn, danger: r.danger }));
+  console.log(JSON.stringify({
+    ...sw,
+    hits: r.hits,
+    total: r.total,
+    match: +(r.match * 100).toFixed(2),
+    whole: r.whole,
+    chordPairs: r.chordPairs,
+    quickReuse: r.quickReuse,
+    k2Exact: r.k2Total ? +((r.k2Exact / r.k2Total) * 100).toFixed(2) : 0,
+    k2Pair: `${r.k2Exact}/${r.k2Total}`,
+    heldStealRate: r.heldChecks ? +((r.heldSteals / r.heldChecks) * 100).toFixed(2) : 0,
+    drift3Pct: r.total ? +((r.drift3Notes / r.total) * 100).toFixed(2) : 0,
+    warn: r.warn,
+    danger: r.danger,
+  }));
   if (values.breakdown) console.table(r.byGroup);
 }

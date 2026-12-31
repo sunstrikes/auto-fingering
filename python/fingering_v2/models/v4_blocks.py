@@ -458,3 +458,180 @@ class PhysicsPairHead(nn.Module):
             p_pot = (self.phys_mlp(mod) + self.phys_lin(mod)).squeeze(-1)
             logits = logits + p_pot
         return logits
+
+
+def _parallel_sticky_scan(
+    gate: torch.Tensor,
+    cand: torch.Tensor,
+) -> torch.Tensor:
+    """Exact O(log M) parallel associative scan for sticky linear recurrence:
+        z_0 = cand_0
+        z_s = (1 - gate_s) * z_{s-1} + gate_s * cand_s   for s >= 1
+    gate: (B, M, 1) or (B, M, D) in [0, 1]; cand: (B, M, D).
+    100% vectorized (zero Python sequence-length loops), FP32 accurate.
+    """
+    B, M, D = cand.shape
+    a = (1.0 - gate.float()).expand(B, M, D).clone()
+    b = (gate.float() * cand.float()).clone()
+    a[:, 0] = 0.0
+    b[:, 0] = cand[:, 0].float()
+    step = 1
+    while step < M:
+        a_prev = a[:, :-step]
+        b_prev = b[:, :-step]
+        a_curr = a[:, step:]
+        b_curr = b[:, step:]
+        new_a = a_curr * a_prev
+        new_b = a_curr * b_prev + b_curr
+        a = torch.cat([a[:, :step], new_a], dim=1)
+        b = torch.cat([b[:, :step], new_b], dim=1)
+        step <<= 1
+    return b.to(cand.dtype)
+
+
+class HandFrameShiftGate(nn.Module):
+    """Bidirectional Sticky Latent Hand-Frame Shift-Gate (Wave 2 W2.2).
+
+    Locks a latent 5-finger hand-frame vector z_s across consecutive same-position slices
+    via sticky gating `z_s = (1 - g_s) * z_{s-1} + g_s * z_tilde_s`, releasing cleanly on
+    genuine position shifts (`|Delta w_x| > 0.75 wk`, auxiliary supervised by 3D wrist jumps).
+    Zero-initialized residual projection guarantees smooth startup from the base backbone.
+    """
+
+    def __init__(self, d_slice: int, dropout: float = 0.20):
+        super().__init__()
+        self.d_slice = int(d_slice)
+        self.d_state = max(64, d_slice // 2)
+        self.norm = nn.LayerNorm(d_slice)
+        self.cand_proj = nn.Sequential(
+            nn.Linear(d_slice, self.d_state),
+            nn.SiLU(),
+            nn.Dropout(min(0.20, dropout * 0.7)),
+            nn.Linear(self.d_state, self.d_state),
+        )
+        # Transition features between adjacent slices: [S_prev, S_curr, dp/14, |dp|/14, log1p(dt), is_break]
+        self.fwd_gate = nn.Sequential(
+            nn.Linear(d_slice * 2 + 4, 64),
+            nn.SiLU(),
+            nn.Linear(64, self.d_state + 1),  # [channel gates (d_state), scalar shift logit (1)]
+        )
+        self.bwd_gate = nn.Sequential(
+            nn.Linear(d_slice * 2 + 4, 64),
+            nn.SiLU(),
+            nn.Linear(64, self.d_state),
+        )
+        # Initialize gate bias slightly negative (-1.2 -> g ~ 0.23, matching ~75% in-position prior)
+        nn.init.constant_(self.fwd_gate[-1].bias, -1.2)
+        nn.init.constant_(self.bwd_gate[-1].bias, -1.2)
+
+        self.out_proj = nn.Sequential(
+            nn.LayerNorm(self.d_state * 2),
+            nn.Dropout(min(0.20, dropout * 0.7)),
+            nn.Linear(self.d_state * 2, d_slice),
+        )
+        nn.init.zeros_(self.out_proj[-1].weight)
+        nn.init.zeros_(self.out_proj[-1].bias)
+
+    def forward(
+        self,
+        S: torch.Tensor,
+        sl_pos: torch.Tensor,
+        sl_t: torch.Tensor,
+        sl_valid: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return `(delta_S [B, M, D], shift_logits [B, max(0, M-1)])`."""
+        B, M, D = S.shape
+        if M <= 1:
+            return torch.zeros_like(S), S.new_zeros((B, 0), dtype=torch.float32)
+
+        Sn = self.norm(S)
+        z_tilde = self.cand_proj(Sn)  # (B, M, Dz)
+
+        dp = (sl_pos[:, 1:] - sl_pos[:, :-1]).float() / 14.0
+        dt = (sl_t[:, 1:] - sl_t[:, :-1]).float().clamp_min(0.0)
+        geo = torch.stack(
+            [dp, dp.abs(), torch.log1p(dt), (dt >= 0.5).float()],
+            dim=-1,
+        ).to(S.dtype)  # (B, M-1, 4)
+
+        pair_f = torch.cat([Sn[:, :-1], Sn[:, 1:], geo], dim=-1)
+        fg_all = self.fwd_gate(pair_f)  # (B, M-1, Dz + 1)
+        shift_logits = fg_all[..., -1].float()  # (B, M-1)
+        # Couple scalar shift probability with per-channel sticky gate
+        g_f_step = torch.sigmoid(fg_all[..., :-1] + 0.5 * fg_all[..., -1:])  # (B, M-1, Dz)
+        g_f = torch.cat([S.new_ones((B, 1, self.d_state)), g_f_step], dim=1)
+
+        pair_b = torch.cat([Sn[:, 1:], Sn[:, :-1], geo], dim=-1)
+        g_b_step = torch.sigmoid(self.bwd_gate(pair_b))  # (B, M-1, Dz)
+
+        z_fwd = _parallel_sticky_scan(g_f, z_tilde)
+
+        # Reverse along valid sequence length cleanly via flip + valid masking
+        z_rev = z_tilde.flip(dims=[1])
+        gb_rev = torch.cat([S.new_ones((B, 1, self.d_state)), g_b_step.flip(dims=[1])], dim=1)
+        # Force reset on padded steps when flipped so padding never leaks into real tail
+        val_rev = sl_valid.flip(dims=[1]).unsqueeze(-1)
+        gb_rev = torch.where(val_rev, gb_rev, torch.ones_like(gb_rev))
+        z_rev_masked = torch.where(val_rev, z_rev, torch.zeros_like(z_rev))
+        z_bwd = _parallel_sticky_scan(gb_rev, z_rev_masked).flip(dims=[1])
+
+        fused = self.out_proj(torch.cat([z_fwd, z_bwd], dim=-1)) * sl_valid.unsqueeze(-1).to(S.dtype)
+        return fused, shift_logits
+
+
+class MultiModalTrajectoryHead(nn.Module):
+    """K-Mode Multi-Hypothesis CRF Trajectory Head + Global Phrase Router (Wave 2 W2.3).
+
+    Produces K parallel complete 125-dim CRF residual trajectories plus global mode weights `pi (B, K)`.
+    Trained with annealed Winner-Takes-All loss + batch mode-balance entropy regularization;
+    at inference selects the single globally optimal coherent mode `k* = argmax_k pi_k`.
+    """
+
+    def __init__(self, repr_dim: int, num_modes: int = 3, crf_dim: int = 125, dropout: float = 0.25):
+        super().__init__()
+        self.num_modes = int(num_modes)
+        self.crf_dim = int(crf_dim)
+        self.norm = nn.LayerNorm(repr_dim)
+        self.drop = nn.Dropout(min(0.25, dropout * 0.7))
+        # Mode-specific bottleneck residual heads -> (B, T, K * crf_dim)
+        mid = max(64, repr_dim // 2)
+        self.mode_mlps = nn.ModuleList(
+            [
+                nn.Sequential(
+                    nn.Linear(repr_dim, mid),
+                    nn.SiLU(),
+                    nn.Dropout(min(0.20, dropout * 0.5)),
+                    nn.Linear(mid, crf_dim),
+                )
+                for _ in range(self.num_modes)
+            ]
+        )
+        # Small distinct random init on output projections so modes break symmetry cleanly without hurting epoch 1
+        for k_i, mlp in enumerate(self.mode_mlps):
+            nn.init.normal_(mlp[-1].weight, mean=0.0, std=0.015)
+            nn.init.zeros_(mlp[-1].bias)
+        self.attn_pool = nn.Linear(repr_dim, 1)
+        self.router = nn.Sequential(
+            nn.LayerNorm(repr_dim),
+            nn.Linear(repr_dim, 64),
+            nn.SiLU(),
+            nn.Linear(64, self.num_modes),
+        )
+
+    def forward(
+        self,
+        h: torch.Tensor,
+        base_crf_logits: torch.Tensor,
+        valid_mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return `(mode_crf_logits [B, K, T, crf_dim], router_logits [B, K])`."""
+        hn = self.drop(self.norm(h))
+        deltas = torch.stack([mlp(hn) for mlp in self.mode_mlps], dim=1)  # (B, K, T, C)
+        mode_logits = base_crf_logits.unsqueeze(1) + deltas
+
+        # Masked attention pooling over sequence for global mode routing
+        sc = self.attn_pool(hn).squeeze(-1).masked_fill(~valid_mask, -1e4)
+        w = F.softmax(sc.float(), dim=-1).to(h.dtype)
+        h_pool = (hn * w.unsqueeze(-1)).sum(dim=1)  # (B, D)
+        router_logits = self.router(h_pool).float()  # (B, K)
+        return mode_logits, router_logits

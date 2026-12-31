@@ -26,6 +26,14 @@ from torch.nn import functional as F
 
 ATLAS_PATH = Path(__file__).resolve().parent / "mujoco_physics_atlas.npz"
 ULNAR_ATLAS_PATH = Path(__file__).resolve().parent / "mujoco_physics_atlas_ulnar.npz"
+ATLAS_V2_PATH = Path(__file__).resolve().parent / "mujoco_physics_atlas_v2.npz"
+ULNAR_ATLAS_V2_PATH = Path(__file__).resolve().parent / "mujoco_physics_atlas_ulnar_v2.npz"
+
+
+def resolve_atlas_paths(atlas_version: str = "v1") -> tuple[Path, Path]:
+    if str(atlas_version).lower() in ("v2", "manifold_v2", "manifold"):
+        return ATLAS_V2_PATH, ULNAR_ATLAS_V2_PATH
+    return ATLAS_PATH, ULNAR_ATLAS_PATH
 
 # Exact white-key units per semitone (matches `src/solver/keyboard.ts`)
 _SEMITONE_KEY_POS = np.array(
@@ -73,26 +81,32 @@ ULNAR_TRIGRAM_PHYS_DIM = 8
 CHORD_ULNAR_TRIGRAM_PHYS_DIM = 11
 
 
-def _normalize_pair_static(ps: np.ndarray) -> np.ndarray:
+def _normalize_pair_static(ps: np.ndarray, *, manifold_v2: bool = False) -> np.ndarray:
     """Normalize raw `(..., 6)` MuJoCo static pair metrics into O(1) channels."""
     ps_norm = ps.astype(np.float32, copy=True)
     ps_norm[..., 0] = np.clip(ps[..., 0] / 10.0, 0.0, 4.0)             # tip_err (10mm scale)
-    ps_norm[..., 1] = np.clip(ps[..., 1] / 3.0, 0.0, 3.0)              # joint_effort
+    eff_div = 1.0 if manifold_v2 else 3.0
+    ps_norm[..., 1] = np.clip(ps[..., 1] / eff_div, 0.0, 3.0)          # joint_effort
     ps_norm[..., 2] = np.clip(ps[..., 2] / 0.8, 0.0, 3.0)              # wrist_rot_strain
-    ps_norm[..., 3] = np.clip((20.0 - ps[..., 3]) / 12.0, 0.0, 2.0)    # collision deficit (<20mm)
+    if manifold_v2:
+        # True 3D capsule/ellipsoid mj_geomDistance in mm (<=0mm penetration, >=8mm safe)
+        ps_norm[..., 3] = np.clip((8.0 - ps[..., 3]) / 6.0, 0.0, 3.0)
+    else:
+        ps_norm[..., 3] = np.clip((20.0 - ps[..., 3]) / 12.0, 0.0, 2.0)  # site-distance collision deficit (<20mm)
     ps_norm[..., 4] = np.clip(ps[..., 4] / 0.10, -2.0, 2.0)            # wrist_rel_x (10cm)
     ps_norm[..., 5] = np.clip((ps[..., 5] - 0.24) / 0.05, -2.0, 2.0)   # wrist_y centered around 240mm
     return ps_norm
 
 
-def _normalize_pair_trans(pt: np.ndarray) -> np.ndarray:
+def _normalize_pair_trans(pt: np.ndarray, *, manifold_v2: bool = False) -> np.ndarray:
     """Normalize raw `(..., 6)` MuJoCo transition pair metrics into O(1) channels."""
     pt_norm = pt.astype(np.float32, copy=True)
     pt_norm[..., 0] = np.clip(pt[..., 0] / 2.5, 0.0, 4.0)              # dq_work
     pt_norm[..., 1] = np.clip(np.abs(pt[..., 1]) / 0.12, 0.0, 3.0)     # |wrist_dx| (12cm)
     pt_norm[..., 2] = np.clip(np.abs(pt[..., 2]) / 0.05, 0.0, 3.0)     # |wrist_dy| (5cm)
     pt_norm[..., 3] = np.clip(pt[..., 3] / 0.6, 0.0, 3.0)              # wrist_drot
-    pt_norm[..., 4] = np.clip(pt[..., 4] / 3.0, 0.0, 3.0)              # curr_effort
+    eff_div = 1.0 if manifold_v2 else 3.0
+    pt_norm[..., 4] = np.clip(pt[..., 4] / eff_div, 0.0, 3.0)          # curr_effort
     pt_norm[..., 5] = np.clip(pt[..., 5] / 12.0, 0.0, 4.0)             # continuity_tip_err (12mm)
     return pt_norm
 
@@ -124,9 +138,21 @@ class BiomechanicalPhysicsEngine(nn.Module):
     equivalence when `anatomy_vec` is `None` or `[1.0, 1.0, 1.0]`.
     """
 
-    def __init__(self, atlas_path: Path = ATLAS_PATH, ulnar_atlas_path: Path = ULNAR_ATLAS_PATH):
+    def __init__(
+        self,
+        atlas_path: Path | None = None,
+        ulnar_atlas_path: Path | None = None,
+        atlas_version: str = "v1",
+    ):
         super().__init__()
+        default_base, default_ulnar = resolve_atlas_paths(atlas_version)
+        atlas_path = atlas_path if atlas_path is not None else default_base
+        ulnar_atlas_path = ulnar_atlas_path if ulnar_atlas_path is not None else default_ulnar
+        self.atlas_version = str(atlas_version)
         atlas = load_mujoco_atlas(atlas_path)
+        atlas_fmt = str(atlas["atlas_format"].item()) if "atlas_format" in atlas else "fixed_v1"
+        self.is_manifold_v2 = atlas_fmt == "manifold_v2" or self.atlas_version.lower() in ("v2", "manifold_v2", "manifold")
+        self._single_effort_div = 1.0 if self.is_manifold_v2 else 3.0
         self.ds_min = int(atlas["ds_min"])
         self.ds_max = int(atlas["ds_max"])
         self.n_ds = self.ds_max - self.ds_min + 1
@@ -136,8 +162,8 @@ class BiomechanicalPhysicsEngine(nn.Module):
         pt_raw = atlas["pair_trans"].astype(np.float32)
         ps = ps_raw.reshape(25, 4 * self.n_ds, 6).transpose(1, 0, 2)
         pt = pt_raw.reshape(25, 4 * self.n_ds, 6).transpose(1, 0, 2)
-        ps_norm = _normalize_pair_static(ps)
-        pt_norm = _normalize_pair_trans(pt)
+        ps_norm = _normalize_pair_static(ps, manifold_v2=self.is_manifold_v2)
+        pt_norm = _normalize_pair_trans(pt, manifold_v2=self.is_manifold_v2)
 
         self.register_buffer("pair_static_tbl", torch.from_numpy(np.ascontiguousarray(ps_norm)))  # (148, 25, 6)
         self.register_buffer("pair_trans_tbl", torch.from_numpy(np.ascontiguousarray(pt_norm)))   # (148, 25, 6)
@@ -161,8 +187,8 @@ class BiomechanicalPhysicsEngine(nn.Module):
                         continue
                     ps_ij = (ps_raw + u_atlas["pair_static_delta"][i, j].astype(np.float32)).reshape(25, 4 * self.n_ds, 6).transpose(1, 0, 2)
                     pt_ij = (pt_raw + u_atlas["pair_trans_delta"][i, j].astype(np.float32)).reshape(25, 4 * self.n_ds, 6).transpose(1, 0, 2)
-                    ps_u[:, idx9] = _normalize_pair_static(ps_ij) - ps_norm
-                    pt_u[:, idx9] = _normalize_pair_trans(pt_ij) - pt_norm
+                    ps_u[:, idx9] = _normalize_pair_static(ps_ij, manifold_v2=self.is_manifold_v2) - ps_norm
+                    pt_u[:, idx9] = _normalize_pair_trans(pt_ij, manifold_v2=self.is_manifold_v2) - pt_norm
                     se_u[idx9] = u_atlas["single_effort_delta"][i, j].astype(np.float32)
                     sw_u[idx9] = u_atlas["single_wrist_rel_delta"][i, j].astype(np.float32)
         else:
@@ -374,8 +400,8 @@ class BiomechanicalPhysicsEngine(nn.Module):
 
         return torch.stack(
             [
-                (se[..., 1] / 3.0).clamp(0.0, 3.0),         # 0: MuJoCo 3D single-finger joint effort
-                (se[..., 2] / 0.8).clamp(0.0, 3.0),         # 1: MuJoCo 3D wrist rotation strain
+                (se[..., 1] / self._single_effort_div).clamp(0.0, 3.0),  # 0: MuJoCo 3D single-finger joint effort
+                (se[..., 2] / 0.8).clamp(0.0, 3.0),                      # 1: MuJoCo 3D wrist rotation strain
                 ((sw[..., 1] - 0.24) / 0.05).clamp(-2, 2),  # 2: MuJoCo 3D wrist inward depth Y
                 blk_awk,                                    # 3: thumb/pinky black-key anatomical penalty
                 weak,                                       # 4: finger 4/5 weakness prior

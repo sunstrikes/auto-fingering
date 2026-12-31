@@ -39,7 +39,13 @@ from models.dual_hand_physics_refiner import (  # noqa: E402
 )
 from predict_eval_v4 import load_v4_or_legacy  # noqa: E402
 from train import predict_full_sequence  # noqa: E402
-from train_v4 import _parse_kv_float, predict_v4_sequence  # noqa: E402
+from train_v4 import (  # noqa: E402
+    HEALTHY_GPUS,
+    _attach_score_semantics,
+    _parse_kv_float,
+    _sem_cols_for_mode,
+    predict_v4_sequence,
+)
 
 
 @torch.no_grad()
@@ -64,10 +70,13 @@ def precompute_stage1_ensemble_logits(
                 sid = style_id_override if style_id_override is not None else int(cfg.get("eval_style_id", 2))
                 tw = float(cfg.get("eval_tta_weight", 0.0))
                 dis_role = bool(cfg.get("disentangle_hand_role", True))
-                res = predict_v4_sequence(m, enc, device, style_id=sid, disentangle_hand_role=dis_role, tta_weight=tw)
+                m_in = int(cfg.get("in_dim", F_DIM))
+                enc_m = enc if enc["x"].shape[-1] == m_in else {**enc, "x": enc["x"][:, :m_in]}
+                res = predict_v4_sequence(m, enc_m, device, style_id=sid, disentangle_hand_role=dis_role, tta_weight=tw)
                 lg = res["crf_logits"].astype(np.float32) / temp
             else:
-                _, lg = predict_full_sequence(m, enc, device, tta=getattr(m, "use_tta_default", True))
+                enc_m = enc if enc["x"].shape[-1] == F_DIM else {**enc, "x": enc["x"][:, :F_DIM]}
+                _, lg = predict_full_sequence(m, enc_m, device, tta=getattr(m, "use_tta_default", True))
                 lg = lg.astype(np.float32) / temp
             if lg.shape[-1] == 25:
                 lg = lift_25_to_125_np(lg)
@@ -85,6 +94,7 @@ def build_stage2_features_for_items(
     corrupt_run_p: float = 0.0,
     corrupt_held_p: float = 0.0,
     drop_partner_p: float = 0.0,
+    atlas_version: str = "v1",
     rng: random.Random | None = None,
 ) -> dict[str, tuple[np.ndarray, np.ndarray]]:
     """Compute `(base_logits_fp32 [N,125], s2_feat [N,66])` with dual-hand pairing and optional run/held corruption."""
@@ -142,7 +152,9 @@ def build_stage2_features_for_items(
         use_partner = bool(pname and pname in probs_by_name and (rng is None or rng.random() >= drop_partner_p))
         p_probs = probs_by_name[pname] if use_partner else None
         p_enc = enc_by_name[pname] if use_partner else None
-        s2 = compute_stage2_physics_trajectory_features(probs_by_name[name], enc, p_probs, p_enc)
+        s2 = compute_stage2_physics_trajectory_features(
+            probs_by_name[name], enc, p_probs, p_enc, atlas_version=atlas_version
+        )
         out[name] = (base_lg_by_name[name], s2)
     return out
 
@@ -151,9 +163,10 @@ def _collate_s2(windows: list[tuple[dict, np.ndarray, np.ndarray, float, float]]
     B = len(windows)
     lens = [len(w[0]["x"]) for w in windows]
     T = max(lens)
+    in_dim = int(windows[0][0]["x"].shape[-1])
     all_valid = all(l == T for l in lens)
 
-    x = torch.zeros((B, T, F_DIM), dtype=torch.float32)
+    x = torch.zeros((B, T, in_dim), dtype=torch.float32)
     s2 = torch.zeros((B, T, STAGE2_PHYS_DIM), dtype=torch.float32)
     base_lg = torch.zeros((B, T, 125), dtype=torch.float32)
     y = torch.zeros((B, T), dtype=torch.long)
@@ -298,14 +311,24 @@ def main() -> None:
     cli.add_argument("--epochs", type=int, default=12)
     cli.add_argument("--lr", type=float, default=8e-4)
     cli.add_argument("--res-l2", type=float, default=3e-3)
-    cli.add_argument("--corrupt-run-p", type=float, default=0.14)
-    cli.add_argument("--corrupt-held-p", type=float, default=0.15)
+    cli.add_argument("--corrupt-run-p", type=float, default=0.06)
+    cli.add_argument("--corrupt-held-p", type=float, default=0.08)
+    cli.add_argument("--temp-min", type=float, default=0.90)
+    cli.add_argument("--temp-max", type=float, default=1.40)
+    cli.add_argument("--oof-logits-pt", type=Path, default=None, help="Strictly out-of-fold Stage-1 train logits .pt")
+    cli.add_argument("--atlas-version", type=str, default="v2", choices=["v1", "v2"])
+    cli.add_argument("--score-semantics-pt", type=Path, default=None)
+    cli.add_argument("--sem-mode", type=str, default="none", choices=["none", "meter_key", "slur_voice", "all"])
+    cli.add_argument("--metadata-drop-p", type=float, default=0.0)
+    cli.add_argument("--use-anatomy-film", action="store_true")
     cli.add_argument("--style-id", type=int, default=0)
     cli.add_argument("--source-weights", type=str, nargs="*", default=None)
     cli.add_argument("--seed", type=int, default=4201)
     cli.add_argument("--gpu", type=int, default=0)
     args = cli.parse_args()
 
+    if args.gpu >= 0:
+        assert args.gpu in HEALTHY_GPUS, f"GPU {args.gpu} is faulty and strictly forbidden"
     device = torch.device(f"cuda:{args.gpu}" if torch.cuda.is_available() and args.gpu >= 0 else "cpu")
     use_amp = device.type == "cuda" and torch.cuda.is_bf16_supported()
     torch.manual_seed(args.seed)
@@ -318,6 +341,16 @@ def main() -> None:
     dev_items = c["dev"]
     gdev_items = c.get("gated_dev", [])
 
+    sem_cols, _ = _sem_cols_for_mode(args.sem_mode)
+    in_dim = F_DIM + len(sem_cols)
+    if sem_cols:
+        if not args.score_semantics_pt or not args.score_semantics_pt.exists():
+            raise FileNotFoundError(f"--sem-mode {args.sem_mode} requires --score-semantics-pt")
+        sem_dict = torch.load(args.score_semantics_pt, map_location="cpu", weights_only=False)
+        _attach_score_semantics(train_items, sem_dict, args.sem_mode)
+        _attach_score_semantics(dev_items, sem_dict, args.sem_mode)
+        _attach_score_semantics(gdev_items, sem_dict, args.sem_mode)
+
     raw_w = args.stage1_weights or [1.0] * len(args.stage1_checkpoints)
     s1_models = []
     for p, w in zip(args.stage1_checkpoints, raw_w):
@@ -326,21 +359,26 @@ def main() -> None:
         s1_models.append((m, ckpt, is_v4, float(w), temp))
 
     t0 = time.time()
-    print(f"Precomputing Stage-1 ({len(s1_models)} models, style={args.style_id}) logits for {len(train_items)} train + {len(dev_items)} dev + {len(gdev_items)} gated_dev...", flush=True)
-    tr_lg = precompute_stage1_ensemble_logits(s1_models, train_items, device, style_id_override=args.style_id)
+    if args.oof_logits_pt is not None and args.oof_logits_pt.exists():
+        tr_lg = torch.load(args.oof_logits_pt, map_location="cpu", weights_only=False)
+        print(f"Loaded strictly OOF Stage-1 train logits ({len(tr_lg):,} hands) from {args.oof_logits_pt}", flush=True)
+    else:
+        print(f"Precomputing in-sample Stage-1 ({len(s1_models)} models) logits for {len(train_items)} train...", flush=True)
+        tr_lg = precompute_stage1_ensemble_logits(s1_models, train_items, device, style_id_override=args.style_id)
     dev_lg = precompute_stage1_ensemble_logits(s1_models, dev_items, device, style_id_override=args.style_id)
     gdev_lg = precompute_stage1_ensemble_logits(s1_models, gdev_items, device, style_id_override=args.style_id) if gdev_items else {}
     # Free Stage-1 GPU memory
     del s1_models
     torch.cuda.empty_cache()
 
-    dev_s2 = build_stage2_features_for_items(dev_items, dev_lg, temp_scale=1.0)
-    gdev_s2 = build_stage2_features_for_items(gdev_items, gdev_lg, temp_scale=1.0) if gdev_items else {}
-    print(f"Stage-1 precomputation done in {time.time()-t0:.1f}s", flush=True)
+    dev_s2 = build_stage2_features_for_items(dev_items, dev_lg, temp_scale=1.0, atlas_version=args.atlas_version)
+    gdev_s2 = build_stage2_features_for_items(gdev_items, gdev_lg, temp_scale=1.0, atlas_version=args.atlas_version) if gdev_items else {}
+    print(f"Stage-1 precomputation done in {time.time()-t0:.1f}s (atlas={args.atlas_version}, in_dim={in_dim})", flush=True)
 
     model = DualHandPhysicsRefiner(
-        in_dim=F_DIM, d_model=args.d_model, n_layers=args.n_layers, n_heads=args.n_heads,
+        in_dim=in_dim, d_model=args.d_model, n_layers=args.n_layers, n_heads=args.n_heads,
         dropout=args.dropout, crf_order=2, use_physics=True,
+        atlas_version=args.atlas_version, use_anatomy_film=args.use_anatomy_film,
     ).to(device)
     ema = deepcopy(model).eval()
     for p in ema.parameters():
@@ -360,8 +398,8 @@ def main() -> None:
     best_metrics = {"epoch": 0, "dev": m0, "gated31": mg0}
 
     for ep in range(1, args.epochs + 1):
-        # Rebuild noisy/softened Stage-1 training trajectory features each epoch!
-        temp_j = rng.uniform(1.30, 1.90)
+        # Rebuild mildly temperature-jittered Stage-1 OOF trajectory features each epoch!
+        temp_j = rng.uniform(float(args.temp_min), float(args.temp_max))
         tr_s2 = build_stage2_features_for_items(
             train_items,
             tr_lg,
@@ -369,6 +407,7 @@ def main() -> None:
             corrupt_run_p=args.corrupt_run_p,
             corrupt_held_p=args.corrupt_held_p,
             drop_partner_p=0.20,
+            atlas_version=args.atlas_version,
             rng=rng,
         )
         windows = []
@@ -406,6 +445,10 @@ def main() -> None:
         for i in range(0, len(windows), args.batch_size):
             batch = _collate_s2(windows[i : i + args.batch_size])
             bx = batch["x"].to(device)
+            if args.metadata_drop_p > 0.0 and bx.shape[-1] > F_DIM:
+                m_drop = torch.rand(bx.shape[0], 1, 1, device=device) < float(args.metadata_drop_p)
+                bx = bx.clone()
+                bx[:, :, F_DIM:] = bx[:, :, F_DIM:].masked_fill(m_drop, 0.0)
             bs2 = batch["s2"].to(device)
             blg = batch["base_lg"].to(device)
             by = batch["y"].to(device)
@@ -464,12 +507,17 @@ def main() -> None:
         {
             "version": "v4.0-stage2",
             "config": {
+                "in_dim": in_dim,
+                "sem_mode": args.sem_mode,
+                "atlas_version": args.atlas_version,
+                "use_anatomy_film": bool(args.use_anatomy_film),
                 "d_model": args.d_model,
                 "n_layers": args.n_layers,
                 "n_heads": args.n_heads,
                 "dropout": args.dropout,
                 "crf_order": 2,
                 "use_physics": True,
+                "oof_trained": bool(args.oof_logits_pt is not None),
                 "stage1_checkpoints": [str(p) for p in args.stage1_checkpoints],
                 "stage1_weights": raw_w,
             },

@@ -2,7 +2,7 @@
 
 2026-12-15 · 正式页面已接入求解器、本地 Python MuJoCo 物理后端与 Three.js 正交俯视手部叠层 · 架构决策见 [ADR-0006](../adr/0006-mujoco-backend-and-blender-hand-assets.md)
 
-[触键与踏板约定](../adr/0004-key-contact-and-pedal-sustain.md) · [MuJoCo 与 Blender 资产决策](../adr/0006-mujoco-backend-and-blender-hand-assets.md) · [SPEC 第 7.5 节](../../SPEC.md#75-双手骨骼与琴键物理模拟验收) · [领域术语](../../GLOSSARY.md)
+[触键与踏板约定](../adr/0004-key-contact-and-pedal-sustain.md) · [MuJoCo 与 Blender 资产决策](../adr/0006-mujoco-backend-and-blender-hand-assets.md) · [SPEC 第 7.5 节](../../SPEC.md#75-双手骨骼与琴键物理模拟验收) · [领域术语](../../GLOSSARY.md) · [公开语料](training-data.md) · [模型结构实验](model-structure-experiments.md) · [V5 实验计划](v5-experiment-plan.md)
 
 ## 正式页面与三维手部模拟
 

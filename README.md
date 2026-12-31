@@ -44,11 +44,29 @@ flowchart LR
 
 | 指法风格 | 运行位置 | 说明 |
 | --- | --- | --- |
-| 高精度服务（默认） | 本地 Python 按需子进程（`/api/fingering`） | V4.5 (`V4.5-UlnarCond3`) 三模型解剖条件 3D 物理集成（层次化 Slice-Note + HybridConformerGraph + PhysicsSliceBiLSTM，内置 28-DoF MuJoCo 1/2 阶物理、3x3 尺侧肌腱耦合图谱与 `HandAnatomyFiLM`），优先使用轻量 ONNX Runtime，推理完即退出并写入磁盘缓存 |
+| 高精度服务（默认） | 本地 Python 按需子进程（`/api/fingering`） | V5.1 七模型解剖条件 3D 物理与 DPO-3D 集成（4×层次化 Slice-Note + HybridConformerGraph + PolyGraphBiLSTM + 3 层 PhysicsSliceBiLSTM，62.58M 参数，内置 v2 28-DoF MuJoCo 图谱、3x3 尺侧肌腱耦合图谱、264 维谱面语义与 `held_pairs` 持音边），优先使用轻量 ONNX Runtime，推理完即退出并写入磁盘缓存 |
 | 乐句模型 | 浏览器 Web Worker（约 164 KiB） | 量化双向 LSTM + CRF，无需后端即可离线运行 |
 | 轻量网络 | 浏览器 Web Worker（约 120 KiB） | 时序卷积网络（TCN），体积更小 |
 | Lumikey | 浏览器 Web Worker（约 790 KiB） | 带指法历史的预训练 Transformer |
 | 经典 | 浏览器 Web Worker（零权重） | 纯人体工学代价、重复音型与约束搜索 |
+
+#### V5.1 谱面语义 + DPO-3D + 持音边升级
+
+在 V4.5 解剖条件 3D 物理 CRF 架构基础上，V5.1 升级至 v2 连续键面 MuJoCo 物理图谱（`mujoco_physics_atlas_v2.npz` / `mujoco_physics_atlas_ulnar_v2.npz`）、264 维谱面语义特征（兼容纯 MIDI 零语义输入）、手部坐标门控、腕部反馈与 DPO-3D 偏好微调，并在端到端求解器中接入显式持音重叠边势能（`held_pairs`、`heldPair=0.35`）。七模型总参数量 `62.58M`（`239.5 MiB` FP32 PyTorch / `255 MiB` FP32 ONNX，[GitHub Release `weights-v5.1-onnx`](https://github.com/sunstrikes/auto-fingering/releases/tag/weights-v5.1-onnx) / [HuggingFace `strike333/auto-fingering-v2`](https://huggingface.co/strike333/auto-fingering-v2)）：
+
+| 评测基准（标注量） | V4.5 (`V4.5-UlnarCond3`) | V5.1 (7 模型) | 变化 |
+| --- | ---: | ---: | ---: |
+| 未碰 `test_v2` 校准 NLL / 边缘 / Viterbi（7,994） | 0.7332 / 72.33% / 71.47% | **0.7209 / 72.73% / 72.49%** | **-0.0123 / +0.40 / +1.02 pp** |
+| 未碰 `test_v2` 端到端 TS 求解器 / 持音撞指 | 72.42% / 0.10% | **72.94% / 0.07%** | **+0.52 pp / -0.03 pp** |
+| 未碰 `test_v2 --locks` 锁指重算 TS（6,038） | 79.51% | **79.60%** | **+0.09 pp** |
+| 未碰 `mut` TS / 2 键精确匹配（2,047） | 77.82% / 59.43% | **78.60% / 62.86%** | **+0.78 / +3.43 pp** |
+| 未碰 `abc` TS / 快重指（8,757） | 85.66% / 13 | **85.97% / 2** | **+0.31 pp / 快重指 -84.6%** |
+| 未碰 `chopin` 肖邦练习曲 TS（2,254） | **78.88%** | 78.44% | -0.44 pp |
+| `gated31` 跨源留出集 边缘 / Viterbi / TS（18,944） | n/a | **76.70% / 76.04% / 76.32%** | `heldSteal 1.91%` |
+| Ulnar 3D 基准 标准档肌腱能 / 持音锁死 | 0.1120 / 1 | **0.1017 / 0** | **-9.2% / 锁死清零** |
+| MuJoCo 闭环：《武昌》/《Kaze》标准 /《最伟大》通过率 | 80.92% / 75.61% / 67.46% | **81.37% / 76.48% / 68.00%** | **+0.45 / +0.87 / +0.54 pp** |
+
+注：高难度大跳曲目《La Campanella》标准档 MuJoCo 闭环通过率 `55.00% -> 53.81%`（触键覆盖率 `94.36% -> 89.62%`），《Kaze》初学档 `75.75% -> 75.56%`；V4.5 与 V4.0 权重继续保留于 HF 仓库 `v4.5` / `v4.0` tag 与对应 GitHub Releases。
 
 #### V4.5 (`V4.5-UlnarCond3`) 尺侧肌腱耦合条件指法与标准精度升级
 

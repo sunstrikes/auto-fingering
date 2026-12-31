@@ -50,6 +50,7 @@ export interface StructuredPriorWeights {
   intraChord: number;
   chordTuple: number;
   ergonomic: number;
+  heldPair?: number;
 }
 
 /**
@@ -72,6 +73,8 @@ export interface PriorTable {
   transitionLogitsByPair?: Map<string, Float32Array>;
   /** Optional 5x5 intra-chord pair potentials keyed by `${uidA}->${uidB}`. */
   intraChordLogitsByPair?: Map<string, Float32Array>;
+  /** Optional 5x5 held-overlap pair potentials keyed by `${heldUid}->${currUid}`. */
+  heldLogitsByPair?: Map<string, Float32Array>;
   /** Optional slice-level chord tuple scores keyed by sliceId -> "1,3,5". */
   sliceTupleLogScoresBySliceId?: Map<string, Map<string, number>>;
   /** Blending weights for structured potential decoding. */
@@ -274,6 +277,45 @@ export function computeStructuredTransitionCosts(
   }
   if (!Number.isFinite(maxScore)) return null;
   return raw.map(row => row.map(v => (Number.isFinite(v) ? Math.max(0, maxScore - v) : Infinity)));
+}
+
+/**
+ * Compute non-negative per-candidate held-overlap pair cost against active retained held notes.
+ * Normalized against each 5x5 matrix's maximum entry so A* heuristics remain strictly admissible.
+ */
+export function computeStructuredHeldCosts(
+  slice: OnsetSlice,
+  cand: readonly Finger[],
+  heldFingerByUid: ReadonlyMap<string, Finger>,
+  releasedUids: readonly string[] | undefined,
+  prior?: PriorTable | null
+): number {
+  if (!prior || !isStructuredPriorTable(prior)) return 0;
+  const hw = prior.structuredWeights?.heldPair ?? 0;
+  const heldMap = prior.heldLogitsByPair;
+  if (hw === 0 || !heldMap || heldMap.size === 0 || heldFingerByUid.size === 0) return 0;
+  const relSet = releasedUids && releasedUids.length > 0 ? new Set(releasedUids) : null;
+  let cost = 0;
+  let edgeCount = 0;
+  for (const h of slice.heldNotes) {
+    if (relSet && relSet.has(h.noteUid)) continue;
+    const hf = heldFingerByUid.get(h.noteUid);
+    if (!hf) continue;
+    for (let i = 0; i < slice.notes.length; i++) {
+      const mat = heldMap.get(`${h.noteUid}->${slice.notes[i].noteUid}`);
+      if (!mat || mat.length < 25) continue;
+      let matMax = -Infinity;
+      for (let k = 0; k < 25; k++) {
+        if (mat[k] > matMax) matMax = mat[k];
+      }
+      if (!Number.isFinite(matMax)) continue;
+      const val = mat[(hf - 1) * 5 + (cand[i] - 1)];
+      cost += Math.max(0, matMax - val);
+      edgeCount++;
+    }
+  }
+  if (edgeCount === 0) return 0;
+  return prior.lambda * hw * (cost / edgeCount);
 }
 
 /**

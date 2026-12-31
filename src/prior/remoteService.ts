@@ -33,6 +33,7 @@ interface RemoteHandPrediction {
   marg_log_probs: number[][];
   voice_pairs: Array<[number, number, number[]]>;
   intra_pairs: Array<[number, number, number[]]>;
+  held_pairs?: Array<[number, number, number[]]>;
 }
 
 interface RemotePredictResponse {
@@ -429,6 +430,7 @@ function createRemotePriorFromResponse(
   const unaryLogitsByUid: Record<string, Float32Array> = {};
   const transitionLogitsByPair = new Map<string, Float32Array>();
   const intraChordLogitsByPair = new Map<string, Float32Array>();
+  const heldLogitsByPair = new Map<string, Float32Array>();
 
   // Pack all unary / marginal / pair logits into a single contiguous Float32Array slab
   // to avoid ~15k separate tiny ArrayBuffer backing stores on large scores.
@@ -445,6 +447,9 @@ function createRemotePriorFromResponse(
       if (Array.isArray(mat) && mat.length >= 25) totalFloats += 25;
     }
     for (const [, , mat] of hp.intra_pairs ?? []) {
+      if (Array.isArray(mat) && mat.length >= 25) totalFloats += 25;
+    }
+    for (const [, , mat] of hp.held_pairs ?? []) {
       if (Array.isArray(mat) && mat.length >= 25) totalFloats += 25;
     }
   }
@@ -484,6 +489,13 @@ function createRemotePriorFromResponse(
         intraChordLogitsByPair.set(`${uidU}->${uidV}`, pack(mat, 25));
       }
     }
+    for (const [u, v, mat] of hp.held_pairs ?? []) {
+      const uidU = payload.noteUids[u];
+      const uidV = payload.noteUids[v];
+      if (uidU && uidV && Array.isArray(mat) && mat.length >= 25) {
+        heldLogitsByPair.set(`${uidU}->${uidV}`, pack(mat, 25));
+      }
+    }
   }
 
   const swRaw = response.structured_weights ?? {};
@@ -493,6 +505,7 @@ function createRemotePriorFromResponse(
     intraChord: typeof swRaw.intraChord === "number" ? swRaw.intraChord : 0.7,
     chordTuple: typeof swRaw.chordTuple === "number" ? swRaw.chordTuple : 0.0,
     ergonomic: typeof swRaw.ergonomic === "number" ? swRaw.ergonomic : 0.4,
+    ...(typeof swRaw.heldPair === "number" ? { heldPair: swRaw.heldPair } : {}),
   };
 
   return {
@@ -520,6 +533,7 @@ function createRemotePriorFromResponse(
         unaryLogitsByUid,
         transitionLogitsByPair,
         intraChordLogitsByPair,
+        ...(heldLogitsByPair.size > 0 ? { heldLogitsByPair } : {}),
         structuredWeights,
       };
     },

@@ -44,11 +44,29 @@ Switch models under Settings -> Fingering style. When the local high-accuracy se
 
 | Mode | Runtime | Details |
 | --- | --- | --- |
-| High-accuracy service (default) | On-demand local Python subprocess (`/api/fingering`) | V4.5 (`V4.5-UlnarCond3`) 3-model anatomy-conditioned 3D-physics ensemble (HierarchicalSliceNoteNet + HybridConformerGraph + PhysicsSliceBiLSTM, embedded 28-DoF MuJoCo physics, 3x3 ulnar tendon-coupling atlas & `HandAnatomyFiLM`); prefers lightweight ONNX Runtime, exits after inference, and caches results on disk |
+| High-accuracy service (default) | On-demand local Python subprocess (`/api/fingering`) | V5.1 7-model anatomy-conditioned 3D-physics + DPO-3D ensemble (4x HierarchicalSliceNoteNet + HybridConformerGraph + PolyGraphBiLSTM + 3-layer PhysicsSliceBiLSTM, 62.58M params, v2 28-DoF MuJoCo atlas, 3x3 ulnar tendon-coupling atlas, 264-D score semantics & `held_pairs` edges); prefers lightweight ONNX Runtime, exits after inference, and caches results on disk |
 | Sequence model | Browser Web Worker (~164 KiB) | Quantized BiLSTM + CRF; works offline with no backend |
 | Lightweight TCN | Browser Web Worker (~120 KiB) | Temporal convolutional network with a smaller footprint |
 | Lumikey | Browser Web Worker (~790 KiB) | Pretrained Transformer with finger history |
 | Classic | Browser Web Worker (0 bytes) | Ergonomic cost model, repeated-pattern folding, and constrained search |
+
+#### V5.1 score semantics, DPO-3D & held-pair decoding
+
+Building on V4.5, V5.1 upgrades to the v2 continuous key-manifold MuJoCo physics atlases (`mujoco_physics_atlas_v2.npz` / `mujoco_physics_atlas_ulnar_v2.npz`), 264-D score semantics (compatible with zero-semantics pure MIDI input), hand-frame gating, wrist feedback, DPO-3D preference tuning, and explicit held-overlap pair potentials (`held_pairs`, `heldPair=0.35`) in the TypeScript solver. The 7-model ensemble totals `62.58M` params (`239.5 MiB` FP32 PyTorch / `255 MiB` FP32 ONNX; [GitHub Release `weights-v5.1-onnx`](https://github.com/sunstrikes/auto-fingering/releases/tag/weights-v5.1-onnx) / [HuggingFace `strike333/auto-fingering-v2`](https://huggingface.co/strike333/auto-fingering-v2)):
+
+| Benchmark (labels) | V4.5 (`V4.5-UlnarCond3`) | V5.1 (7 models) | Delta |
+| --- | ---: | ---: | ---: |
+| Untouched `test_v2` NLL / marg / Viterbi (7,994) | 0.7332 / 72.33% / 71.47% | **0.7209 / 72.73% / 72.49%** | **-0.0123 / +0.40 / +1.02 pp** |
+| Untouched `test_v2` TS solver / held-steal | 72.42% / 0.10% | **72.94% / 0.07%** | **+0.52 pp / -0.03 pp** |
+| Untouched `test_v2 --locks` TS solver (6,038) | 79.51% | **79.60%** | **+0.09 pp** |
+| Untouched `mut` TS solver / k2 exact (2,047) | 77.82% / 59.43% | **78.60% / 62.86%** | **+0.78 / +3.43 pp** |
+| Untouched `abc` TS solver / quick-reuse (8,757) | 85.66% / 13 | **85.97% / 2** | **+0.31 pp / -84.6%** |
+| Untouched `chopin` TS solver (2,254) | **78.88%** | 78.44% | -0.44 pp |
+| `gated31` holdout marg / Viterbi / TS (18,944) | n/a | **76.70% / 76.04% / 76.32%** | `heldSteal 1.91%` |
+| Ulnar 3D benchmark std tendon E / held locks | 0.1120 / 1 | **0.1017 / 0** | **-9.2% / 0 locks** |
+| MuJoCo pass rate: Wuchang / Kaze std / Zuiweida | 80.92% / 75.61% / 67.46% | **81.37% / 76.48% / 68.00%** | **+0.45 / +0.87 / +0.54 pp** |
+
+Note: on the extreme-leap piece *La Campanella* (standard mode), MuJoCo pass rate is `55.00% -> 53.81%` (ordered contact coverage `94.36% -> 89.62%`), and *Kaze* beginner mode is `75.75% -> 75.56%`. Previous V4.5 and V4.0 weights remain archived on the `v4.5` / `v4.0` HuggingFace tags and matching GitHub Releases.
 
 #### V4.5 (`V4.5-UlnarCond3`) anatomy-conditioned ulnar coupling & standard accuracy
 

@@ -117,6 +117,65 @@ def apply_motif_pooling_np(
     return out
 
 
+def crf_25_marginals_with_pairs_np(
+    logits: np.ndarray,
+    anchors: np.ndarray | None = None,
+    obs_noise: float = 1e-4,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Exact forward-backward unary `(N, 5)` and pairwise `(max(0, N-1), 5, 5)` log-marginals for 1st-order CRF."""
+    n = len(logits)
+    if n == 0:
+        return np.zeros((0, 5), dtype=np.float32), np.zeros((0, 5, 5), dtype=np.float32)
+
+    scores = logits.astype(np.float64).reshape(n, 5, 5)
+    matrices = np.exp(scores - scores.max(axis=(1, 2), keepdims=True))
+    if anchors is not None:
+        for t, a in enumerate(anchors):
+            if 1 <= a <= 5:
+                mask = np.arange(5) != (int(a) - 1)
+                matrices[t, :, mask] *= obs_noise
+
+    prefix = np.ones((n + 1, 5), dtype=np.float64)
+    suffix = np.ones_like(prefix)
+    for t in range(n):
+        nxt = prefix[t] @ matrices[t]
+        prefix[t + 1] = nxt / max(1e-30, float(nxt.sum()))
+        prv = matrices[n - 1 - t] @ suffix[n - t]
+        suffix[n - 1 - t] = prv / max(1e-30, float(prv.sum()))
+
+    posterior = prefix[1:] * suffix[1:]
+    posterior = np.maximum(1e-30, posterior / np.maximum(1e-30, posterior.sum(axis=1, keepdims=True)))
+    unary_lp = np.log(posterior)
+
+    if n <= 1:
+        return unary_lp.astype(np.float32), np.zeros((0, 5, 5), dtype=np.float32)
+
+    pair_joint = prefix[1:n, :, None] * matrices[1:n] * suffix[2 : n + 1, None, :]
+    p_sum = pair_joint.sum(axis=(1, 2), keepdims=True)
+    pair_joint = np.maximum(1e-30, pair_joint / np.maximum(1e-30, p_sum))
+    return unary_lp.astype(np.float32), np.log(pair_joint).astype(np.float32)
+
+
+def crf_bethe_mi_np(
+    unary_lp: np.ndarray,
+    pair_lp: np.ndarray,
+    clip: float = 6.0,
+) -> np.ndarray:
+    """Exact Bethe posterior log mutual information `log q(a,b) - log q(a) - log q(b)` -> `(max(0, N-1), 25)`."""
+    n = len(unary_lp)
+    if n <= 1 or len(pair_lp) == 0:
+        return np.zeros((0, 25), dtype=np.float32)
+    u64 = unary_lp.astype(np.float64)
+    p64 = pair_lp.astype(np.float64)
+    mi = p64 - u64[:-1, :, None] - u64[1:, None, :]
+    # Guard degenerate near-zero/near-zero corners where floor noise could invert sign
+    negligible = (u64[:-1, :, None] < -20.0) | (u64[1:, None, :] < -20.0)
+    mi = np.where(negligible, np.minimum(mi, 0.0), mi)
+    if clip > 0.0:
+        mi = np.clip(mi, -float(clip), float(clip))
+    return mi.reshape(n - 1, 25).astype(np.float32)
+
+
 def crf_25_marginals_np(
     logits: np.ndarray,
     anchors: np.ndarray | None = None,

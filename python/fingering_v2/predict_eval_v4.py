@@ -20,6 +20,7 @@ if str(V2_PY_DIR) not in sys.path:
 
 from build_v4_cache import extract_held_edges  # noqa: E402
 from chord_lattice import decode_slice_lattice_np  # noqa: E402
+from chord_lattice_2nd import decode_slice_lattice_2nd_np  # noqa: E402
 from crf import (  # noqa: E402
     crf_25_marginals_np,
     crf_25_transition_matrices_np,
@@ -27,10 +28,11 @@ from crf import (  # noqa: E402
     crf_125_marginals_np,
     crf_125_transition_matrices_np,
     crf_125_viterbi_np,
+    crf_bethe_mi_np,
     lift_25_to_125_np,
 )
 from crf_np import apply_motif_pooling_np, to_pmi_matrix_np  # noqa: E402
-from features import F_DIM, encode_sequence  # noqa: E402
+from features import F_DIM, SEM_METER_KEY_IDX, SEM_SLUR_VOICE_IDX, encode_sequence  # noqa: E402
 from models.dual_hand_physics_refiner import (  # noqa: E402
     DualHandPhysicsRefiner,
     compute_stage2_physics_trajectory_features,
@@ -39,7 +41,7 @@ from models.heads import compute_pair_rel_features  # noqa: E402
 from models.slice_argi import encode_other_hand_slices  # noqa: E402
 from models.v4_architectures import V4FingeringBase, build_v4_model  # noqa: E402
 from train import load_checkpoint_model, predict_full_sequence  # noqa: E402
-from train_v4 import predict_v4_sequence  # noqa: E402
+from train_v4 import HEALTHY_GPUS, _rebuild_voice_edges_with_ids, _sem_cols_for_mode, predict_v4_sequence  # noqa: E402
 
 
 def load_v4_or_legacy(path: Path, device: torch.device) -> tuple[torch.nn.Module, dict, bool]:
@@ -69,6 +71,10 @@ def load_v4_or_legacy(path: Path, device: torch.device) -> tuple[torch.nn.Module
             use_slice_argi=cfg.get("use_slice_argi", False),
             use_anatomy_film=cfg.get("use_anatomy_film", False),
             use_ulnar_trigram=cfg.get("use_ulnar_trigram", False),
+            atlas_version=cfg.get("atlas_version", "v1"),
+            use_slice_lattice_2nd=cfg.get("use_slice_lattice_2nd", False),
+            use_hand_frame_gate=cfg.get("use_hand_frame_gate", False),
+            num_modes=cfg.get("num_modes", 1),
         ).to(device)
         missing, unexpected = m.load_state_dict(ckpt["state_dict"], strict=False)
         bad_missing = [k for k in missing if not k.startswith("physics_engine.")]
@@ -162,13 +168,15 @@ def load_stage2_refiner(path: Path, device: torch.device) -> tuple[DualHandPhysi
     ckpt = torch.load(path, map_location="cpu", weights_only=False)
     cfg = ckpt["config"]
     m = DualHandPhysicsRefiner(
-        in_dim=F_DIM,
+        in_dim=int(cfg.get("in_dim", F_DIM)),
         d_model=int(cfg["d_model"]),
         n_layers=int(cfg["n_layers"]),
         n_heads=int(cfg["n_heads"]),
         dropout=float(cfg.get("dropout", 0.35)),
         crf_order=int(cfg.get("crf_order", 2)),
         use_physics=bool(cfg.get("use_physics", True)),
+        atlas_version=str(cfg.get("atlas_version", "v1")),
+        use_anatomy_film=bool(cfg.get("use_anatomy_film", False)),
     ).to(device)
     missing, unexpected = m.load_state_dict(ckpt["state_dict"], strict=False)
     bad_missing = [k for k in missing if not k.startswith("physics_engine.")]
@@ -196,10 +204,13 @@ def _run_stage2_residual_np(
     enc: dict,
     s2_feat: np.ndarray,
     device: torch.device,
+    anatomy_vec: tuple[float, float, float] | None = None,
+    x_override: np.ndarray | None = None,
 ) -> np.ndarray:
     use_amp = device.type == "cuda" and torch.cuda.is_bf16_supported()
-    n = len(enc["x"])
-    bx = torch.from_numpy(np.asarray(enc["x"], dtype=np.float32)).unsqueeze(0).to(device)
+    x_in = x_override if x_override is not None else enc["x"]
+    n = len(x_in)
+    bx = torch.from_numpy(np.asarray(x_in, dtype=np.float32)).unsqueeze(0).to(device)
     bs2 = torch.from_numpy(s2_feat).unsqueeze(0).to(device)
     bpos = torch.from_numpy(enc["pos"]).unsqueeze(0).to(device)
     bmid = torch.from_numpy(enc["midis"]).unsqueeze(0).to(device)
@@ -207,10 +218,15 @@ def _run_stage2_residual_np(
     bdur = torch.from_numpy(enc["dur_sec"]).unsqueeze(0).to(device)
     bsl = torch.from_numpy(enc["slice_ids"]).unsqueeze(0).to(device)
     bval = torch.ones((1, n), dtype=torch.bool, device=device)
+    anat_t = (
+        torch.tensor([anatomy_vec], dtype=torch.float32, device=device)
+        if (anatomy_vec is not None and s2_model.use_anatomy_film)
+        else None
+    )
 
     if n <= 1024:
         with torch.amp.autocast(device.type, dtype=torch.bfloat16, enabled=use_amp):
-            _, res_lg = s2_model(bx, bs2, bpos, bmid, bt, bdur, bsl, bval, all_valid=True)
+            _, res_lg = s2_model(bx, bs2, bpos, bmid, bt, bdur, bsl, bval, anatomy_vec=anat_t, all_valid=True)
         return res_lg[0].float().cpu().numpy()
 
     res_np = np.zeros((n, 125), dtype=np.float32)
@@ -221,7 +237,8 @@ def _run_stage2_residual_np(
         with torch.amp.autocast(device.type, dtype=torch.bfloat16, enabled=use_amp):
             _, rl = s2_model(
                 bx[:, st:en], bs2[:, st:en], bpos[:, st:en], bmid[:, st:en],
-                bt[:, st:en], bdur[:, st:en], bsl[:, st:en] - bsl[:, st:st + 1], bval[:, st:en], all_valid=True,
+                bt[:, st:en], bdur[:, st:en], bsl[:, st:en] - bsl[:, st:st + 1], bval[:, st:en],
+                anatomy_vec=anat_t, all_valid=True,
             )
         ln = en - st
         w = np.ones((ln, 1), dtype=np.float32)
@@ -246,15 +263,25 @@ def stage1_compute_potentials(
     style_id_override: int | None = None,
     tta_weight_override: float | None = None,
     anatomy_vec: tuple[float, float, float] | None = None,
+    sem_dict: dict[str, dict] | None = None,
+    zero_semantics: bool = False,
 ) -> dict:
-    enc = encode_sequence(example)
-    hu, hv = extract_held_edges(enc["t_sec"], enc["dur_sec"], enc["slice_ids"])
-    enc["held_u"] = hu
-    enc["held_v"] = hv
+    enc_base = encode_sequence(example)
+    hu, hv = extract_held_edges(enc_base["t_sec"], enc_base["dur_sec"], enc_base["slice_ids"])
+    enc_base["held_u"] = hu
+    enc_base["held_v"] = hv
     if example.get("other_hand_notes"):
         t0_tick = int(min(nt[0] for nt in example["notes"]))
-        enc.update(encode_other_hand_slices(example["other_hand_notes"], t0_tick, float(example["sec"]), int(enc["hand_sign"])))
-    n = len(enc["x"])
+        enc_base.update(encode_other_hand_slices(example["other_hand_notes"], t0_tick, float(example["sec"]), int(enc_base["hand_sign"])))
+    n = len(enc_base["x"])
+    sem_rec = sem_dict.get(example["name"]) if (sem_dict is not None and not zero_semantics) else None
+    enc = enc_base
+    if sem_rec is not None and "voice_ids" in sem_rec and len(sem_rec["voice_ids"]) == n:
+        # Use voice-corrected edges if any model uses voice semantics
+        if any(_sem_cols_for_mode(ck.get("config", {}).get("sem_mode", "none"))[1] for _, ck, is_v4, _, _ in models if is_v4):
+            vids_ord = sem_rec["voice_ids"][enc_base["order"]]
+            vu_c, vv_c = _rebuild_voice_edges_with_ids(enc_base, vids_ord)
+            enc = {**enc_base, "voice_u": vu_c, "voice_v": vv_c}
 
     voice_u, voice_v = enc["voice_u"], enc["voice_v"]
     intra_u, intra_v = enc["intra_u"], enc["intra_v"]
@@ -265,6 +292,13 @@ def stage1_compute_potentials(
     ip_pmi_total = np.zeros((len(intra_u), 25), dtype=np.float64)
     hp_pmi_total = np.zeros((len(held_u), 25), dtype=np.float64)
     hp_w_sum = 0.0
+    n_sl = len(enc["slice_starts"])
+    su_total = np.zeros((n, 5), dtype=np.float64)
+    st2_total = np.zeros((n_sl, 10, 10, 10), dtype=np.float64)
+    vp_raw_sl2 = np.zeros((len(voice_u), 25), dtype=np.float64)
+    ip_raw_sl2 = np.zeros((len(intra_u), 25), dtype=np.float64)
+    hp_raw_sl2 = np.zeros((len(held_u), 25), dtype=np.float64)
+    sl2_w_sum = 0.0
 
     w_sum = sum(w for _, _, _, w, _ in models)
     black_t = torch.from_numpy(enc["x"][:, 1]).to(device)
@@ -287,8 +321,16 @@ def stage1_compute_potentials(
                 if anat_arg is not None
                 else None
             )
+            sem_mode = str(cfg.get("sem_mode", "none"))
+            sem_cols, use_ve = _sem_cols_for_mode(sem_mode)
+            enc_m = enc if use_ve else enc_base
+            if sem_cols:
+                sem_sub = np.zeros((n, len(sem_cols)), dtype=np.float32)
+                if sem_rec is not None and len(sem_rec["sem"]) == n:
+                    sem_sub = sem_rec["sem"][enc_m["order"]][:, np.asarray(sem_cols, dtype=np.int64)].astype(np.float32)
+                enc_m = {**enc_m, "x": np.concatenate([enc_m["x"][:, :F_DIM], sem_sub], axis=-1)}
             out = predict_v4_sequence(
-                m, enc, device, style_id=sid, disentangle_hand_role=dis_role, tta_weight=tw,
+                m, enc_m, device, style_id=sid, disentangle_hand_role=dis_role, tta_weight=tw,
                 anatomy_vec=anat_arg,
             )
             h_np = out["h"]
@@ -301,6 +343,13 @@ def stage1_compute_potentials(
             ip_pmi_total += wn * to_pmi_matrix_np(ip_raw)
             hp_pmi_total += wn * to_pmi_matrix_np(hp_raw)
             hp_w_sum += wn
+            if out.get("slice_unary") is not None and out.get("slice_trans2") is not None and len(out["slice_trans2"]) == n_sl:
+                su_total += wn * (out["slice_unary"].astype(np.float64) / temp)
+                st2_total += wn * (out["slice_trans2"].astype(np.float64) / temp)
+                vp_raw_sl2 += wn * vp_raw
+                ip_raw_sl2 += wn * ip_raw
+                hp_raw_sl2 += wn * hp_raw
+                sl2_w_sum += wn
         else:
             h_np, lg_np = predict_full_sequence(m, enc, device, tta=getattr(m, "use_tta_default", True))
             h_t = torch.from_numpy(h_np).to(device)
@@ -332,6 +381,12 @@ def stage1_compute_potentials(
         "ip_pmi_total": ip_pmi_total,
         "hp_pmi_total": hp_pmi_total,
         "hp_w_sum": hp_w_sum,
+        "su_total": su_total,
+        "st2_total": st2_total,
+        "vp_raw_sl2": vp_raw_sl2,
+        "ip_raw_sl2": ip_raw_sl2,
+        "hp_raw_sl2": hp_raw_sl2,
+        "sl2_w_sum": sl2_w_sum,
     }
 
 
@@ -341,8 +396,11 @@ def decode_and_package_v4(
     *,
     anchors: np.ndarray | None = None,
     lattice_blend: float = 0.0,
+    sl2_blend: float = 0.0,
     held_mf_alpha: float = 0.0,
     motif_pool: float = 0.0,
+    transition_mode: str = "legacy",
+    aux_voice_weight: float = 0.15,
 ) -> dict:
     enc = state["enc"]
     lg_total = state["lg_total"].copy()
@@ -362,9 +420,49 @@ def decode_and_package_v4(
         lg_total = apply_motif_pooling_np(lg_total, enc["pos"], enc["slice_ids"], motif_pool)
 
     anc_ordered = anchors[order] if anchors is not None else None
-    marg_ord = crf_125_marginals_np(lg_total, anchors=anc_ordered)[0]
+    marg_ord, pair_lp_ord = crf_125_marginals_np(lg_total, anchors=anc_ordered)
     vit_ord = crf_125_viterbi_np(lg_total, anchors=anc_ordered)
-    crf_tr_pmi = to_pmi_matrix_np(crf_125_transition_matrices_np(lg_total).reshape(-1, 25))
+    if transition_mode == "bethe":
+        crf_tr_mat = crf_bethe_mi_np(marg_ord, pair_lp_ord)
+    else:
+        crf_tr_mat = to_pmi_matrix_np(crf_125_transition_matrices_np(lg_total).reshape(-1, 25))
+
+    sl2_w_sum = float(state.get("sl2_w_sum", 0.0))
+    sl2_bethe_map: dict[tuple[int, int], np.ndarray] = {}
+    if sl2_blend > 0.0 and sl2_w_sum > 0.0:
+        inv_sw = 1.0 / sl2_w_sum
+        sl2_marg, sl2_vit, sl2_bethe_map = decode_slice_lattice_2nd_np(
+            state["su_total"] * inv_sw,
+            enc["slice_starts"],
+            enc["slice_ends"],
+            intra_u,
+            intra_v,
+            state["ip_raw_sl2"] * inv_sw,
+            voice_u,
+            voice_v,
+            state["vp_raw_sl2"] * inv_sw,
+            held_u,
+            held_v,
+            state["hp_raw_sl2"] * inv_sw,
+            trans2=state["st2_total"] * inv_sw,
+            anchors=anc_ordered,
+        )
+        if sl2_blend >= 0.999:
+            marg_ord = sl2_marg
+            vit_ord = sl2_vit
+        else:
+            b = float(sl2_blend)
+            mix = (1.0 - b) * marg_ord.astype(np.float64) + b * sl2_marg.astype(np.float64)
+            mx = mix.max(axis=1, keepdims=True)
+            mix = mix - (mx + np.log(np.exp(mix - mx).sum(axis=1, keepdims=True)))
+            marg_ord = mix.astype(np.float32)
+            vit_ord = sl2_vit if b >= 0.5 else vit_ord
+        if transition_mode == "bethe" and sl2_bethe_map:
+            b = float(sl2_blend)
+            for t in range(max(0, n - 1)):
+                mi_sl2 = sl2_bethe_map.get((t, t + 1))
+                if mi_sl2 is not None:
+                    crf_tr_mat[t] = (1.0 - b) * crf_tr_mat[t] + b * mi_sl2
 
     if lattice_blend > 0.0:
         from chord_lattice import MAX_CHORD_K, SLICE_TUPLES
@@ -423,25 +521,46 @@ def decode_and_package_v4(
     marg_orig = marg_ord[inv_order]
     vit_orig = vit_ord[inv_order]
 
-    tr_by_edge = {(int(order[t]), int(order[t + 1])): crf_tr_pmi[t] for t in range(max(0, n - 1))}
+    tr_by_edge = {(int(order[t]), int(order[t + 1])): crf_tr_mat[t] for t in range(max(0, n - 1))}
     voice_pairs = []
     seen_vp = set()
-    for idx, (u, v) in enumerate(zip(voice_u, voice_v)):
-        uo, vo = int(order[u]), int(order[v])
-        mat = vp_pmi_total[idx]
-        if (uo, vo) in tr_by_edge:
-            mat = 0.5 * mat + 0.5 * tr_by_edge[(uo, vo)]
-        voice_pairs.append((uo, vo, mat.round(4).tolist()))
-        seen_vp.add((uo, vo))
-    for t in range(n - 1):
-        uo, vo = int(order[t]), int(order[t + 1])
-        if (uo, vo) not in seen_vp:
+    if transition_mode == "bethe":
+        for t in range(n - 1):
+            uo, vo = int(order[t]), int(order[t + 1])
             voice_pairs.append((uo, vo, tr_by_edge[(uo, vo)].round(4).tolist()))
+            seen_vp.add((uo, vo))
+        if aux_voice_weight > 0.0:
+            for idx, (u, v) in enumerate(zip(voice_u, voice_v)):
+                uo, vo = int(order[u]), int(order[v])
+                if (uo, vo) not in seen_vp:
+                    mat = float(aux_voice_weight) * vp_pmi_total[idx]
+                    voice_pairs.append((uo, vo, mat.round(4).tolist()))
+                    seen_vp.add((uo, vo))
+    else:
+        for idx, (u, v) in enumerate(zip(voice_u, voice_v)):
+            uo, vo = int(order[u]), int(order[v])
+            mat = vp_pmi_total[idx]
+            if (uo, vo) in tr_by_edge:
+                mat = 0.5 * mat + 0.5 * tr_by_edge[(uo, vo)]
+            voice_pairs.append((uo, vo, mat.round(4).tolist()))
+            seen_vp.add((uo, vo))
+        for t in range(n - 1):
+            uo, vo = int(order[t]), int(order[t + 1])
+            if (uo, vo) not in seen_vp:
+                voice_pairs.append((uo, vo, tr_by_edge[(uo, vo)].round(4).tolist()))
 
     intra_pairs = [
         (int(order[u]), int(order[v]), ip_pmi_total[idx].round(4).tolist())
         for idx, (u, v) in enumerate(zip(intra_u, intra_v))
     ]
+    held_pairs = (
+        [
+            (int(order[u]), int(order[v]), (hp_pmi_total[idx] / hp_w_sum).round(4).tolist())
+            for idx, (u, v) in enumerate(zip(held_u, held_v))
+        ]
+        if hp_w_sum > 0.0 and len(held_u) > 0
+        else []
+    )
 
     return {
         "name": example["name"],
@@ -451,6 +570,7 @@ def decode_and_package_v4(
         "viterbi": vit_orig.tolist(),
         "voice_pairs": voice_pairs,
         "intra_pairs": intra_pairs,
+        "held_pairs": held_pairs,
     }
 
 
@@ -491,8 +611,13 @@ def main() -> None:
     cli.add_argument("--tta-weight", type=float, default=None)
     cli.add_argument("--anatomy", type=float, nargs=3, default=None, metavar=("SPAN", "FLEX34", "FLEX45"))
     cli.add_argument("--lattice-blend", type=float, default=0.0)
+    cli.add_argument("--sl2-blend", type=float, default=0.0)
     cli.add_argument("--held-mf-alpha", type=float, default=0.0)
     cli.add_argument("--motif-pool", type=float, default=0.0)
+    cli.add_argument("--transition-mode", choices=("legacy", "bethe"), default="legacy")
+    cli.add_argument("--aux-voice-weight", type=float, default=0.15)
+    cli.add_argument("--score-semantics-pt", type=Path, default=None)
+    cli.add_argument("--zero-semantics", action="store_true")
     cli.add_argument("--stage2-refiner", type=Path, default=None)
     cli.add_argument("--stage2-alpha", type=float, default=1.0)
     cli.add_argument("--locks", action="store_true")
@@ -500,7 +625,14 @@ def main() -> None:
     cli.add_argument("--gpu", type=int, default=0)
     args = cli.parse_args()
 
+    if args.gpu >= 0:
+        assert args.gpu in HEALTHY_GPUS, f"GPU {args.gpu} is faulty and strictly forbidden"
     device = torch.device(f"cuda:{args.gpu}" if torch.cuda.is_available() and args.gpu >= 0 else "cpu")
+    sem_dict = (
+        torch.load(args.score_semantics_pt, map_location="cpu", weights_only=False)
+        if args.score_semantics_pt is not None and args.score_semantics_pt.exists()
+        else None
+    )
     raw_w = args.weights or [1.0] * len(args.checkpoints)
     assert len(raw_w) == len(args.checkpoints)
 
@@ -511,8 +643,9 @@ def main() -> None:
         loaded.append((m, ckpt, is_v4, float(w), temp))
 
     s2_model = None
+    s2_ckpt = None
     if args.stage2_refiner is not None:
-        s2_model, _ = load_stage2_refiner(args.stage2_refiner, device)
+        s2_model, s2_ckpt = load_stage2_refiner(args.stage2_refiner, device)
 
     rows = json.loads(args.data_json.read_bytes())
     anat_tuple = tuple(float(v) for v in args.anatomy) if args.anatomy is not None else None
@@ -526,6 +659,8 @@ def main() -> None:
             style_id_override=args.style_id,
             tta_weight_override=args.tta_weight,
             anatomy_vec=anat_tuple,
+            sem_dict=sem_dict,
+            zero_semantics=args.zero_semantics,
         )
         states.append(st)
         if s2_model is not None:
@@ -534,14 +669,29 @@ def main() -> None:
             s1_probs_by_key[(_piece_key_for_row(row), str(row.get("hand", "")))] = (probs, st["enc"])
 
     if s2_model is not None:
+        s2_cfg = s2_ckpt["config"] if s2_ckpt is not None else {}
+        s2_atlas = str(s2_cfg.get("atlas_version", "v1"))
+        s2_sem_cols, _ = _sem_cols_for_mode(str(s2_cfg.get("sem_mode", "none")))
         for row, st in zip(rows, states):
             pk = _piece_key_for_row(row)
             hand = str(row.get("hand", ""))
             opp = "LH" if hand == "RH" else ("RH" if hand == "LH" else "")
             p_probs, p_enc = s1_probs_by_key.get((pk, opp), (None, None))
             probs, _ = s1_probs_by_key[(pk, hand)]
-            s2_feat = compute_stage2_physics_trajectory_features(probs, st["enc"], p_probs, p_enc)
-            res_np = _run_stage2_residual_np(s2_model, st["enc"], s2_feat, device)
+            s2_feat = compute_stage2_physics_trajectory_features(
+                probs, st["enc"], p_probs, p_enc, atlas_version=s2_atlas
+            )
+            x_ov = None
+            if s2_sem_cols:
+                n_r = len(st["enc"]["x"])
+                sem_sub = np.zeros((n_r, len(s2_sem_cols)), dtype=np.float32)
+                s_rec = sem_dict.get(row["name"]) if (sem_dict is not None and not args.zero_semantics) else None
+                if s_rec is not None and len(s_rec["sem"]) == n_r:
+                    sem_sub = s_rec["sem"][st["enc"]["order"]][:, np.asarray(s2_sem_cols, dtype=np.int64)].astype(np.float32)
+                x_ov = np.concatenate([st["enc"]["x"][:, :F_DIM], sem_sub], axis=-1)
+            res_np = _run_stage2_residual_np(
+                s2_model, st["enc"], s2_feat, device, anatomy_vec=anat_tuple, x_override=x_ov
+            )
             st["lg_total"] = st["lg_total"] + float(args.stage2_alpha) * res_np.astype(np.float64)
 
     out = {}
@@ -565,8 +715,11 @@ def main() -> None:
             st,
             anchors=anchors,
             lattice_blend=args.lattice_blend,
+            sl2_blend=args.sl2_blend,
             held_mf_alpha=args.held_mf_alpha,
             motif_pool=args.motif_pool,
+            transition_mode=args.transition_mode,
+            aux_voice_weight=args.aux_voice_weight,
         )
         out[row["name"]] = pred
         if eval_mask.any():

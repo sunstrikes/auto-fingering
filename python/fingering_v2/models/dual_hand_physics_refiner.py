@@ -23,19 +23,19 @@ from torch import nn
 
 from .bilstm_chord_crf import BiLSTMBlock
 from .heads import DropPath, LockedDropout, UnifiedCRFHeads
-from .v4_blocks import IntraChordEdgeAttention, MotifRoPEAttention, MultiScaleGatedConv
-from physics_prior import BiomechanicalPhysicsEngine, PhysicsPotentialLayer, load_mujoco_atlas
+from .v4_blocks import HandAnatomyFiLM, IntraChordEdgeAttention, MotifRoPEAttention, MultiScaleGatedConv
+from physics_prior import BiomechanicalPhysicsEngine, PhysicsPotentialLayer, load_mujoco_atlas, resolve_atlas_paths
 
 STAGE2_PHYS_DIM = 66
 
-_ATLAS_CACHE: dict[str, np.ndarray] | None = None
+_ATLAS_CACHE: dict[str, dict[str, np.ndarray]] = {}
 
 
-def _get_atlas() -> dict[str, np.ndarray]:
-    global _ATLAS_CACHE
-    if _ATLAS_CACHE is None:
-        _ATLAS_CACHE = load_mujoco_atlas()
-    return _ATLAS_CACHE
+def _get_atlas(atlas_version: str = "v1") -> dict[str, np.ndarray]:
+    if atlas_version not in _ATLAS_CACHE:
+        p, _ = resolve_atlas_paths(atlas_version)
+        _ATLAS_CACHE[atlas_version] = load_mujoco_atlas(p)
+    return _ATLAS_CACHE[atlas_version]
 
 
 def compute_stage2_physics_trajectory_features(
@@ -43,6 +43,7 @@ def compute_stage2_physics_trajectory_features(
     enc: dict,
     partner_probs: np.ndarray | None = None,
     partner_enc: dict | None = None,
+    atlas_version: str = "v1",
 ) -> np.ndarray:
     """Compute exact 66-dim 3D-MuJoCo-trajectory, held-occupancy, motif, & dual-hand features `(N, 66)`."""
     n = len(probs)
@@ -110,7 +111,7 @@ def compute_stage2_physics_trajectory_features(
             active.append((float(end_sec[t]), pt))
 
     # 3. Expected 3D MuJoCo wrist trajectory kinematics (47..53)
-    atlas = _get_atlas()
+    atlas = _get_atlas(atlas_version)
     # single_wrist_rel: (5, 2, 4) -> [wx_rel_m, wy_m, wz_m, wyaw_rad]
     sw = atlas["single_wrist_rel"]
     wx_rel_wk_tbl = sw[:, :, 0] / 0.0235  # (5, 2) in white-key units
@@ -210,6 +211,8 @@ class DualHandPhysicsRefiner(nn.Module):
         local_window: int = 64,
         crf_order: int = 2,
         use_physics: bool = True,
+        atlas_version: str = "v1",
+        use_anatomy_film: bool = False,
     ):
         super().__init__()
         self.in_dim = int(in_dim)
@@ -217,6 +220,8 @@ class DualHandPhysicsRefiner(nn.Module):
         self.repr_dim = int(d_model)
         self.crf_order = int(crf_order)
         self.use_physics = bool(use_physics)
+        self.atlas_version = str(atlas_version)
+        self.use_anatomy_film = bool(use_anatomy_film)
 
         self.in_proj = nn.Sequential(
             nn.Linear(in_dim + STAGE2_PHYS_DIM, d_model),
@@ -229,6 +234,7 @@ class DualHandPhysicsRefiner(nn.Module):
         self.chord_attn = IntraChordEdgeAttention(d_model, n_heads=n_heads, dropout=dropout * 0.8)
         self.motif_attn = MotifRoPEAttention(d_model, n_heads=n_heads, local_window=local_window, dropout=dropout * 0.75)
         self.ms_conv = MultiScaleGatedConv(d_model, dropout=dropout)
+        self.anatomy_film = HandAnatomyFiLM(d_model) if self.use_anatomy_film else None
         self.final_norm = nn.LayerNorm(d_model)
 
         self.heads = UnifiedCRFHeads(
@@ -245,7 +251,7 @@ class DualHandPhysicsRefiner(nn.Module):
             nn.init.zeros_(self.heads.crf_trigram[-1].weight)
             nn.init.zeros_(self.heads.crf_trigram[-1].bias)
 
-        self.physics_engine = BiomechanicalPhysicsEngine() if self.use_physics else None
+        self.physics_engine = BiomechanicalPhysicsEngine(atlas_version=self.atlas_version) if self.use_physics else None
         self.physics_pot = PhysicsPotentialLayer(d_model, hidden=32, dropout=min(0.20, dropout * 0.5)) if self.use_physics else None
 
     def forward(
@@ -258,6 +264,7 @@ class DualHandPhysicsRefiner(nn.Module):
         dur_sec: torch.Tensor,
         slice_ids: torch.Tensor,
         valid_mask: torch.Tensor,
+        anatomy_vec: torch.Tensor | None = None,
         lengths: torch.Tensor | None = None,
         all_valid: bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -275,12 +282,14 @@ class DualHandPhysicsRefiner(nn.Module):
                 h = h + self.ms_conv(h, valid_mask)
         h = h + self.motif_attn(h, pos, t_sec, dur_sec, slice_ids, valid_mask)
         h = self.final_norm(h)
+        if self.anatomy_film is not None and anatomy_vec is not None:
+            h = self.anatomy_film(h, anatomy_vec=anatomy_vec)
 
         res_lg = self.heads.forward_crf(h)
         if self.physics_pot is not None and self.physics_engine is not None:
-            phi_u = self.physics_engine.compute_unary_physics(x, black)
+            phi_u = self.physics_engine.compute_unary_physics(x, black, anatomy_vec=anatomy_vec)
             phi_t = self.physics_engine.compute_step_transition_physics(
-                pos, midis, black, t_sec, dur_sec, slice_ids, valid_mask
+                pos, midis, black, t_sec, dur_sec, slice_ids, valid_mask, anatomy_vec=anatomy_vec
             )
             phys_25 = self.physics_pot(h, phi_u, phi_t)
             if res_lg.shape[-1] == 125:

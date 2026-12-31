@@ -41,10 +41,12 @@ if sys.path[:1] != [str(V2_PY_DIR)]:
 from crf_np import extract_held_edges_np  # noqa: E402
 from models.bilstm_chord_crf import BiLSTMChordCRF, SliceContextBiLSTMCRF  # noqa: E402
 from models.conformer_crf import ConformerCRF, _apply_rope, compute_rel_attn_input  # noqa: E402
+from models.dual_hand_physics_refiner import DualHandPhysicsRefiner  # noqa: E402
 from models.v4_architectures import (  # noqa: E402
     HierarchicalSliceNoteNet,
     HybridConformerGraph,
     PhysicsSliceBiLSTM,
+    PolyGraphBiLSTM,
     V4FingeringBase,
 )
 from predict_eval import load_any_checkpoint  # noqa: E402
@@ -650,6 +652,7 @@ def _slice_rope_attn_onnx(
     sl_pos: torch.Tensor,
     sl_t: torch.Tensor,
 ) -> torch.Tensor:
+    """Lossless O(M * 3W) tiled local RoPE attention for SliceRoPEAttention (B=1, dynamic M>=1)."""
     B, M, D = S.shape
     hn = attn.norm(S)
     qkv = attn.qkv(hn).reshape(B, M, 3, attn.n_heads, attn.head_dim).permute(2, 0, 3, 1, 4)
@@ -662,30 +665,174 @@ def _slice_rope_attn_onnx(
     sin = emb.sin()[None, None, :, :]
     q, k = _apply_rope(q, k, cos, sin)
 
+    W = int(attn.local_window)
+    if W > 0:
+        rem = M % W
+        pad_r = (W - rem) % W
+        M_pad = M + pad_r
+        n_tiles = M_pad // W
+
+        tile_starts = torch.arange(n_tiles, device=S.device, dtype=torch.long) * W
+        kv_offsets = torch.arange(3 * W, device=S.device, dtype=torch.long)
+        q_offsets = torch.arange(W, device=S.device, dtype=torch.long)
+        kv_pad_idx = tile_starts.unsqueeze(1) + kv_offsets.unsqueeze(0)  # (n_tiles, 3W)
+        raw_j = kv_pad_idx - W
+        j_valid = (raw_j >= 0) & (raw_j < M)
+        j_clamped = raw_j.clamp(0, M - 1)
+        i_clamped = (tile_starts.unsqueeze(1) + q_offsets.unsqueeze(0)).clamp(0, M - 1)
+
+        qi = q_offsets.unsqueeze(1)
+        kj = kv_offsets.unsqueeze(0)
+        band = ((kj - W) - qi).abs() <= W
+        allow_tile = (band.unsqueeze(0) & j_valid.unsqueeze(1)).unsqueeze(0).unsqueeze(0)
+
+        p1 = sl_pos[0]
+        t1 = sl_t[0]
+        dp = (p1[j_clamped].unsqueeze(1) - p1[i_clamped].unsqueeze(2)) / 14.0
+        dt = t1[j_clamped].unsqueeze(1) - t1[i_clamped].unsqueeze(2)
+        dt_f = torch.sign(dt) * torch.log1p(dt.abs())
+        same_p = (dp.abs() < 0.02).to(S.dtype)
+        rel = torch.stack([dp, dp.abs(), dt_f, same_p], dim=-1)  # (n_tiles, W, 3W, 4)
+        bias = attn.rel_bias(rel).permute(3, 0, 1, 2).unsqueeze(0)  # (1, H, n_tiles, W, 3W)
+
+        q_blk = F.pad(q, (0, 0, 0, pad_r)).reshape(B, attn.n_heads, n_tiles, W, attn.head_dim)
+        k_pad = F.pad(k, (0, 0, W, W + pad_r))
+        v_pad = F.pad(v, (0, 0, W, W + pad_r))
+        k_blk = k_pad[:, :, kv_pad_idx, :]
+        v_blk = v_pad[:, :, kv_pad_idx, :]
+
+        scores = torch.matmul(q_blk, k_blk.transpose(-2, -1)) * (1.0 / math.sqrt(attn.head_dim)) + bias
+        scores = torch.where(allow_tile, scores, torch.tensor(-1e4, dtype=S.dtype, device=S.device))
+        probs = F.softmax(scores, dim=-1)
+        out_blk = torch.matmul(probs, v_blk)
+        out = out_blk.reshape(B, attn.n_heads, M_pad, attn.head_dim)[:, :, :M, :].transpose(1, 2).reshape(B, M, D)
+        return attn.out(out)
+
     dp = (sl_pos[:, None, :] - sl_pos[:, :, None]) / 14.0
     dt = sl_t[:, None, :] - sl_t[:, :, None]
     dt_f = torch.sign(dt) * torch.log1p(dt.abs())
     same_p = (dp.abs() < 0.02).to(S.dtype)
     rel = torch.stack([dp, dp.abs(), dt_f, same_p], dim=-1)
     bias = attn.rel_bias(rel).permute(0, 3, 1, 2)
-
-    pos_i = torch.arange(M, device=S.device, dtype=torch.long)
-    allow = ((pos_i[None, :] - pos_i[:, None]).abs() <= attn.local_window).unsqueeze(0)
     scores = torch.matmul(q, k.transpose(-2, -1)) * (1.0 / math.sqrt(attn.head_dim)) + bias
-    scores = torch.where(allow.unsqueeze(1), scores, torch.tensor(-1e4, dtype=S.dtype, device=S.device))
     probs = F.softmax(scores, dim=-1)
     out = torch.matmul(probs, v).transpose(1, 2).reshape(B, M, D)
     return attn.out(out)
 
 
-def _conformer_block_onnx(
+def _parallel_sticky_scan_onnx(gate: torch.Tensor, cand: torch.Tensor) -> torch.Tensor:
+    """Branch-free exact O(log M) associative sticky scan for dynamic 1 <= M <= 4096 in ONNX.
+
+    Uses fixed 12-stage left-identity padding (`a_pad=1, b_pad=0`), mathematically bit-exact
+    to `_parallel_sticky_scan` for every dynamic M in [1, 4096] with zero dynamic loops.
+    """
+    B, M, D = cand.shape
+    a = (1.0 - gate.float()).expand(B, M, D)
+    b = gate.float() * cand.float()
+    step0 = (torch.arange(M, device=cand.device) == 0).view(1, M, 1)
+    a = torch.where(step0, torch.zeros_like(a), a)
+    b = torch.where(step0, cand.float(), b)
+    for shift in (1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048):
+        a_prev = F.pad(a, (0, 0, shift, 0), value=1.0)[:, :M, :]
+        b_prev = F.pad(b, (0, 0, shift, 0), value=0.0)[:, :M, :]
+        b = a * b_prev + b
+        a = a * a_prev
+    return b.to(cand.dtype)
+
+
+def _hand_frame_shift_gate_onnx(
+    gate_mod: nn.Module,
+    S: torch.Tensor,
+    sl_pos: torch.Tensor,
+    sl_t: torch.Tensor,
+) -> torch.Tensor:
+    """Branch-free ONNX wrapper for bidirectional `HandFrameShiftGate` (B=1, dynamic M>=1)."""
+    B, M, _ = S.shape
+    Sn = gate_mod.norm(S)
+    z_tilde = gate_mod.cand_proj(Sn)
+    Dz = gate_mod.d_state
+
+    # Shift-by-1 with safe zero-padding so M=1 works without empty-slice errors!
+    Sn_prev = torch.cat([Sn[:, :1, :], Sn[:, :-1, :]], dim=1)
+    p_prev = torch.cat([sl_pos[:, :1], sl_pos[:, :-1]], dim=1)
+    t_prev = torch.cat([sl_t[:, :1], sl_t[:, :-1]], dim=1)
+    dp = (sl_pos - p_prev).float() / 14.0
+    dt = (sl_t - t_prev).float().clamp_min(0.0)
+    geo = torch.stack([dp, dp.abs(), torch.log1p(dt), (dt >= 0.5).float()], dim=-1).to(S.dtype)
+
+    fg_all = gate_mod.fwd_gate(torch.cat([Sn_prev, Sn, geo], dim=-1))
+    g_f_step = torch.sigmoid(fg_all[..., :-1] + 0.5 * fg_all[..., -1:])
+    step0 = (torch.arange(M, device=S.device) == 0).view(1, M, 1)
+    g_f = torch.where(step0, torch.ones_like(g_f_step), g_f_step)
+    z_fwd = _parallel_sticky_scan_onnx(g_f, z_tilde)
+
+    g_b_step = torch.sigmoid(gate_mod.bwd_gate(torch.cat([Sn, Sn_prev, geo], dim=-1)))
+    # In original HandFrameShiftGate, g_b_step[:, s] corresponds to transition (s+1 -> s),
+    # which in flipped order is index (M - 1 - s) with step 0 = 1.0:
+    # Here g_b_step[:, 1:] matches original g_b_step[:, :M-1]!
+    g_b_rev_body = torch.flip(g_b_step[:, 1:, :], dims=[1])
+    g_b_rev = torch.cat([S.new_ones((B, 1, Dz)), g_b_rev_body], dim=1)
+    z_bwd = torch.flip(_parallel_sticky_scan_onnx(g_b_rev, torch.flip(z_tilde, dims=[1])), dims=[1])
+
+    fused = gate_mod.out_proj(torch.cat([z_fwd, z_bwd], dim=-1))
+    # Match M<=1 zero return cleanly
+    is_gt1 = (M > 1).to(fused.dtype) if isinstance(M, torch.Tensor) else (1.0 if M > 1 else 0.0)
+    return fused * is_gt1
+
+
+def _motif_rope_attn_onnx(
+    attn: nn.Module,
+    x: torch.Tensor,
+    pos: torch.Tensor,
+    t_sec: torch.Tensor,
+    dur_sec: torch.Tensor,
+    slice_ids: torch.Tensor,
+) -> torch.Tensor:
+    B, T, D = x.shape
+    hn = attn.norm(x)
+    qkv = attn.qkv(hn).reshape(B, T, 3, attn.n_heads, attn.head_dim).permute(2, 0, 3, 1, 4)
+    q, k, v = qkv[0], qkv[1], qkv[2]
+    idx = torch.arange(T, device=x.device, dtype=attn.inv_freq.dtype)
+    freqs = idx.unsqueeze(1) * attn.inv_freq.unsqueeze(0)
+    emb = torch.cat([freqs, freqs], dim=-1)
+    cos = emb.cos()[None, None, :, :]
+    sin = emb.sin()[None, None, :, :]
+    q, k = _apply_rope(q, k, cos, sin)
+
+    dp = (pos[:, None, :] - pos[:, :, None]) / 14.0
+    dt = t_sec[:, None, :] - t_sec[:, :, None]
+    dt_feat = torch.sign(dt) * torch.log1p(dt.abs())
+    same_sl = (slice_ids[:, None, :] == slice_ids[:, :, None]).to(x.dtype)
+    same_pitch = (dp.abs() < 1e-4).to(x.dtype)
+    end_t = t_sec + dur_sec
+    j_holds_i = (t_sec[:, None, :] < t_sec[:, :, None] - 1e-4) & (end_t[:, None, :] > t_sec[:, :, None] + 0.015)
+    i_holds_j = (t_sec[:, :, None] < t_sec[:, None, :] - 1e-4) & (end_t[:, :, None] > t_sec[:, None, :] + 0.015)
+    held_ovl = (j_holds_i | i_holds_j).to(x.dtype)
+
+    rel = torch.stack([dp, dp.abs(), dt_feat, same_sl, same_pitch, held_ovl], dim=-1)
+    bias = attn.rel_bias(rel).permute(0, 3, 1, 2)
+    scores = torch.matmul(q, k.transpose(-2, -1)) * (1.0 / math.sqrt(attn.head_dim)) + bias
+    if attn.local_window > 0:
+        pos_i = torch.arange(T, device=x.device, dtype=torch.long)
+        local = (pos_i[None, :] - pos_i[:, None]).abs() <= attn.local_window
+        allow = (local.unsqueeze(0) | (same_sl > 0.5) | j_holds_i | i_holds_j).unsqueeze(1)
+        scores = torch.where(allow, scores, torch.tensor(-1e4, dtype=x.dtype, device=x.device))
+    probs = F.softmax(scores, dim=-1)
+    out = torch.matmul(probs, v).transpose(1, 2).reshape(B, T, D)
+    return attn.out(out)
+
+
+def _conformer_block_tiled_onnx(
     blk: nn.Module,
     h: torch.Tensor,
-    slice_ids: torch.Tensor,
     cos: torch.Tensor,
     sin: torch.Tensor,
-    rel_in: torch.Tensor,
-    allow_mask: torch.Tensor,
+    rel_in_tile: torch.Tensor,
+    allow_tile: torch.Tensor,
+    kv_pad_idx: torch.Tensor,
+    pad_r: torch.Tensor,
+    n_tiles: torch.Tensor,
+    W: int,
 ) -> torch.Tensor:
     B, T, D = h.shape
     h = h + 0.5 * blk.ffn1(blk.norm1(h))
@@ -694,11 +841,20 @@ def _conformer_block_onnx(
     qkv = attn.qkv(hx).reshape(B, T, 3, attn.n_heads, attn.head_dim).permute(2, 0, 3, 1, 4)
     q, k, v = qkv[0], qkv[1], qkv[2]
     q, k = _apply_rope(q, k, cos, sin)
-    bias = attn.rel_bias(rel_in).permute(0, 3, 1, 2)
-    scores = torch.matmul(q, k.transpose(-2, -1)) * (1.0 / math.sqrt(attn.head_dim)) + bias
-    scores = torch.where(allow_mask, scores, torch.tensor(-1e4, dtype=h.dtype, device=h.device))
+
+    T_pad = T + pad_r
+    q_blk = F.pad(q, (0, 0, 0, pad_r)).reshape(B, attn.n_heads, n_tiles, W, attn.head_dim)
+    k_pad = F.pad(k, (0, 0, W, W + pad_r))
+    v_pad = F.pad(v, (0, 0, W, W + pad_r))
+    k_blk = k_pad[:, :, kv_pad_idx, :]
+    v_blk = v_pad[:, :, kv_pad_idx, :]
+
+    scores = torch.matmul(q_blk, k_blk.transpose(-2, -1)) * (1.0 / math.sqrt(attn.head_dim))
+    bias = attn.rel_bias(rel_in_tile).permute(3, 0, 1, 2).unsqueeze(0)
+    scores = torch.where(allow_tile, scores + bias, torch.tensor(-1e4, dtype=h.dtype, device=h.device))
     probs = F.softmax(scores, dim=-1)
-    out = torch.matmul(probs, v).transpose(1, 2).reshape(B, T, D)
+    out_blk = torch.matmul(probs, v_blk)
+    out = out_blk.reshape(B, attn.n_heads, T_pad, attn.head_dim)[:, :, :T, :].transpose(1, 2).reshape(B, T, D)
     h = h + attn.out(out)
 
     c = blk.conv_pw1(blk.norm_conv(h))
@@ -713,6 +869,72 @@ def _conformer_block_onnx(
     return blk.final_norm(h)
 
 
+def _compute_slice_geometry_onnx(
+    pos: torch.Tensor,
+    t_sec: torch.Tensor,
+    slice_ids: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """ONNX-safe slice geometry for B=1 using scatter_add: returns (sl_idx [1,T], sl_pos [1,M], sl_t [1,M], sl_cnt [1,M])."""
+    T = pos.shape[1]
+    idx = torch.arange(T, device=pos.device, dtype=torch.long)
+    prev_i = (idx - 1).clamp_min(0)
+    sl_1d = slice_ids[0]
+    is_new = (idx == 0) | (sl_1d != sl_1d[prev_i])
+    sl_idx = is_new.to(torch.long).cumsum(dim=0) - 1  # (T,)
+    M = sl_idx[-1] + 1
+    ones = torch.ones((T,), dtype=torch.float32, device=pos.device)
+    sl_cnt = torch.zeros((M,), dtype=torch.float32, device=pos.device).scatter_add(0, sl_idx, ones)
+    denom = sl_cnt.clamp_min(1.0)
+    sl_pos = torch.zeros((M,), dtype=torch.float32, device=pos.device).scatter_add(0, sl_idx, pos[0].float()) / denom
+    sl_t = torch.zeros((M,), dtype=torch.float32, device=pos.device).scatter_add(0, sl_idx, t_sec[0].float()) / denom
+    return sl_idx.unsqueeze(0), sl_pos.unsqueeze(0), sl_t.unsqueeze(0), sl_cnt.unsqueeze(0)
+
+
+def _build_wrist_kinematic_context_onnx(
+    w_pred: torch.Tensor,
+    sl_pos: torch.Tensor,
+    sl_t: torch.Tensor,
+    sl_idx: torch.Tensor,
+    pos: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Branch-free ONNX-safe wrist kinematic context for B=1, dynamic M>=1."""
+    w_f = w_pred.float()
+    wx_abs = sl_pos.float() * 0.5 + w_f[..., 0]  # (1, M)
+    wy = w_f[..., 1]                             # (1, M)
+    M = wx_abs.shape[1]
+    idx_m = torch.arange(M, device=wx_abs.device, dtype=torch.long)
+    prev_m = (idx_m - 1).clamp_min(0)
+    next_m = (idx_m + 1).clamp_max(M - 1)
+    has_prev = (idx_m > 0).to(torch.float32).unsqueeze(0)
+    has_next = (idx_m < (M - 1)).to(torch.float32).unsqueeze(0)
+
+    sl_t_f = sl_t.float()
+    dw_prev = (wx_abs - wx_abs[:, prev_m]) * has_prev
+    dt_prev = (sl_t_f - sl_t_f[:, prev_m]).clamp_min(0.05)
+    vel_prev = (dw_prev / (dt_prev + 0.10)) * has_prev
+
+    dw_next = (wx_abs[:, next_m] - wx_abs) * has_next
+    dt_next = (sl_t_f[:, next_m] - sl_t_f).clamp_min(0.05)
+    vel_next = (dw_next / (dt_next + 0.10)) * has_next
+
+    si = sl_idx[0]
+    wx_abs_note = wx_abs[:, si]
+    wy_note = wy[:, si]
+    note_rel_x = (wx_abs_note - pos.float() * 0.5).clamp(-6.0, 6.0) / 3.0
+    ctx = torch.stack(
+        [
+            note_rel_x,
+            wy_note.clamp(-3.0, 3.0),
+            dw_prev[:, si].clamp(-10.0, 10.0) / 5.0,
+            dw_next[:, si].clamp(-10.0, 10.0) / 5.0,
+            vel_prev[:, si].clamp(-45.0, 45.0) / 15.0,
+            vel_next[:, si].clamp(-45.0, 45.0) / 15.0,
+        ],
+        dim=-1,
+    )
+    return ctx, wx_abs_note, wy_note
+
+
 class V4PhysicsHeadOnnxMixin(nn.Module):
     """Shared V4 StyleHandFiLM + HandAnatomyFiLM + 1st/2nd-order 3D MuJoCo Physics CRF head for ONNX export."""
 
@@ -723,6 +945,10 @@ class V4PhysicsHeadOnnxMixin(nn.Module):
         self.use_hand_role = bool(model.use_hand_role)
         self.use_chord_trigram = bool(getattr(model, "use_chord_trigram", False))
         self.use_ulnar_trigram = bool(getattr(model, "use_ulnar_trigram", False))
+        self.use_wrist_feedback = bool(getattr(model, "use_wrist_feedback", False))
+        self.final_slice_wrist_head = getattr(model, "final_slice_wrist_head", None)
+        self.wrist_crf_gate = getattr(model, "wrist_crf_gate", None)
+        self.multi_mode_head = getattr(model, "multi_mode_head", None)
         self.supports_anatomy = bool(getattr(model, "use_anatomy_film", False) or self.use_ulnar_trigram)
         self.heads = model.heads
         self.physics_engine = model.physics_engine
@@ -752,12 +978,36 @@ class V4PhysicsHeadOnnxMixin(nn.Module):
             h = self.anatomy_film(h, anatomy_vec=anatomy)
 
         crf_logits = self.heads.forward_crf(h)
+        wrist_unary_pot = None
+        if (
+            self.use_wrist_feedback
+            and self.physics_engine is not None
+            and self.final_slice_wrist_head is not None
+            and self.wrist_crf_gate is not None
+        ):
+            sl_idx, sl_pos, sl_t, sl_cnt = _compute_slice_geometry_onnx(pos, t_sec, slice_ids)
+            D = h.shape[2]
+            M = sl_pos.shape[1]
+            si = sl_idx[0]
+            h_sl = torch.zeros((M, D), dtype=torch.float32, device=h.device).scatter_add(
+                0, si.unsqueeze(-1).expand(-1, D), h[0].float()
+            )
+            h_sl = (h_sl / sl_cnt[0].clamp_min(1.0).unsqueeze(-1)).to(h.dtype).unsqueeze(0)
+            w_fin = self.final_slice_wrist_head(h_sl)
+            _, wx_abs_n, wy_n = _build_wrist_kinematic_context_onnx(w_fin, sl_pos, sl_t, sl_idx, pos)
+            err_x, err_y = self.physics_engine.compute_wrist_finger_errors(wx_abs_n, wy_n, pos, black)
+            gw = self.wrist_crf_gate(h)
+            wrist_unary_pot = -(gw[..., 0:1] * err_x.to(h.dtype) + gw[..., 1:2] * err_y.to(h.dtype))
+
         if self.physics_pot is not None and self.physics_engine is not None:
             phi_unary = self.physics_engine.compute_unary_physics(x, black, anatomy_vec=anatomy)
             phi_trans = _compute_step_transition_physics_onnx(
                 self.physics_engine, pos, midis, black, t_sec, dur_sec, slice_ids, anatomy_vec=anatomy
             )
             phys_25 = self.physics_pot(h, phi_unary, phi_trans)
+            if wrist_unary_pot is not None:
+                B, T, _ = phys_25.shape
+                phys_25 = (phys_25.reshape(B, T, 5, 5) + wrist_unary_pot.to(phys_25.dtype).reshape(B, T, 1, 5)).reshape(B, T, 25)
             if self.same_slice_barrier > 0.0:
                 k_est = (x[:, :, 4] * 4.0).round() + (x[:, :, 5] * 4.0).round() + 1.0
                 safe_k = (k_est <= 5.5).to(phys_25.dtype).unsqueeze(-1)
@@ -781,6 +1031,13 @@ class V4PhysicsHeadOnnxMixin(nn.Module):
                     crf_logits = crf_logits + self.trigram_phys_pot(h, phi_trig)
             else:
                 crf_logits = crf_logits + phys_25
+        if self.multi_mode_head is not None:
+            valid_1 = torch.ones((h.shape[0], h.shape[1]), dtype=torch.bool, device=h.device)
+            m_lg, r_lg = self.multi_mode_head(h, crf_logits, valid_1)
+            k_best = r_lg.argmax(dim=-1)  # (1,)
+            # Gather single winning mode cleanly without advanced indexing issues
+            k_idx = k_best.view(1, 1, 1, 1).expand(1, 1, crf_logits.shape[1], crf_logits.shape[2])
+            crf_logits = m_lg.gather(1, k_idx).squeeze(1)
         return h, crf_logits
 
 
@@ -826,6 +1083,9 @@ class V4HierarchicalSliceNoteOnnxWrapper(V4PhysicsHeadOnnxMixin):
         self.note_lstms = model.note_lstms
         self.note_graphs = model.note_graphs
         self.slice_res_proj = model.slice_res_proj
+        self.hand_frame_gates = getattr(model, "hand_frame_gates", None)
+        self.cycle_wrist_heads = getattr(model, "cycle_wrist_heads", None)
+        self.wrist_fb_films = getattr(model, "wrist_fb_films", None)
         self.final_norm = model.final_norm
         self._init_v4_head(model, fixed_style_id=fixed_style_id)
 
@@ -849,20 +1109,29 @@ class V4HierarchicalSliceNoteOnnxWrapper(V4PhysicsHeadOnnxMixin):
         black = x[:, :, 1]
         h = _bilstm_block_onnx(self.note_stem, self.in_proj(x))
         S_prev = None
-        for pool, s_lstm, s_attn, td_film, n_lstm, n_graph in zip(
-            self.pools, self.slice_lstms, self.slice_attns, self.top_down_films, self.note_lstms, self.note_graphs
+        for c_idx, (pool, s_lstm, s_attn, td_film, n_lstm, n_graph) in enumerate(
+            zip(self.pools, self.slice_lstms, self.slice_attns, self.top_down_films, self.note_lstms, self.note_graphs)
         ):
             S, sl_pos, sl_t, sl_idx = _slice_pool_onnx(pool, h, pos, t_sec, slice_ids)
             if S_prev is not None:
                 S = S + 0.5 * self.slice_res_proj(S_prev)
             S = _bilstm_block_onnx(s_lstm, S)
             S = S + _slice_rope_attn_onnx(s_attn, S, sl_pos, sl_t)
+            if self.hand_frame_gates is not None:
+                S = S + _hand_frame_shift_gate_onnx(self.hand_frame_gates[c_idx], S, sl_pos, sl_t)
             S_prev = S
 
             gb = td_film(S)
             gb_note = gb[:, sl_idx[0], :]
             gamma, beta = gb_note.chunk(2, dim=-1)
             h = h * (1.0 + 0.5 * torch.tanh(gamma)) + beta
+
+            if self.cycle_wrist_heads is not None and self.wrist_fb_films is not None:
+                w_c = self.cycle_wrist_heads[c_idx](S)
+                w_ctx, _, _ = _build_wrist_kinematic_context_onnx(w_c, sl_pos, sl_t, sl_idx, pos)
+                wgb = self.wrist_fb_films[c_idx](w_ctx.to(h.dtype))
+                wg, wb = wgb.chunk(2, dim=-1)
+                h = h * (1.0 + 0.5 * torch.tanh(wg)) + wb
 
             h = _bilstm_block_onnx(n_lstm, h)
             h = _poly_graph_block_onnx(
@@ -874,7 +1143,7 @@ class V4HierarchicalSliceNoteOnnxWrapper(V4PhysicsHeadOnnxMixin):
 
 
 class V4HybridConformerGraphOnnxWrapper(V4PhysicsHeadOnnxMixin):
-    """ONNX wrapper for V4 `HybridConformerGraph` (B=1, dynamic T>=1, dynamic edges)."""
+    """Lossless O(T * 3W) tiled-attention ONNX wrapper for V4/V5 `HybridConformerGraph` (B=1, dynamic T>=1)."""
 
     def __init__(self, model: HybridConformerGraph, fixed_style_id: int = 0):
         super().__init__()
@@ -887,6 +1156,13 @@ class V4HybridConformerGraphOnnxWrapper(V4PhysicsHeadOnnxMixin):
         self.final_norm = model.final_norm
         self.local_window = int(model.conf_blocks[0].attn.local_window)
         self.register_buffer("inv_freq", model.conf_blocks[0].attn.inv_freq.clone())
+        if self.local_window > 0:
+            W = self.local_window
+            qi = torch.arange(W, dtype=torch.long).unsqueeze(1)
+            kj = torch.arange(3 * W, dtype=torch.long).unsqueeze(0)
+            self.register_buffer("tile_band_mask", ((kj - W) - qi).abs() <= W)
+            self.register_buffer("kv_offsets", torch.arange(3 * W, dtype=torch.long))
+            self.register_buffer("q_offsets", torch.arange(W, dtype=torch.long))
         self._init_v4_head(model, fixed_style_id=fixed_style_id)
 
     def forward(
@@ -909,7 +1185,6 @@ class V4HybridConformerGraphOnnxWrapper(V4PhysicsHeadOnnxMixin):
         T = x.shape[1]
         black = x[:, :, 1]
         h = self.in_proj(x)
-        rel_in = compute_rel_attn_input(pos, t_sec, slice_ids, h.dtype)
 
         idx = torch.arange(T, device=x.device, dtype=self.inv_freq.dtype)
         freqs = idx.unsqueeze(1) * self.inv_freq.unsqueeze(0)
@@ -917,18 +1192,32 @@ class V4HybridConformerGraphOnnxWrapper(V4PhysicsHeadOnnxMixin):
         cos = emb.cos()[None, None, :, :]
         sin = emb.sin()[None, None, :, :]
 
-        pos_idx = torch.arange(T, device=x.device, dtype=torch.long)
-        if self.local_window > 0:
-            local = (pos_idx[None, :] - pos_idx[:, None]).abs() <= self.local_window
-            same_sl = slice_ids[:, None, :] == slice_ids[:, :, None]
-            allow_mask = (local.unsqueeze(0) | same_sl).unsqueeze(1)
-        else:
-            allow_mask = torch.ones((1, 1, T, T), dtype=torch.bool, device=x.device)
+        W = self.local_window
+        rem = T % W
+        pad_r = (W - rem) % W
+        T_pad = T + pad_r
+        n_tiles = T_pad // W
+        tile_starts = torch.arange(n_tiles, device=x.device, dtype=torch.long) * W
+        kv_pad_idx = tile_starts.unsqueeze(1) + self.kv_offsets.unsqueeze(0)
+        raw_j = kv_pad_idx - W
+        j_valid = (raw_j >= 0) & (raw_j < T)
+        j_clamped = raw_j.clamp(0, T - 1)
+        i_clamped = (tile_starts.unsqueeze(1) + self.q_offsets.unsqueeze(0)).clamp(0, T - 1)
+        allow_tile = (self.tile_band_mask.unsqueeze(0) & j_valid.unsqueeze(1)).unsqueeze(0).unsqueeze(0)
+
+        pos_1d = pos[0]
+        t_1d = t_sec[0]
+        sl_1d = slice_ids[0]
+        dp = (pos_1d[j_clamped].unsqueeze(1) - pos_1d[i_clamped].unsqueeze(2)) / 14.0
+        dt = t_1d[j_clamped].unsqueeze(1) - t_1d[i_clamped].unsqueeze(2)
+        dt_feat = torch.sign(dt) * torch.log1p(dt.abs())
+        same_sl = (sl_1d[j_clamped].unsqueeze(1) == sl_1d[i_clamped].unsqueeze(2)).to(h.dtype)
+        rel_in_tile = torch.stack([dp, dp.abs(), dt_feat, same_sl], dim=-1)
 
         n_l = len(self.conf_blocks)
         mid_idx = max(0, n_l // 2 - 1)
         for i, blk in enumerate(self.conf_blocks):
-            h = _conformer_block_onnx(blk, h, slice_ids, cos, sin, rel_in, allow_mask)
+            h = _conformer_block_tiled_onnx(blk, h, cos, sin, rel_in_tile, allow_tile, kv_pad_idx, pad_r, n_tiles, W)
             if i == 0:
                 h = _bilstm_block_onnx(self.lstm_early, h)
             if i == mid_idx:
@@ -946,14 +1235,112 @@ class V4HybridConformerGraphOnnxWrapper(V4PhysicsHeadOnnxMixin):
         return self._apply_v4_head(h, x, pos, midis, black, t_sec, dur_sec, slice_ids, hand_role_id, anatomy=anatomy)
 
 
+class V4PolyGraphBiLSTMOnnxWrapper(V4PhysicsHeadOnnxMixin):
+    """ONNX wrapper for V4/V5 `PolyGraphBiLSTM` (B=1, dynamic T>=1, dynamic edges)."""
+
+    def __init__(self, model: PolyGraphBiLSTM, fixed_style_id: int = 0):
+        super().__init__()
+        self.in_proj = model.in_proj
+        self.lstm_blocks = model.lstm_blocks
+        self.graph_blocks = model.graph_blocks
+        self.motif_attn = model.motif_attn
+        self.final_norm = model.final_norm
+        self._init_v4_head(model, fixed_style_id=fixed_style_id)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        pos: torch.Tensor,
+        midis: torch.Tensor,
+        t_sec: torch.Tensor,
+        dur_sec: torch.Tensor,
+        slice_ids: torch.Tensor,
+        hand_role_id: torch.Tensor,
+        voice_u: torch.Tensor,
+        voice_v: torch.Tensor,
+        voice_w: torch.Tensor,
+        held_u: torch.Tensor,
+        held_v: torch.Tensor,
+        held_w: torch.Tensor,
+        anatomy: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        black = x[:, :, 1]
+        h = self.in_proj(x)
+        n_l = len(self.lstm_blocks)
+        for i in range(n_l):
+            h = _bilstm_block_onnx(self.lstm_blocks[i], h)
+            h = _poly_graph_block_onnx(
+                self.graph_blocks[i], h, pos, black, t_sec, dur_sec, slice_ids,
+                voice_u, voice_v, voice_w, held_u, held_v, held_w,
+            )
+            if i == min(1, n_l - 1):
+                h = h + _motif_rope_attn_onnx(self.motif_attn, h, pos, t_sec, dur_sec, slice_ids)
+        h = self.final_norm(h)
+        return self._apply_v4_head(h, x, pos, midis, black, t_sec, dur_sec, slice_ids, hand_role_id, anatomy=anatomy)
+
+
+class Stage2DualHandRefinerOnnxWrapper(nn.Module):
+    """FP32 ONNX wrapper for Stage-2 `DualHandPhysicsRefiner` (B=1, dynamic T>=1)."""
+
+    def __init__(self, model: DualHandPhysicsRefiner):
+        super().__init__()
+        self.in_proj = model.in_proj
+        self.lstms = model.lstms
+        self.chord_attn = model.chord_attn
+        self.motif_attn = model.motif_attn
+        self.ms_conv = model.ms_conv
+        self.anatomy_film = getattr(model, "anatomy_film", None)
+        self.final_norm = model.final_norm
+        self.heads = model.heads
+        self.physics_engine = model.physics_engine
+        self.physics_pot = model.physics_pot
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        s2_feat: torch.Tensor,
+        pos: torch.Tensor,
+        midis: torch.Tensor,
+        t_sec: torch.Tensor,
+        dur_sec: torch.Tensor,
+        slice_ids: torch.Tensor,
+        anatomy: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        black = x[:, :, 1]
+        h = self.in_proj(torch.cat([x, s2_feat.to(x.dtype)], dim=-1))
+        for i, blk in enumerate(self.lstms):
+            h = _bilstm_block_onnx(blk, h)
+            if i == 0:
+                h = h + _intra_chord_attn_onnx(self.chord_attn, h, pos, black, slice_ids)
+                h = h + _ms_conv_onnx(self.ms_conv, h)
+        h = h + _motif_rope_attn_onnx(self.motif_attn, h, pos, t_sec, dur_sec, slice_ids)
+        h = self.final_norm(h)
+        if self.anatomy_film is not None and anatomy is not None:
+            h = self.anatomy_film(h, anatomy_vec=anatomy)
+        res_lg = self.heads.forward_crf(h)
+        if self.physics_pot is not None and self.physics_engine is not None:
+            phi_u = self.physics_engine.compute_unary_physics(x, black, anatomy_vec=anatomy)
+            phi_t = _compute_step_transition_physics_onnx(
+                self.physics_engine, pos, midis, black, t_sec, dur_sec, slice_ids, anatomy_vec=anatomy
+            )
+            phys_25 = self.physics_pot(h, phi_u, phi_t)
+            if res_lg.shape[-1] == 125:
+                B, T, _ = phys_25.shape
+                res_lg = res_lg + phys_25.reshape(B, T, 1, 5, 5).expand(B, T, 5, 5, 5).reshape(B, T, 125)
+            else:
+                res_lg = res_lg + phys_25
+        return res_lg
+
+
 class V4PhysicsPairHeadOnnxWrapper(nn.Module):
-    """Unified V4 physics-informed voice/intra pair head ONNX wrapper (embeds 3D MuJoCo atlas)."""
+    """Unified V4 physics-informed voice/intra/held pair head ONNX wrapper (embeds 3D MuJoCo atlas)."""
 
     def __init__(self, model: V4FingeringBase):
         super().__init__()
         self.physics_engine = model.physics_engine
         self.voice_pair_head = model.voice_pair_head
         self.intra_pair_head = model.intra_pair_head
+        self.held_pair_head = model.held_pair_head
 
     def forward(
         self,
@@ -968,21 +1355,25 @@ class V4PhysicsPairHeadOnnxWrapper(nn.Module):
         blk_v: torch.Tensor,
         t_u: torch.Tensor,
         t_v: torch.Tensor,
+        dur_u: torch.Tensor,
         is_intra: torch.Tensor,
+        is_held: torch.Tensor,
         anatomy: torch.Tensor | None = None,
     ) -> torch.Tensor:
         phi = None
         if self.physics_engine is not None:
             sm = is_intra.expand_as(pos_u)
-            hm = torch.zeros_like(pos_u)
+            hm = is_held.expand_as(pos_u)
             phi = self.physics_engine.compute_pair_physics(
                 pos_u, pos_v, midi_u, midi_v, blk_u, blk_v, t_u, t_v,
-                dur_u=None, same_slice_mask=sm, held_overlap_mask=hm,
+                dur_u=dur_u, same_slice_mask=sm, held_overlap_mask=hm,
                 anatomy_vec=anatomy,
             )
         v_lg = self.voice_pair_head(h_u, h_v, rel, phi_phys=phi)
         i_lg = self.intra_pair_head(h_u, h_v, rel, phi_phys=phi)
-        return torch.where(is_intra.view(1, 1) > 0.5, i_lg, v_lg)
+        h_lg = self.held_pair_head(h_u, h_v, rel, phi_phys=phi)
+        vi_lg = torch.where(is_intra.view(1, 1) > 0.5, i_lg, v_lg)
+        return torch.where(is_held.view(1, 1) > 0.5, h_lg, vi_lg)
 
 
 def _export_single_onnx(
@@ -1213,7 +1604,7 @@ def _verify_v4_exported_model(
                     max_h_diff = max(max_h_diff, float(np.abs(h_ort - h_pt_np).max()))
                     max_lg_diff = max(max_lg_diff, float(np.abs(lg_ort - lg_pt_np).max()))
 
-        # Verify both voice_pair_head (is_intra=0) and intra_pair_head (is_intra=1)
+        # Verify voice_pair_head (0,0), intra_pair_head (1,0), and held_pair_head (0,1)
         E = 24
         hu_np = rng.standard_normal((E, repr_dim)).astype(np.float32)
         hv_np = rng.standard_normal((E, repr_dim)).astype(np.float32)
@@ -1230,9 +1621,15 @@ def _verify_v4_exported_model(
         pr_inputs = {inp.name for inp in sess_pr.get_inputs()}
         for anat_np in anat_probes:
             anat_t = torch.from_numpy(anat_np) if anat_np is not None else None
-            for is_intra_val, head in ((0.0, pt_model.voice_pair_head), (1.0, pt_model.intra_pair_head)):
+            for is_intra_val, is_held_val, head in (
+                (0.0, 0.0, pt_model.voice_pair_head),
+                (1.0, 0.0, pt_model.intra_pair_head),
+                (0.0, 1.0, pt_model.held_pair_head),
+            ):
+                if is_held_val > 0.5 and "is_held" not in pr_inputs:
+                    continue
                 sm = torch.full((E,), is_intra_val)
-                hm = torch.zeros(E)
+                hm = torch.full((E,), is_held_val)
                 phi_pt = pt_model.physics_engine.compute_pair_physics(
                     torch.from_numpy(pu_np), torch.from_numpy(pv_np),
                     torch.from_numpy(mu_np), torch.from_numpy(mv_np),
@@ -1248,6 +1645,10 @@ def _verify_v4_exported_model(
                     "blk_u": bu_np, "blk_v": bv_np, "t_u": tu_np, "t_v": tv_np,
                     "is_intra": np.array([is_intra_val], dtype=np.float32),
                 }
+                if "dur_u" in pr_inputs:
+                    pr_feeds["dur_u"] = du_np
+                if "is_held" in pr_inputs:
+                    pr_feeds["is_held"] = np.array([is_held_val], dtype=np.float32)
                 if "anatomy" in pr_inputs and anat_np is not None:
                     pr_feeds["anatomy"] = anat_np
                 pr_ort = sess_pr.run(None, pr_feeds)[0]
@@ -1306,7 +1707,7 @@ def export_ensemble(
 
         bb_fp32 = out_dir / f"{stem}.onnx"
         pr_fp32 = out_dir / f"{stem}.pair.onnx"
-        pair_mode = ("v4_physics_anatomy" if supports_anatomy else "v4_physics") if is_v4 else "v2"
+        pair_mode = ("v4_physics_held_anatomy" if supports_anatomy else "v4_physics_held") if is_v4 else "v2"
 
         if isinstance(model, PhysicsSliceBiLSTM):
             wrapper: nn.Module = V4PhysicsSliceBiLSTMOnnxWrapper(model, fixed_style_id=fixed_style_id)
@@ -1334,11 +1735,13 @@ def export_ensemble(
                 "crf_logits": {1: "T"},
             }
             max_slice_exact = 0
-        elif isinstance(model, (HierarchicalSliceNoteNet, HybridConformerGraph)):
+        elif isinstance(model, (HierarchicalSliceNoteNet, HybridConformerGraph, PolyGraphBiLSTM)):
             if isinstance(model, HierarchicalSliceNoteNet):
                 wrapper = V4HierarchicalSliceNoteOnnxWrapper(model, fixed_style_id=fixed_style_id)
-            else:
+            elif isinstance(model, HybridConformerGraph):
                 wrapper = V4HybridConformerGraphOnnxWrapper(model, fixed_style_id=fixed_style_id)
+            else:
+                wrapper = V4PolyGraphBiLSTMOnnxWrapper(model, fixed_style_id=fixed_style_id)
             input_names = [
                 "x", "pos", "midis", "t_sec", "dur_sec", "slice_ids", "hand_role_id",
                 "voice_u", "voice_v", "voice_w", "held_u", "held_v", "held_w",
@@ -1471,11 +1874,13 @@ def export_ensemble(
                 torch.zeros(8),
                 torch.arange(8, dtype=torch.float32) * 0.25,
                 torch.arange(8, dtype=torch.float32) * 0.25 + 0.2,
+                torch.full((8,), 0.4, dtype=torch.float32),
+                torch.zeros(1, dtype=torch.float32),
                 torch.zeros(1, dtype=torch.float32),
             )
             pr_in_names = [
                 "h_u", "h_v", "rel", "pos_u", "pos_v", "midi_u", "midi_v",
-                "blk_u", "blk_v", "t_u", "t_v", "is_intra",
+                "blk_u", "blk_v", "t_u", "t_v", "dur_u", "is_intra", "is_held",
             ]
             if supports_anatomy:
                 pr_dummy = pr_dummy + (torch.tensor([[1.0, 0.5, 0.5]], dtype=torch.float32),)
@@ -1488,7 +1893,7 @@ def export_ensemble(
                 output_names=["pair_logits"],
                 dynamic_axes={
                     k: {0: "E"}
-                    for k in ("h_u", "h_v", "rel", "pos_u", "pos_v", "midi_u", "midi_v", "blk_u", "blk_v", "t_u", "t_v", "pair_logits")
+                    for k in ("h_u", "h_v", "rel", "pos_u", "pos_v", "midi_u", "midi_v", "blk_u", "blk_v", "t_u", "t_v", "dur_u", "pair_logits")
                 },
                 opset=opset,
             )
@@ -1547,6 +1952,8 @@ def export_ensemble(
                 "source_file": ckpt_file,
                 "arch": arch,
                 "in_dim": in_dim,
+                "sem_mode": str(cfg.get("sem_mode", "none")),
+                "atlas_version": str(cfg.get("atlas_version", "v1")),
                 "repr_dim": repr_dim,
                 "crf_order": crf_order,
                 "local_window": local_window,
@@ -1559,6 +1966,53 @@ def export_ensemble(
             }
         )
 
+    stage2_meta = None
+    s2_spec = src_manifest.get("stage2_refiner")
+    if isinstance(s2_spec, dict) and s2_spec.get("file"):
+        s2_path = model_dir / s2_spec["file"]
+        if not s2_path.exists():
+            raise FileNotFoundError(f"Missing stage2_refiner checkpoint: {s2_path}")
+        from predict_eval_v4 import load_stage2_refiner
+        s2_model, s2_ck = load_stage2_refiner(s2_path, torch.device("cpu"))
+        s2_cfg = s2_ck["config"]
+        s2_in_dim = int(s2_cfg.get("in_dim", 240))
+        s2_anat = bool(s2_cfg.get("use_anatomy_film", False))
+        s2_wrap = Stage2DualHandRefinerOnnxWrapper(s2_model).eval()
+        s2_onnx = out_dir / f"{s2_path.stem}.onnx"
+        s2_in_names = ["x", "s2_feat", "pos", "midis", "t_sec", "dur_sec", "slice_ids"]
+        s2_dummy: tuple[torch.Tensor, ...] = (
+            torch.randn(1, 32, s2_in_dim),
+            torch.randn(1, 32, 66),
+            torch.randn(1, 32),
+            torch.full((1, 32), 60, dtype=torch.long),
+            torch.arange(32, dtype=torch.float32).unsqueeze(0) * 0.25,
+            torch.full((1, 32), 0.30, dtype=torch.float32),
+            torch.arange(32, dtype=torch.long).unsqueeze(0),
+        )
+        if s2_anat:
+            s2_in_names.append("anatomy")
+            s2_dummy = s2_dummy + (torch.tensor([[1.0, 0.5, 0.5]], dtype=torch.float32),)
+        _export_single_onnx(
+            s2_wrap,
+            s2_dummy,
+            s2_onnx,
+            input_names=s2_in_names,
+            output_names=["res_logits"],
+            dynamic_axes={k: {1: "T"} for k in ("x", "s2_feat", "pos", "midis", "t_sec", "dur_sec", "slice_ids", "res_logits")},
+            opset=opset,
+        )
+        total_bytes += s2_onnx.stat().st_size
+        stage2_meta = {
+            "file": s2_onnx.name,
+            "alpha": float(s2_spec.get("alpha", 1.0)),
+            "in_dim": s2_in_dim,
+            "sem_mode": str(s2_cfg.get("sem_mode", "none")),
+            "atlas_version": str(s2_cfg.get("atlas_version", "v1")),
+            "supports_anatomy": s2_anat,
+            "inputs": s2_in_names,
+        }
+        print(f"[export-onnx] stage2 {s2_onnx.name} ({s2_onnx.stat().st_size/(1024*1024):.2f} MiB)", flush=True)
+
     out_manifest = {
         "format": "onnx-v1",
         "precision": "int8" if quantize == "int8" else "fp32",
@@ -1570,9 +2024,12 @@ def export_ensemble(
         "motif_pool": float(src_manifest.get("motif_pool", 0.0)),
         "ar_alpha": float(src_manifest.get("ar_alpha", 0.0)),
         "ar_beam": int(src_manifest.get("ar_beam", 8)),
+        "transition_mode": str(src_manifest.get("transition_mode", "legacy")),
+        "aux_voice_weight": float(src_manifest.get("aux_voice_weight", 0.15)),
         "supports_anatomy": any(bool(e.get("supports_anatomy", False)) for e in exported_entries),
         "structured_weights": src_manifest.get("structured_weights", {}),
         "models": exported_entries,
+        **({"stage2_refiner": stage2_meta} if stage2_meta is not None else {}),
     }
     out_manifest_path = out_dir / "manifest.json"
     out_manifest_path.write_text(json.dumps(out_manifest, indent=2) + "\n", encoding="utf-8")
